@@ -193,8 +193,8 @@ export function measureExcerpt({ mix, buses = {}, sampleRate, bpm, beatsPerBar =
     // checked in sample frames (half an envelope frame of rounding allowed).
     const barSamples = bar * spb * sampleRate;
     const atSample = frameOf(handoff);
-    const slack = envMix.hop / 2;
-    const covered = atSample - barSamples >= startFrame - slack && atSample + barSamples <= endFrame + slack;
+    // Exact: only the rounding of the bar length to whole samples is allowed.
+    const covered = Math.round(atSample - barSamples) >= startFrame - 1 && Math.round(atSample + barSamples) <= endFrame + 1;
     if (!covered) {
       out.handoff = { beat: r2(handoff), measured: false };
       findings.push({ code: 'HANDOFF_NOT_COVERED', kind: 'note', text: `the excerpt does not hold a bar either side of the handoff at beat ${r2(handoff)}, so it was not measured` });
@@ -305,14 +305,26 @@ export function measureExcerpt({ mix, buses = {}, sampleRate, bpm, beatsPerBar =
     let loudest = -Infinity;
     for (let k = Math.max(0, kAt(entry.beat) - beatFrames); k < Math.max(0, kAt(entry.beat) - 1); k += 1) loudest = Math.max(loudest, env[k]);
     const quietBefore = kAt(entry.beat) - beatFrames < 0 ? loudest < SILENCE_DBFS || loudest === -Infinity : loudest < SILENCE_DBFS;
-    // Search two beats after the mark: a sound that starts later on this bus
+    const twoBeats = 2 * spb * sampleRate;
+    const markSample = frameOf(entry.beat);
+    const pcm = buses[entry.bus];
+    const pcmEnd = Math.min(endFrame, pcm.l.length);
+    // Search two beats after the mark, straight from the samples and
+    // including a final partial window: a sound that starts later on this bus
     // is not credited to this entrance.
     let onset = null;
-    const searchEnd = Math.min(env.length, kAt(entry.beat) + 2 * beatFrames + 1);
-    for (let k = k0; k < searchEnd; k += 1) if (env[k] >= SILENCE_DBFS) { onset = k; break; }
+    const hop = envMix.hop;
+    const scanFrom = Math.max(startFrame, markSample - 2 * hop);
+    const scanTo = Math.min(pcmEnd, markSample + Math.round(twoBeats));
+    for (let a = scanFrom; a < scanTo && onset == null; a += hop) {
+      const b = Math.min(scanTo, a + hop);
+      let sum = 0;
+      for (const ch of [pcm.l, pcm.r]) for (let i = a; i < b; i += 1) sum += ch[i] * ch[i];
+      if (db(sum / ((b - a) * 2)) >= SILENCE_DBFS) onset = (a - startFrame) / hop;
+    }
     // On a bus that is already sounding (the outgoing drums share the drum
     // group), the first sound cannot be told apart from the clip before it.
-    const coveredAfter = window.endBeat - entry.beat >= 2;
+    const coveredAfter = pcmEnd - markSample >= Math.round(twoBeats) - 1;
     // Timed only when the caller says the clip is alone on its lanes there.
     if (!quietBefore || entry.alone !== true || !coveredAfter) {
       out.entrances.push({ label: entry.label, plannedBeat: r2(entry.beat), firstSoundBeat: null, delaySec: null, quietBefore, measured: false,

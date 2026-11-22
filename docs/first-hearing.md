@@ -97,7 +97,7 @@ to settle: nothing landed, and a hash of every decoded source was unchanged.
 
 | Run | Result |
 | --- | --- |
-| `npm test` | 1,070 pass, 0 fail, 1 skipped (the untracked bounce artifact) |
+| `npm test` | 1,070 pass, 0 fail, 1 skipped (the untracked bounce artifact), on the round-4 repair |
 | `node tests/browser/maestro_journey.js` | 31/31. Live vs export: 50 ms envelope correlation 0.963 at 115 ms lag, median −0.12 dB |
 | `node tests/browser/chorus_fit_journey.js` | 28/28 |
 | `node tests/browser/first_hearing_journey.js` | 21/21 |
@@ -270,6 +270,29 @@ fails. Its instrumentation edits the lanes when the measurement is
 published, and publication now comes after the write. So that edit is a
 change made after the write, and the measurement is still a correct
 description of what was written.
+
+## Codex review, round 4 (`2e5ca0f`): BLOCKED, repaired, not re-reviewed
+
+Codex confirmed every round-3 repair and accepted both open positions as
+sound. It reproduced three blockers, each also present on `5752456`:
+
+1. A retired turn could still write and play once a newer turn had put the
+   mode back to decks. `commitArrangement` and the ranked-match path now
+   check their own turn and epoch after every await.
+2. Reloading another section of the same recording was not seen as a change.
+   `DawSession.importGeneration` is now part of the bank stamp.
+3. Hear mine (`writeAll`) and typed Play ignored a pending Open. Both now
+   refuse while one is pending.
+
+Also fixed:
+
+- Handoff and entrance coverage are exact to the sample.
+- The onset scan reads samples, including a final partial window.
+- Export snapshots the state before saving, so the bounce matches the saved
+  revision. That bug was already on `06bdae9`.
+
+All ten of Codex's round-4 reproductions pass on the repaired commit. **No
+fifth review has run.** That commit is unreviewed by Codex.
 
 ## Limits, stated plainly
 

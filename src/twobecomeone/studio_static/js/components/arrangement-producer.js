@@ -313,6 +313,8 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
    * so a lengthened clip is restored only after its in-point has moved back.
    */
   function writeAll(values, reverse = false, gestureKey = null) {
+    // While Open or New is in flight the outgoing project is not written.
+    if ((session.pendingTransitions ?? 0) > 0) return false;
     noteHandBeds();
     const commands = [];
     const wrote = [];
@@ -1124,7 +1126,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
   function bankStamp() {
     return ['A', 'B'].map((key) => {
       const group = session.groups()[key];
-      return `${group?.trackId ?? ''}:${group?.stemSetId ?? ''}`;
+      return `${group?.trackId ?? ''}:${group?.stemSetId ?? ''}:${session.importGeneration?.[key] ?? 0}`;
     }).join('|');
   }
 
@@ -1245,7 +1247,10 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
       const transitions = session.transitions ?? 0;
       const guard = { epoch: conv.epoch, mode: 'decks', transitions };
       const engine = session.edit;
+      const myTurn = conv.turn;
+      const myEpoch = conv.epoch;
       const heard = await realise(outcome.spec, guard);
+      if (conv.turn !== myTurn || conv.epoch !== myEpoch) return heard.ok ? 'The decks are yours. I have stopped.' : 'The decks are yours, so I have not placed it.';
       if (!heard.ok) return `${text}${pitchNote}${alt}${tempoNote} ${heard.text}`.trim();
       if (projectMoved(engine, transitions)) return 'A new arrangement is open, so I have not placed it.';
       if (!idea || idea.hearing === 'kept') return heard.text || text;
@@ -1262,6 +1267,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
         if (conv.vocalChoices.at(-1) !== section.id) conv.vocalChoices.push(section.id);
       }
       if (projectMoved(engine, transitions)) return 'A new arrangement is open, so I have not played my take.';
+      if (conv.turn !== myTurn || conv.epoch !== myEpoch) return 'The decks are yours. I have stopped.';
       const playing = typeof session.play === 'function' ? await session.play() : false;
       const surprise = deckChoice(found.rank);
       const extra = surprise?.adventurous ? ' I took a playable neighbour of the closest chroma match, not only the safest one.' : '';
@@ -1501,7 +1507,16 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     const engine = session.edit;
     const transitions = audition.transitions ?? session.transitions ?? 0;
     const myPlan = conv.plan;
+    const myTurn = conv.turn;
+    const myEpoch = conv.epoch;
+    // After any await: a newer turn (Take over, then another request) may have
+    // put the mode back to decks; only this turn's own turn and epoch count.
+    const retiredTurn = () => conv.turn !== myTurn || conv.epoch !== myEpoch;
     const heard = await realise(outcome.spec, guard);
+    if (retiredTurn()) {
+      if (conv.plan === myPlan) conv.plan = priorPlan;
+      return heard.ok ? 'The decks are yours. I have stopped.' : 'The decks are yours, so I have not placed it.';
+    }
     // Only this take's plan is put back; a newer turn's plan stays.
     if (!heard.ok && conv.plan === myPlan) conv.plan = priorPlan;
     // A measurement is published only for the write it measured, once it landed.
@@ -1535,8 +1550,9 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     if (conv.mode === 'you-play') return 'You play is on, so I have not placed it.';
     if (conv.cancelled || conv.mode !== 'decks') return 'The decks are yours. I have stopped.';
     if (projectMoved(engine, transitions)) return 'A new arrangement is open, so I have not played my take.';
+    if (retiredTurn()) return 'The decks are yours. I have stopped.';
     const playing = typeof session.play === 'function' ? await session.play() : false;
-    if (conv.mode !== 'decks' || conv.cancelled) {
+    if (conv.mode !== 'decks' || conv.cancelled || retiredTurn()) {
       if (typeof session.stop === 'function') session.stop();
       return conv.mode === 'you-play' ? 'You play is on, so I have not placed it.' : 'The decks are yours. I have stopped.';
     }
@@ -2047,7 +2063,8 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
       const local = localCommand(message, project);
       if (local?.transport && typeof session[local.transport] === 'function') {
         let reply;
-        if (local.transport === 'play') reply = (await session.play()) ? 'Playing.' : 'Play did not start.';
+        if (local.transport === 'play' && (session.pendingTransitions ?? 0) > 0) reply = 'An arrangement is opening, so I have not started playback.';
+        else if (local.transport === 'play') reply = (await session.play()) ? 'Playing.' : 'Play did not start.';
         else { session.stop(); reply = 'Stopped.'; }
         answer(reply);
         return;

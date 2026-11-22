@@ -101,6 +101,9 @@ export class DawSession {
     // How many Open/New calls are still in flight. While one is, the old
     // project must not be written or played by anything automatic.
     this.pendingTransitions = 0;
+    // Bumped on every successful bring-in of a group, including a reload of
+    // the same recording at another section, so an in-flight take can tell.
+    this.importGeneration = { A: 0, B: 0 };
     // Aborted when Open or New begins, so a passage fetch for the old project stops.
     this._sourceAbort = new AbortController();
     this.decodedBytes = 0;
@@ -326,6 +329,7 @@ export class DawSession {
     });
     const outcome = this.apply({ name: 'batch', args: { commands } });
     if (outcome.ok) {
+      this.importGeneration[group] = (this.importGeneration[group] ?? 0) + 1;
       const tempoNote = commands[0]?.name === 'setMasterBpm'
         ? ` Project tempo set to ${commands[0].args.masterBpm} BPM from ${source.title}'s analysis.`
         : '';
@@ -612,8 +616,11 @@ export class DawSession {
     if (this.edit.state.clips.length > EXPORT_CLIP_LIMIT) {
       throw new Error(`the offline bounce renders at most ${EXPORT_CLIP_LIMIT} clips at once; this arrangement has ${this.edit.state.clips.length}`);
     }
-    const saved = await this.save();
+    // One state for both: save() serialises the project synchronously before
+    // its first await, so this snapshot is exactly what is saved. An edit made
+    // while the save is in flight is not bounced into a file named for it.
     const state = this.edit.snapshot();
+    const saved = await this.save();
     const tailFrames = Math.round(EXPORT_TAIL_SEC * SAMPLE_RATE);
     const plan = compileRenderPlan(state, { tailFrames });
     const { audioBuffer, limiterStats } = await this.deps.renderOffline(plan, this.buffers, {

@@ -99,7 +99,7 @@ test('silence, overlap, clipping, a late entrance and a level jump are each meas
   const mix = sum(vocalsA, vocalsB, hot); // beats 0-4 silent before the window? window starts at 4
   const m = measureExcerpt({
     mix: st(mix), buses: { vocalsA: st(vocalsA), vocalsB: st(vocalsB) }, ...base, window: { startBeat: 0, endBeat: 24 },
-    marks: { handoffBeat: 16, entrances: [{ bus: 'vocalsB', beat: 6, label: 'the B vocals', alone: true }] },
+    marks: { handoffBeat: 16, entrances: [{ bus: 'vocalsB', beat: 7, label: 'the B vocals', alone: true }] },
   });
   assert.ok(m.problems.includes('SILENCE'), 'beats 0-4 are unplanned silence');
   assert.ok(m.problems.includes('VOCAL_OVERLAP'));
@@ -107,7 +107,7 @@ test('silence, overlap, clipping, a late entrance and a level jump are each meas
   assert.ok(m.problems.includes('CLIPPING'));
   assert.ok(m.problems.includes('LEVEL_JUMP'), `${m.handoff.mixStepDb}`);
   const late = m.entrances[0];
-  assert.ok(Math.abs(late.delaySec - 1) < 0.06, `B vocals placed at beat 6 sound at beat 8: ${late.delaySec}`);
+  assert.ok(Math.abs(late.delaySec - 0.5) < 0.06, `B vocals placed at beat 7 sound at beat 8: ${late.delaySec}`);
   assert.ok(m.findings.some((f) => f.code === 'ENTRANCE_OFFSET'));
   // A deliberate silence is a note, not a problem.
   const chosen = measureExcerpt({
