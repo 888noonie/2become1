@@ -819,6 +819,76 @@ test('a retired take does not stop playback the musician started (BLOCKER 1 nega
   assert.equal(s.isPlaying(), true, 'the musician’s new playback is still playing after the retired callback resolved');
 });
 
+// JUNIOR REPAIR 003 / BLOCKER 1. Each Play request must have its OWN authority.
+// The single engine/context is prepared up front so #ensureEngine returns
+// immediately; the Producer's deferred Play is then held on ITS OWN
+// audio-context resume, while a separate musician Play can start first. The
+// released Producer Play must not overwrite ownership or stop the newer Play.
+async function heldProducerPlay() {
+  let releaseProducer;
+  let producerHeld = false;
+  const gate = new Promise((resolve) => { releaseProducer = resolve; });
+  const gain = { connect() {}, gain: { value: 1 } };
+  const ctx = {
+    state: 'running', currentTime: 0, destination: {},
+    createGain: () => gain,
+    resume: () => { producerHeld = true; return gate; }, // held Producer resume
+  };
+  let engine;
+  class Engine {
+    constructor() { this.phaseName = 'ready'; this.playCount = 0; this.stopCount = 0; engine = this; }
+    prepare() { return Promise.resolve(); }
+    play() { this.playCount += 1; this.phaseName = 'playing'; }
+    stop() { this.stopCount += 1; this.phaseName = 'stopped'; }
+    state() { return { phase: this.phaseName, loop: null }; }
+    playheadAt() { return 0; }
+    outputDelaySec() { return 0; }
+    setLoop() {}
+    dispose() {}
+  }
+  const { s, prod, btn } = await mounted({ createContext: () => ctx, RealtimeEngine: Engine });
+  // Prepare the one engine/context; then stop so no playback is active.
+  await s.play();
+  s.stop();
+  engine.playCount = 0;
+  engine.stopCount = 0;
+  // A suspended state makes the Producer's Play await the held resume; the
+  // musician's Play below will run on a running state and skip that resume.
+  ctx.state = 'suspended';
+  const input = prod.querySelector('.daw__talk-input');
+  input.value = 'Take the decks';
+  prod.querySelector('.daw__talk').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
+  for (let i = 0; i < 150 && !producerHeld; i += 1) await new Promise((r) => setTimeout(r, 20));
+  assert.ok(producerHeld, 'the Producer play is held at its audio-context resume');
+  return { s, ctx, engine, btn, releaseProducer };
+}
+
+// A. Held Producer resume, Jam together, musician toolbar Play, release the old
+// resume. The newer Play must remain active (observed on d6aaa98: Play/Play/Stop).
+test('A: a superseded Producer Play cannot stop the musician’s newer Play (REPAIR 003)', async () => {
+  const { s, ctx, btn, releaseProducer } = await heldProducerPlay();
+  btn('Jam together').click();            // retire WITHOUT an unguarded stop
+  ctx.state = 'running';                  // musician Play skips the held resume
+  const musicianPlayed = await s.play();  // newer Play starts first
+  assert.equal(musicianPlayed, true);
+  assert.equal(s.isPlaying(), true, 'musician Play is active before the old resume is released');
+  releaseProducer();                       // the deferred Producer Play resumes late
+  await new Promise((r) => setTimeout(r, 150));
+  assert.equal(s.isPlaying(), true, 'musician playback remains active after the retired callback resolves');
+});
+
+// B. Held Producer resume, Jam together, NO new toolbar Play, release the old
+// resume. The retired Producer must neither START nor STOP playback.
+test('B: a retired Producer Play neither starts nor stops playback (REPAIR 003)', async () => {
+  const { s, engine, btn, releaseProducer } = await heldProducerPlay();
+  btn('Jam together').click();            // retire WITHOUT an unguarded stop
+  releaseProducer();                       // the deferred Producer Play resumes late
+  await new Promise((r) => setTimeout(r, 150));
+  assert.equal(engine.playCount, 0, 'the retired operation did not start playback');
+  assert.equal(engine.stopCount, 0, 'the retired operation did not stop playback');
+  assert.equal(s.isPlaying(), false);
+});
+
 test('a late creative reply does not retake the decks', async () => {
   let release;
   globalThis.creativeGate = new Promise((done) => { release = done; });

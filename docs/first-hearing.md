@@ -366,3 +366,40 @@ the next step is a read-only Codex review of the repaired commit.
   `node --test tests/frontend/arrangement/audition-evidence.test.js`,
   `node --test --test-name-pattern="BLOCKER 3" tests/frontend/first-hearing-panel.test.js`,
   `node tests/browser/chorus_fit_journey.js`.
+
+## JUNIOR REPAIR 003 — bounded concurrency corrections (d6aaa98)
+
+Two races closed by explicit per-request authority. No model, GPU, project
+model, renderer or save-identity changes. The already-cleared delayed-save
+identity repair is untouched. No clearance is claimed; the next step is one
+short Codex challenge on the repaired HEAD.
+
+- **BLOCKER 1 — each Play request has its own authority.** `DawSession.play()`
+  now bumps `_playTicket` at the START of every Play request (previously only
+  `stop()` did), and re-checks its own authority plus an optional `valid`
+  predicate at each async boundary and immediately before `engine.play()`.
+  A newer Play, a Stop, or a Jam together/Take over/You play retirement
+  therefore supersedes a deferred Play before its late resume can reach the
+  engine. `commitArrangement` passes `stillMine` (its own retirement check)
+  to `play()` and uses `stopOwned` (which re-checks transport ownership) for
+  cleanup; the unconditional `session.stop()` fallback is removed. Invariant:
+  a request may act on the transport only while it is still the authoritative,
+  non-withdrawn request and only for playback it actually started.
+- **BLOCKER 2 — evidence belongs to a completed take and active project.**
+  Each take request mints an explicit `requestId` (`conv.auditionSeq`) and
+  records `session.activeAuditionRequest`. The audition report carries
+  `requestId`, `projectGeneration` (the existing `session.transitions`) and a
+  `status` that is `'pending'` at publication and becomes `'completed'` ONLY at
+  the take's terminal successful reply; a cancelled/retired take stays
+  `'pending'` or is marked `'cancelled'`. The pure validator
+  (`tests/browser/audition-evidence.js`) now requires `status === 'completed'`,
+  an exact `expectedRequest` match, and `report.projectGeneration === active
+  projectGeneration`, on top of the existing turn/epoch/candidate/renderMs
+  checks. Opening/reopening any project bumps `transitions`, so a report from a
+  previous generation is rejected even when the project id is unchanged.
+- **Negative controls (RED on d6aaa98, GREEN here).** `chorus-fit-panel.test.js`
+  A/B (superseded Play; retired Play neither starts nor stops),
+  `audition-evidence.test.js` C/D (cancelled report; wrong project generation).
+  The 60-second browser wait is unchanged. Tests: focused transport/Producer/
+  validator suites, `npm test`, and the First Hearing / Chorus Fit / Maestro
+  browser journeys sequentially.

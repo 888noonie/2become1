@@ -1,13 +1,18 @@
 // Test-only evidence validator for the First Hearing Chorus Fit browser
 // journey. It never touches the product: it turns a `session.lastAudition`
-// report into timing evidence only when that report is fresh, complete and
-// belongs to a take newer than the last one already reported.
+// report into timing evidence only when that report is a TERMINAL successful
+// completion, belongs to the exact currently-expected take request, and comes
+// from the active project generation.
 //
-// Freshness uses the Producer's EXISTING authoritative lifecycle markers,
-// `conv.turn` and `conv.epoch`, surfaced on the report by the product (see
-// arrangement-producer.js). No new identifier is introduced here. A report
-// whose turn is not strictly newer than the floor is stale (for example an
-// interrupted take that never published its own report) and is rejected.
+// REPAIR 003: publication of preliminary measurements is not completion. The
+// report carries an explicit requestId (not just a monotonic turn number), a
+// status that is only 'completed' at the take's successful reply, and the
+// projectGeneration (session.transitions) it completed in. A cancelled take,
+// a wrong request, or a report collected after Open/New/reopen (even of the
+// same project id, which bumps the generation) is rejected.
+//
+// Kept pure: all state is passed in as options. No product identifiers are
+// minted here; the product supplies them on the report.
 
 /**
  * @param {object|null} report  a `session.lastAudition`-shaped object
@@ -15,16 +20,48 @@
  * @param {number} options.floorTurn  turn of the last accepted report
  * @param {number} options.floorEpoch epoch of the last accepted report
  * @param {number} options.expectedCandidates exact number of measured candidates
+ * @param {number} [options.expectedRequest] the currently-expected take request id
+ * @param {number} [options.projectGeneration] active project generation at collection
  * @returns {{ ok: boolean, reasons: string[], entries: Array<{label: string,
- *   renderMs: number, turn: number, epoch: number}>, turn: number, epoch: number }}
+ *   renderMs: number, turn: number, epoch: number, requestId: number,
+ *   projectGeneration: number, status: string}>, turn: number, epoch: number,
+ *   requestId: number }}
  */
-export function validateAuditionReport(report, { floorTurn = 0, floorEpoch = 0, expectedCandidates } = {}) {
+export function validateAuditionReport(report, {
+  floorTurn = 0, floorEpoch = 0, expectedCandidates,
+  expectedRequest, projectGeneration,
+} = {}) {
   const reasons = [];
   const entries = [];
   const turn = report?.turn;
   const epoch = report?.epoch;
+  const requestId = report?.requestId;
+  const status = report?.status;
 
   if (!report || report.ok !== true) reasons.push('no completed audition (ok !== true)');
+
+  // Terminal successful completion, not a pending publication or a cancelled
+  // take. This is the definitive distinction between valid and stale evidence.
+  if (status !== 'completed') {
+    reasons.push(`report is not a terminal successful completion (status ${JSON.stringify(status)})`);
+  }
+
+  // Explicit request identity (independent of the monotonic turn number).
+  if (!Number.isInteger(requestId) || requestId <= 0) {
+    reasons.push('report has no positive integer requestId (no exact take request)');
+  } else if (expectedRequest != null && requestId !== expectedRequest) {
+    reasons.push(`report is for request ${requestId}, not the currently expected request ${expectedRequest}`);
+  }
+
+  // The report must belong to the active project generation; Open/New/reopen
+  // bumps it even when the project id is unchanged.
+  if (projectGeneration !== undefined) {
+    if (!Number.isInteger(report?.projectGeneration)) {
+      reasons.push('report has no integer projectGeneration (no active-project binding)');
+    } else if (report.projectGeneration !== projectGeneration) {
+      reasons.push(`report is from project generation ${report.projectGeneration}, not the active generation ${projectGeneration}`);
+    }
+  }
 
   if (!Number.isInteger(turn) || turn <= 0) {
     reasons.push('report has no positive integer turn (no take identity)');
@@ -51,14 +88,14 @@ export function validateAuditionReport(report, { floorTurn = 0, floorEpoch = 0, 
         reasons.push(`candidate ${JSON.stringify(candidate?.label)} has non-positive or non-finite renderMs ${renderMs}`);
         continue;
       }
-      // Only a fully validated, fresh report contributes evidence; each entry
-      // carries the completed take's identity.
-      entries.push({ label: candidate.label, renderMs, turn, epoch });
+      // Only a fully validated, completed report contributes evidence; each
+      // entry carries the completed take's identities for provenance.
+      entries.push({ label: candidate.label, renderMs, turn, epoch, requestId, projectGeneration: report.projectGeneration, status });
     }
   }
 
-  // A rejected report contributes NO evidence: stale or malformed timings must
-  // never masquerade as current. Only a fully valid report exposes its entries.
+  // A rejected report contributes NO evidence: stale, cancelled or malformed
+  // timings must never masquerade as current. Only a fully valid report.
   const ok = reasons.length === 0;
-  return { ok, reasons, entries: ok ? entries : [], turn, epoch };
+  return { ok, reasons, entries: ok ? entries : [], turn, epoch, requestId };
 }

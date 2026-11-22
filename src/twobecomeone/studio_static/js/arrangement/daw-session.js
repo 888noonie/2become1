@@ -420,24 +420,32 @@ export class DawSession {
     }
   }
 
-  async play(token = null) {
+  async play(token = null, valid = null) {
     if (!this.edit.state.clips.length) {
       this.say('notice', 'NOTHING_TO_PLAY', 'bring stems onto the lanes first');
       return false;
     }
     if (this.isPlaying()) return true;
-    const ticket = this._playTicket;
+    // REPAIR 003 / BLOCKER 1: EVERY genuinely new Play request claims a fresh
+    // authority generation by bumping _playTicket here (not only in stop()). A
+    // newer Play or a Stop supersedes every older request, so a deferred Play
+    // whose AudioContext.resume completes late loses authority before it can
+    // reach engine.play(). `valid` lets a caller (the Producer) withdraw its
+    // own request when its take is retired. Both are re-checked at each async
+    // boundary and immediately before deferred playback begins.
+    const authority = ++this._playTicket;
     // Identify the transport operation entitled to own the playback this play
     // starts. A caller may reserve a token beforehand so it can later stop ONLY
     // its own transport; otherwise a fresh operation id is minted here.
     const op = token ?? ++this._transportOp;
+    const alive = () => this._playTicket === authority && (valid === null || valid() !== false);
     try {
       const engine = await this.#ensureEngine();
-      if (!engine || ticket !== this._playTicket) return false;
+      if (!engine || !alive()) return false;
       await this._sync;
-      if (ticket !== this._playTicket) return false;
+      if (!alive()) return false;
       if (this.ctx.state !== 'running') await this.ctx.resume();
-      if (ticket !== this._playTicket) return false;
+      if (!alive()) return false; // request identity re-checked immediately before deferred playback begins
       engine.play(this.cueFrame);
       this._transportOwner = op;
       this.#emit('transport');
@@ -453,10 +461,11 @@ export class DawSession {
   transportToken() { return ++this._transportOp; }
 
   /**
-   * Stop only the playback owned by `token`. A stop, a newer play, or a
-   * takeover has already retired any older token, so a retired operation
-   * becomes a no-op instead of stopping the newer transport. Returns whether
-   * a stop was actually performed.
+   * Stop only the playback owned by `token`. This is the SECOND request-
+   * identity check (BLOCKER 1): a newer Play, a Stop, a takeover, or a
+   * withdrawn/retired request has already changed _transportOwner, so the
+   * retired operation's cleanup becomes a no-op instead of stopping the newer
+   * transport. Returns whether a stop was actually performed.
    */
   stopOwned(token) {
     if (!token || token !== this._transportOwner) return false;

@@ -156,11 +156,12 @@ const checks = [];
 // First Hearing bounces one or two candidate renders through the export path
 // before each take is written. Each measured candidate's render duration is
 // collected from session.lastAudition.candidates[*].measures.renderMs and added
-// to the browser evidence output, but ONLY when the report is a fresh,
-// completed audition for the take just measured (verified against the report's
-// existing turn/epoch lifecycle markers). Stale or missing evidence produces
-// an explicit failed check, never a silent PASS. The 60-second reply wait is
-// unchanged.
+// to the browser evidence output, but ONLY when the report is a TERMINAL
+// successful completion for the exact, currently-expected take request in the
+// ACTIVE project generation. A published-but-cancelled take, a stale turn, a
+// wrong request, or a report from a switched/reopened project is rejected with
+// an explicit failed check / absent-data status, never a silent PASS.
+// The 60-second reply wait is unchanged.
 const candidateRenderMs = [];
 let auditionTurnFloor = 0;
 let auditionEpochFloor = 0;
@@ -301,19 +302,30 @@ try {
   // wait is left exactly as it was. Stale/missing evidence -> explicit failed
   // check and an absent-data status, never a silent PASS.
   async function collectCandidateRenderMs(when, expectedCandidates) {
-    const report = await page.evaluate(() => {
-      const a = window.__arrangement?.session?.lastAudition;
-      return a ? {
-        ok: a.ok,
-        turn: a.turn,
-        epoch: a.epoch,
-        candidates: Array.isArray(a.candidates) ? a.candidates.map((c) => ({
-          label: c.label, measures: { renderMs: c.measures?.renderMs ?? null },
-        })) : null,
-      } : null;
+    const snapshot = await page.evaluate(() => {
+      const s = window.__arrangement?.session;
+      const a = s?.lastAudition;
+      return {
+        report: a ? {
+          ok: a.ok,
+          status: a.status,
+          turn: a.turn,
+          epoch: a.epoch,
+          requestId: a.requestId,
+          projectGeneration: a.projectGeneration,
+          candidates: Array.isArray(a.candidates) ? a.candidates.map((c) => ({
+            label: c.label, measures: { renderMs: c.measures?.renderMs ?? null },
+          })) : null,
+        } : null,
+        // Active project generation and the currently-expected take request.
+        projectGeneration: s?.transitions ?? 0,
+        expectedRequest: s?.activeAuditionRequest,
+      };
     });
-    const result = validateAuditionReport(report, {
+    const result = validateAuditionReport(snapshot.report, {
       floorTurn: auditionTurnFloor, floorEpoch: auditionEpochFloor, expectedCandidates,
+      expectedRequest: snapshot.expectedRequest,
+      projectGeneration: snapshot.projectGeneration,
     });
     if (!result.ok) {
       // Absent-data status: report no timings for this take and fail loudly.
@@ -325,8 +337,8 @@ try {
     auditionTurnFloor = result.turn;
     auditionEpochFloor = result.epoch;
     check(`timing evidence is fresh and complete for ${when}`, true,
-      `turn ${result.turn}, epoch ${result.epoch}, ${result.entries.length} candidate(s): ${result.entries.map((e) => `${e.renderMs} ms`).join(', ')}`);
-    console.log(`candidate render durations (${when}, turn ${result.turn}, epoch ${result.epoch}): ${JSON.stringify(result.entries)}`);
+      `request ${result.requestId}, turn ${result.turn}, generation ${snapshot.projectGeneration}, ${result.entries.length} candidate(s): ${result.entries.map((e) => `${e.renderMs} ms`).join(', ')}`);
+    console.log(`candidate render durations (${when}, request ${result.requestId}, turn ${result.turn}, generation ${snapshot.projectGeneration}): ${JSON.stringify(result.entries)}`);
   }
   const clips = () => page.evaluate(() => window.__arrangement.session.state.clips.map((clip) => ({
     id: clip.id,
