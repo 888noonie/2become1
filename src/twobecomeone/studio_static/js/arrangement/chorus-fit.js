@@ -249,6 +249,9 @@ export function arrangementPlans({ rank, sections = [], chorusBeat, bpb = 4, sec
     entranceBars: 2,
     bothSongs: true,
     transition: Boolean(handoffRow),
+    // The drum silence from the chorus to B's drums is this plan's idea. A
+    // measured audition names it as the chosen break, not as a dropout.
+    drumBreak: true,
     issues: handoffRow
       ? ['A’s drums stop at the chorus. B’s drums return when the vocal ends.']
       : ['A’s drums stop at the chorus. There is no second section to bring the drums back.'],

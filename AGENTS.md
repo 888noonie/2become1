@@ -321,6 +321,28 @@ Evidence, model runtime diagnosis and limits: `docs/the-maestro.md`.
   error. As of 2026-11-22 the GPU daemon segfaults (NVIDIA 620.70 module vs
   620.73 user space); do not claim a working model without a successful call.
 
+### The Producer measures its take (OPERATION FIRST HEARING)
+
+Evidence, measures and limits: `docs/first-hearing.md`.
+
+- Before `commitArrangement` writes a take, `auditionTake` builds the state
+  the write would produce on a scratch `EditEngine` from a snapshot, bounces
+  it with `DawSession.renderExcerpt` (the export's `compileRenderPlan` +
+  `renderOffline`, from frame 0, cut at the window end, optionally one lane
+  group) and measures it with `js/arrangement/audition.js`. It never renders
+  `session.edit.state` and writes nothing while measuring.
+- A drum dropout or level jump at the handoff triggers ONE alternative, the
+  drum crossfade (`trim.overlapBeats`). Fewer measured problems wins; a tie
+  keeps the take that was asked for. A plan's declared break (`drumBreak`)
+  is reported as chosen, not as a fault.
+- The audition opens `conv.loadBase` and `realise` inherits it with the
+  request's project and song stamps (`guard.inheritLoad`, `guard.engine`,
+  `guard.bank`). Every load and render re-checks turn, epoch, Take over, a
+  new arrangement and replaced songs. Lanes changed during the measurement:
+  the measurement is set aside and the reply says so.
+- The reply gives the numbers and says they are measurement, not listening.
+  Never say the Producer heard, liked or judged the music.
+
 ## Static assets
 
 - There is no byte ceiling. Record the total uncompressed bytes under

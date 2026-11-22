@@ -611,6 +611,34 @@ export class DawSession {
     return { wav, report, fileName: `${slug(saved.name)}.wav` };
   }
 
+  /**
+   * OPERATION FIRST HEARING: bounce a CANDIDATE ProjectState (never this
+   * session's own state object, and nothing is written to it) through the
+   * export path — the same compileRenderPlan, renderOffline, Signalsmith and
+   * limiter — up to `endBeat`. Rendering always starts at arrangement frame 0,
+   * so the excerpt's samples are the export's samples over that span; only
+   * the end is cut. `tracks` (lane indices) renders one lane group through the
+   * same chain, for measuring drums or vocals on their own.
+   */
+  async renderExcerpt(state, { endBeat, tracks = null } = {}) {
+    if (state === this.edit.state) throw new Error('render a candidate copy, not the live project');
+    if (!state.clips.length) throw new Error('there is nothing on the lanes to measure');
+    if (state.clips.length > EXPORT_CLIP_LIMIT) {
+      throw new Error(`the offline bounce renders at most ${EXPORT_CLIP_LIMIT} clips at once; this candidate has ${state.clips.length}`);
+    }
+    const plan = compileRenderPlan(state);
+    const bpm = state.transport.masterBpm;
+    const endFrame = Math.max(1, Math.round(endBeat * (60 / bpm) * plan.sampleRate));
+    plan.output = { ...plan.output, totalFrames: endFrame };
+    const keep = tracks ? new Set(tracks) : null;
+    const { audioBuffer, wallMs } = await this.deps.renderOffline(plan, this.buffers, {
+      ...this.deps.modules,
+      StretchFactory: this.deps.StretchFactory,
+      clipFilter: keep ? (clip) => keep.has(clip.trackIndex) : null,
+    });
+    return { l: audioBuffer.getChannelData(0), r: audioBuffer.getChannelData(1), sampleRate: plan.sampleRate, wallMs };
+  }
+
   async dispose() {
     this._disposed = true;
     await this.closeAudio().catch(() => {});

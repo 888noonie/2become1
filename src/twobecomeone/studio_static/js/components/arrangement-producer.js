@@ -18,6 +18,8 @@ import { GROUP_BASE, ROLES, SAMPLE_RATE, peaksFor } from '../arrangement/daw-ses
 import { beatsToSourceSeconds, sourceAdvanceRate } from '../arrangement/time-math.js';
 import { MIN_CLIP_DURATION_BEATS } from '../arrangement/time-math.js';
 import { applyIntent, buildIdea, clipObject, entranceRequest, fmtPos, keptOnLane, halfBeatOnly, laneIndex, localCommand, mmss, projectSummary, refusalText } from '../arrangement/producer-intent.js';
+import { EditEngine } from '../arrangement/edit-api.js';
+import { compareCandidates, describeMeasures, measureExcerpt } from '../arrangement/audition.js';
 import { DECK_REVISIONS, arrangementBeatForSource, arrangementPlans, bedDipPoints, chorusUtterance, creativeDirection, deckChoice, descriptorFrom, entrancePoints, explainCandidate, measurePlan, pickPlan, pitchFor, playbackSpeed, scoredRows, stylePlan, targetSection } from '../arrangement/chorus-fit.js';
 
 /**
@@ -724,16 +726,26 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     });
     const replaced = () => ({ ok: false, text: 'A new arrangement is open, so I have not placed it.' });
     const retired = () => conv.turn !== turn || stale(guard);
-    const engine = session.edit;
-    const bank = bankStamp();
+    // An audition that ran first hands over the project and songs it was asked
+    // about, so a change during its load or render is still seen here.
+    const engine = guard?.engine ?? session.edit;
+    const bank = guard?.bank ?? bankStamp();
+    if (session.edit !== engine) return replaced();
+    if (bankStamp() !== bank) return { ok: false, text: 'The songs on the lanes changed, so I have not placed it.' };
     const groups = session.groups();
     const ctx = { analyses: conv.analyses, groups, records: session.buffers };
     let built = buildIdea(session.state, spec, ctx);
     let loads = 0;
     // What the lanes held when the request was made. A field that changed by
     // hand while the passage loaded belongs to the musician: the write is dropped.
-    conv.loadBase = structuredClone(session.state);
-    conv.loadOwn = new Map();
+    // A measured audition already opened this snapshot when the take was
+    // asked for, and may have done the loading: a hand edit made during the
+    // audition is then judged against the lanes from before it.
+    const inherited = Boolean(guard?.inheritLoad && conv.loadBase);
+    if (!inherited) {
+      conv.loadBase = structuredClone(session.state);
+      conv.loadOwn = new Map();
+    }
     const abort = new AbortController();
     conv.loadAbort = abort;
     const dropLoad = () => {
@@ -778,7 +790,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     // The value before the load, or the value a Producer write left during it.
     const baseOf = (f) => (own.has(f.key) ? own.get(f.key) : f.read(asked));
     let handKeys = new Set();
-    if (loads && asked) {
+    if ((loads || inherited) && asked) {
       // A field changed by hand while the passage loaded keeps the hand value:
       // that field is left out of the write. If it is the Producer clip being
       // rewritten, the whole write is dropped, since the passage was that clip.
@@ -1349,7 +1361,18 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     conv.plan = plan;
     conv.planStyle = style;
     if (conv.cancelled || conv.mode !== 'decks') return 'The decks are yours, so I have not placed it.';
-    const guard = { epoch: conv.epoch, mode: 'decks' };
+    // OPERATION FIRST HEARING: render the take (and one measured alternative)
+    // through the export path before anything is written, then choose.
+    const audition = await auditionTake(outcome.spec, plan, bpb);
+    if (audition.stopped) {
+      conv.plan = priorPlan;
+      conv.loadBase = null;
+      conv.loadOwn = null;
+      return audition.text;
+    }
+    if (audition.spec) outcome.spec = audition.spec;
+    if (audition.crossfade) conv.plan = { ...plan, crossfade: true };
+    const guard = { epoch: conv.epoch, mode: 'decks', inheritLoad: true, engine: audition.engine, bank: audition.bank };
     const engine = session.edit;
     const heard = await realise(outcome.spec, guard);
     if (!heard.ok) conv.plan = priorPlan;
@@ -1394,7 +1417,232 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     const unsure = found.rank.ask ? ' The readings were close, so this is a choice, not a proof.' : '';
     const heardWord = playing ? "It's playing." : "It's on the lanes.";
     const handoff = plan.transition ? 'the handoff is a real edit' : 'this sketch has no later handoff';
-    return `${plan.title}. ${reading.count} measurable checks held: both songs are in it, ${handoff}, and no pitch was applied. I did not audition the audio.${keptLine}${layerLine}${issue}${unsure} ${heardWord}`;
+    return `${plan.title}. ${reading.count} measurable checks held: both songs are in it, ${handoff}, and no pitch was applied.${audition.line}${keptLine}${layerLine}${issue}${unsure} ${heardWord}`;
+  }
+
+  // ------------------------------------------------ OPERATION FIRST HEARING
+  //
+  // A candidate is measured on a scratch EditEngine built from a snapshot of
+  // the lanes: the musician's project, its undo history and the sources are
+  // never touched. The scratch copy gets exactly the write realise() would
+  // make (a heard idea is set aside first), and DawSession.renderExcerpt
+  // bounces it through the export path. These are signal measurements only.
+
+  /** The ProjectState a spec would produce, without writing it. */
+  async function candidateState(specIn, gone) {
+    const groups = session.groups();
+    const ctx = { analyses: conv.analyses, groups, records: session.buffers };
+    const spec = respectKept(followTempo(structuredClone(specIn)));
+    const scratch = new EditEngine({ project: session.edit.snapshot() });
+    if (idea?.hearing === 'idea') {
+      const rewritten = new Set([spec.main, ...(spec.parts ?? [])].filter((part) => part?.clipId).map((part) => part.clipId));
+      for (const id of Object.keys(spec.clips ?? {})) rewritten.add(id);
+      const revert = [];
+      for (const f of [...idea.fields].reverse()) {
+        const id = String(f.key).endsWith(':clip') ? f.key.slice(0, -5) : null;
+        if (idea.touched.has(f.key) && !(id && rewritten.has(id))) continue;
+        const v = idea.before.get(f.key);
+        if (!same(f.read(scratch.state), v)) revert.push(...flat(f.command(scratch.state, v)));
+      }
+      if (revert.length) scratch.run({ name: 'batch', args: { commands: revert } });
+    }
+    let built = buildIdea(scratch.state, spec, ctx);
+    let loads = 0;
+    while (built.needsSource && loads < 6) {
+      const abort = new AbortController();
+      conv.loadAbort = abort;
+      try { await session.loadSource(built.needsSource, { signal: abort.signal }); } finally {
+        if (conv.loadAbort === abort) conv.loadAbort = null;
+      }
+      if (gone()) return null;
+      loads += 1;
+      built = buildIdea(scratch.state, spec, ctx);
+    }
+    if (built.refusal) throw new Error(built.refusal);
+    if (built.needsSource) throw new Error('a passage did not load');
+    const commands = built.fields.flatMap((f) => flat(f.command(scratch.state, f.value)));
+    if (commands.length) scratch.run({ name: 'batch', args: { commands } });
+    return scratch.snapshot();
+  }
+
+  /**
+   * The same take with the outgoing drums running on under the incoming
+   * drums for the length of their entrance: a crossfade instead of two fades
+   * that meet at zero. Null when the plan has no drum handoff to repair.
+   */
+  function crossfadeVariant(spec, plan, bpb) {
+    if (plan.drumBreak) return null;
+    const next = structuredClone(spec);
+    let changed = false;
+    for (const trim of next.trims ?? []) {
+      if (trim.stem !== 'drums') continue;
+      const near = (beat) => Number.isFinite(beat) && Math.abs(beat - trim.endBeat) < 1e-6;
+      const incoming = trim.atVocalEnd
+        ? (next.parts ?? []).find((part) => part.stem === 'drums' && part.afterVocal)
+        : [next.main, ...(next.parts ?? [])].find((part) => part?.stem === 'drums' && near(part.startBeat));
+      if (!incoming) continue;
+      const curve = next.envelopes?.[laneIndex(incoming.song, 'drums')];
+      const rise = curve?.length > 1 ? curve.at(-1).beat - curve[0].beat : 0;
+      trim.overlapBeats = Math.max(incoming.fadeIn || 0, rise, bpb);
+      changed = true;
+    }
+    return changed ? next : null;
+  }
+
+  /** Where the take's entrances, handoff and any chosen break sit on the candidate lanes. */
+  function marksFor(state, spec, plan, bpb) {
+    const clipOf = (id) => state.clips.find((clip) => clip.id === id);
+    const busOf = (stem, song) => (stem === 'drums' ? 'drums' : stem === 'vocals' ? `vocals${song}` : null);
+    const main = clipOf(spec.main.clipId);
+    if (!main) return null;
+    const entrances = [];
+    const mainBus = busOf(spec.main.stem, spec.main.song);
+    if (mainBus) entrances.push({ bus: mainBus, beat: main.timelineStartBeat, label: `the ${spec.main.song} ${spec.main.stem}` });
+    let handoffBeat = spec.main.stem === 'drums' ? main.timelineStartBeat : null;
+    let returnFade = spec.main.stem === 'drums' ? main.fadeInBeats : 0;
+    for (const part of spec.parts ?? []) {
+      const clip = clipOf(part.clipId);
+      if (!clip) continue;
+      const bus = busOf(part.stem, part.song);
+      if (bus) entrances.push({ bus, beat: clip.timelineStartBeat, label: `the ${part.song} ${part.stem}` });
+      if (part.stem === 'drums' && handoffBeat == null) {
+        handoffBeat = clip.timelineStartBeat;
+        returnFade = clip.fadeInBeats;
+      }
+    }
+    const mainEnd = main.timelineStartBeat + main.durationBeats;
+    if (handoffBeat == null) handoffBeat = mainEnd;
+    const breaks = [];
+    if (plan.drumBreak) {
+      const from = (spec.trims ?? []).find((trim) => trim.stem === 'drums')?.endBeat;
+      // The break runs until the drums are back, including their fade-in.
+      if (Number.isFinite(from)) breaks.push({ bus: 'drums', fromBeat: from, toBeat: handoffBeat + (returnFade || 0), reason: plan.title });
+    }
+    const lastEnd = Math.max(...state.clips.map((clip) => clip.timelineStartBeat + clip.durationBeats));
+    let startBeat = Math.max(0, Math.min(main.timelineStartBeat, handoffBeat) - bpb);
+    const endBeat = Math.min(lastEnd, Math.max(handoffBeat, main.timelineStartBeat) + 2 * bpb);
+    // Bound the measured span to about 40 s; keep the handoff in it.
+    const spb = 60 / state.transport.masterBpm;
+    if ((endBeat - startBeat) * spb > 40) startBeat = Math.max(0, endBeat - Math.floor(40 / spb));
+    return { window: { startBeat, endBeat }, marks: { handoffBeat, entrances, breaks } };
+  }
+
+  /**
+   * Bounce the mix and the drum and vocal lane groups in parallel. A lane
+   * group whose clips, track settings and sources match a group already
+   * rendered for the other candidate is not rendered twice: its samples
+   * would be the same.
+   */
+  async function measureCandidate(state, where, cache) {
+    const endBeat = where.window.endBeat;
+    const groups = { drums: [laneIndex('A', 'drums'), laneIndex('B', 'drums')], vocalsA: [laneIndex('A', 'vocals')], vocalsB: [laneIndex('B', 'vocals')] };
+    const keyOf = (tracks) => JSON.stringify([endBeat, state.transport, state.master ?? null, tracks.map((t) => [
+      state.tracks[t], state.clips.filter((clip) => clip.trackIndex === t).map((clip) => [clip, state.assets[clip.assetId]?.bufferReference]),
+    ])]);
+    const jobs = [['mix', null]];
+    for (const [name, tracks] of Object.entries(groups)) {
+      if (state.clips.some((clip) => tracks.includes(clip.trackIndex))) jobs.push([name, tracks]);
+    }
+    const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const rendered = await Promise.all(jobs.map(([name, tracks]) => {
+      if (!tracks) return session.renderExcerpt(state, { endBeat });
+      const key = keyOf(tracks);
+      if (!cache.has(key)) cache.set(key, session.renderExcerpt(state, { endBeat, tracks }));
+      return cache.get(key);
+    }));
+    const wallMs = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0;
+    const mix = rendered[0];
+    const buses = Object.fromEntries(jobs.slice(1).map(([name], i) => [name, rendered[i + 1]]));
+    const measures = measureExcerpt({
+      mix, buses, sampleRate: mix.sampleRate, bpm: state.transport.masterBpm,
+      beatsPerBar: state.transport.timeSignature[0], window: where.window, marks: where.marks,
+    });
+    return { ...measures, renderMs: Math.round(wallMs), renders: jobs.length };
+  }
+
+  /**
+   * Render and measure the take, and a crossfade alternative when there is a
+   * drum handoff. Returns the spec to write, or `stopped` when control moved.
+   */
+  async function auditionTake(spec, plan, bpb) {
+    const unheard = ' I did not audition the audio.';
+    const turn = conv.turn;
+    const epoch = conv.epoch;
+    const engine = session.edit;
+    const bank = bankStamp();
+    if (typeof session.renderExcerpt !== 'function') return { line: unheard, engine, bank };
+    const serial = editingSerial();
+    const gone = () => conv.turn !== turn || conv.epoch !== epoch || conv.cancelled === true || conv.mode !== 'decks';
+    // The lanes as the take was asked for. realise() inherits this snapshot,
+    // so a hand edit made while the audition loads or renders keeps the hand value.
+    conv.loadBase = structuredClone(session.state);
+    conv.loadOwn = new Map();
+    const stopped = () => ({ stopped: true, text: conv.mode === 'you-play' ? 'You play is on, so I have not placed it.' : 'The decks are yours, so I have not placed it.' });
+    // Why the audition must stop, checked after every load and every render.
+    const halt = () => {
+      if (gone()) return stopped();
+      if (session.edit !== engine) return { stopped: true, text: 'A new arrangement is open, so I have not placed it.' };
+      if (bankStamp() !== bank) return { stopped: true, text: 'The songs on the lanes changed, so I have not placed it.' };
+      return null;
+    };
+    const candidates = [{ label: 'as planned', spec }];
+    const cache = new Map();
+    const measure = async (c) => {
+      const state = await candidateState(c.spec, () => Boolean(halt()));
+      if (!state || halt()) return false;
+      const where = marksFor(state, c.spec, plan, bpb);
+      if (!where) throw new Error('the take did not place its main clip');
+      c.measures = await measureCandidate(state, where, cache);
+      return !halt();
+    };
+    say('Rendering and measuring the take before I place it…');
+    try {
+      if (!(await measure(candidates[0]))) return halt() ?? stopped();
+      // The alternative is built only when the measurement found something it
+      // can repair: a drum dropout, or a level jump, at the handoff.
+      const repairable = candidates[0].measures.problems.some((code) => code === 'DRUM_DROPOUT' || code === 'LEVEL_JUMP');
+      const alt = repairable ? crossfadeVariant(spec, plan, bpb) : null;
+      if (alt) {
+        candidates.push({ label: 'with a drum crossfade', spec: alt, crossfade: true });
+        say('The drums drop out at the handoff in what I measured. Measuring a crossfade before I place it…');
+        if (!(await measure(candidates[1]))) return halt() ?? stopped();
+      }
+    } catch (err) {
+      if (halt()) return halt();
+      session.lastAudition = { ok: false, error: err.message };
+      return { engine, bank, line: ` I could not render the take to measure it (${err.message}), so I did not audition the audio.` };
+    }
+    if (halt()) return halt();
+    if (editingSerial() !== serial) {
+      session.lastAudition = { ok: false, error: 'the lanes changed during the measurement' };
+      return { engine, bank, line: ' The lanes changed while I measured, so I set the measurement aside and did not audition the audio.' };
+    }
+    const verdict = compareCandidates(candidates);
+    const chosen = verdict.choice;
+    const m = candidates[0].measures;
+    const span = `${fmtPos(m.window.startBeat, bpb)} to ${fmtPos(m.window.endBeat, bpb)}`;
+    session.lastAudition = {
+      ok: true,
+      plan: plan.id,
+      chosen: chosen.label,
+      reason: verdict.reason,
+      candidates: candidates.map((c) => ({ label: c.label, crossfade: Boolean(c.crossfade), measures: c.measures })),
+    };
+    const heardAs = candidates.map((c) => `${c.label[0].toUpperCase()}${c.label.slice(1)}: ${describeMeasures(c.measures)}`).join('. ');
+    const choice = candidates.length > 1
+      ? ` I used the take ${chosen.label}, because ${verdict.reason}.`
+      : '';
+    const remaining = chosen.measures.findings.filter((f) => f.kind === 'problem').map((f) => f.text);
+    const left = remaining.length ? ` Still measured: ${remaining.join('; ')}.` : '';
+    const chosenBreak = chosen.measures.findings.find((f) => f.code === 'CHOSEN_DRUM_BREAK' || f.code === 'CHOSEN_SILENCE');
+    const breakLine = chosenBreak ? ` ${chosenBreak.text[0].toUpperCase()}${chosenBreak.text.slice(1)}.` : '';
+    return {
+      engine,
+      bank,
+      spec: chosen.spec,
+      crossfade: Boolean(chosen.crossfade),
+      line: ` Before placing it I rendered ${span} (${m.window.seconds} s) through the export engine and measured the signal. That is measurement, not listening: I did not judge how it sounds. ${heardAs}.${choice}${breakLine}${left}`,
+    };
   }
 
   async function harmonyTurn(request) {

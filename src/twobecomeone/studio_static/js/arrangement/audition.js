@@ -1,0 +1,304 @@
+// js/arrangement/audition.js — measure a rendered candidate excerpt.
+//
+// OPERATION FIRST HEARING. The Producer renders a candidate arrangement through
+// the export path (compileRenderPlan + renderOffline, see
+// DawSession.renderExcerpt) and this module measures the PCM that came back.
+// Nothing here renders, edits or decides taste. Every number is a signal
+// measurement of the excerpt: levels in 50 ms frames, peaks, and where a lane
+// group is silent. A chosen break is named by the plan and is not a fault.
+//
+// Inputs are plain Float32Arrays at the plan's sample rate, so the same
+// functions run in Node tests on generated signals and in the browser on the
+// real bounce.
+
+export const FRAME_SEC = 0.05;
+/** A 50 ms frame of the mix below this is silence. */
+export const SILENCE_DBFS = -50;
+/** A lane group this far below its own running level has dropped out. */
+export const DROPOUT_DB = 12;
+/** Shorter gaps are a transient or a drum hit's decay, not a dropout. */
+export const MIN_GAP_SEC = 0.2;
+/** The space between sparse hits is not silence; an edit's hole is longer. */
+export const MIN_SILENCE_SEC = 0.5;
+/** Both vocal groups within this of their own loud level count as singing together. */
+export const VOCAL_ACTIVE_DB = 12;
+export const VOCAL_FLOOR_DBFS = -45;
+export const VOCAL_OVERLAP_SEC = 0.5;
+/** Level step across a handoff that is reported as a jump. */
+export const LEVEL_JUMP_DB = 6;
+/** Sample magnitude counted as full scale. */
+export const FULL_SCALE = 0.999;
+export const ENTRANCE_TOLERANCE_SEC = 0.1;
+const FLOOR_DB = -120;
+
+const db = (power) => (power > 1e-12 ? 10 * Math.log10(power) : FLOOR_DB);
+const r1 = (v) => (Number.isFinite(v) ? Math.round(v * 10) / 10 : v);
+const r2 = (v) => (Number.isFinite(v) ? Math.round(v * 100) / 100 : v);
+
+/** RMS level (dBFS) of every 50 ms frame of [startFrame, endFrame) across channels. */
+export function envelopeDb(channels, sampleRate, startFrame = 0, endFrame = null, frameSec = FRAME_SEC) {
+  const end = endFrame ?? channels[0].length;
+  const hop = Math.max(1, Math.round(frameSec * sampleRate));
+  const count = Math.max(0, Math.floor((end - startFrame) / hop));
+  const out = new Float64Array(count);
+  for (let k = 0; k < count; k += 1) {
+    let sum = 0;
+    const a = startFrame + k * hop;
+    for (const ch of channels) {
+      for (let i = a; i < a + hop; i += 1) {
+        const v = ch[i] ?? 0;
+        sum += v * v;
+      }
+    }
+    out[k] = db(sum / (hop * channels.length));
+  }
+  return { db: out, hop, startFrame, sampleRate, frameSec: hop / sampleRate };
+}
+
+/** Peak, samples at full scale and non-finite samples over [startFrame, endFrame). */
+export function peakOf(channels, startFrame = 0, endFrame = null) {
+  const end = endFrame ?? channels[0].length;
+  let peak = 0;
+  let overs = 0;
+  let nonFinite = 0;
+  for (const ch of channels) {
+    for (let i = startFrame; i < end; i += 1) {
+      const v = ch[i];
+      if (!Number.isFinite(v)) { nonFinite += 1; continue; }
+      const a = Math.abs(v);
+      if (a > peak) peak = a;
+      if (a >= FULL_SCALE) overs += 1;
+    }
+  }
+  return { peak, peakDbfs: peak > 0 ? 20 * Math.log10(peak) : -Infinity, overs, nonFinite };
+}
+
+/** Contiguous runs of frames where `pred(k)` holds: [{from, to}) in frame indices. */
+export function runsWhere(count, pred) {
+  const out = [];
+  let from = -1;
+  for (let k = 0; k < count; k += 1) {
+    if (pred(k)) { if (from < 0) from = k; } else if (from >= 0) { out.push({ from, to: k }); from = -1; }
+  }
+  if (from >= 0) out.push({ from, to: count });
+  return out;
+}
+
+function percentile(values, p) {
+  const v = [...values].filter((x) => x > FLOOR_DB).sort((a, b) => a - b);
+  if (!v.length) return FLOOR_DB;
+  return v[Math.min(v.length - 1, Math.max(0, Math.round(p * (v.length - 1))))];
+}
+
+/** Energy average over a centred span of `width` frames: drum hits decay
+ *  between beats, so continuity is read over one beat, not one 50 ms frame. */
+export function smoothDb(env, width) {
+  const n = env.length;
+  const half = Math.max(0, Math.floor(width / 2));
+  const power = Array.from(env, (v) => 10 ** (v / 10));
+  const prefix = new Float64Array(n + 1);
+  for (let k = 0; k < n; k += 1) prefix[k + 1] = prefix[k] + power[k];
+  const out = new Float64Array(n);
+  for (let k = 0; k < n; k += 1) {
+    const a = Math.max(0, k - half);
+    const b = Math.min(n, k + half + 1);
+    out[k] = db((prefix[b] - prefix[a]) / (b - a));
+  }
+  return out;
+}
+
+function meanDb(env, from, to) {
+  let sum = 0;
+  let n = 0;
+  for (let k = Math.max(0, from); k < Math.min(env.length, to); k += 1) { sum += 10 ** (env[k] / 10); n += 1; }
+  return n ? db(sum / n) : FLOOR_DB;
+}
+
+/**
+ * Measure one rendered excerpt.
+ *
+ * @param {object} input
+ * @param {{l: Float32Array, r: Float32Array}} input.mix  the full mix bounce
+ * @param {Record<string, {l, r}>} input.buses  lane-group bounces (drums, vocalsA, vocalsB)
+ * @param {number} input.sampleRate
+ * @param {number} input.bpm
+ * @param {number} input.beatsPerBar
+ * @param {{startBeat: number, endBeat: number}} input.window  measured span
+ * @param {{handoffBeat?: number|null, entrances?: Array<{bus, beat, label}>,
+ *          breaks?: Array<{bus, fromBeat, toBeat, reason}>}} input.marks
+ */
+export function measureExcerpt({ mix, buses = {}, sampleRate, bpm, beatsPerBar = 4, window, marks = {} }) {
+  const spb = 60 / bpm;
+  const frameOf = (beat) => Math.round(beat * spb * sampleRate);
+  const startFrame = frameOf(window.startBeat);
+  const endFrame = Math.min(frameOf(window.endBeat), mix.l.length);
+  const envMix = envelopeDb([mix.l, mix.r], sampleRate, startFrame, endFrame);
+  const hopSec = envMix.frameSec;
+  const beatAt = (k) => window.startBeat + (k * hopSec) / spb;
+  const kAt = (beat) => Math.round(((beat - window.startBeat) * spb) / hopSec);
+  const breaks = (marks.breaks ?? []).filter((b) => Number.isFinite(b.fromBeat) && Number.isFinite(b.toBeat));
+  const inBreak = (bus, fromBeat, toBeat) => breaks.find((b) => (b.bus === bus || b.bus === 'mix')
+    && fromBeat >= b.fromBeat - 0.5 && toBeat <= b.toBeat + 0.5);
+  const bar = beatsPerBar;
+  const findings = [];
+  const out = {
+    window: { startBeat: r2(window.startBeat), endBeat: r2(window.endBeat), seconds: r2((endFrame - startFrame) / sampleRate) },
+    frameMs: Math.round(hopSec * 1000),
+  };
+
+  // Peak and clipping over the excerpt.
+  const peak = peakOf([mix.l, mix.r], startFrame, endFrame);
+  out.peakDbfs = r2(peak.peakDbfs);
+  out.samplesAtFullScale = peak.overs;
+  out.nonFiniteSamples = peak.nonFinite;
+  if (peak.overs > 0 || peak.nonFinite > 0) {
+    findings.push({ code: 'CLIPPING', kind: 'problem', text: `${peak.overs} samples reached full scale (peak ${r2(peak.peakDbfs)} dBFS)` });
+  }
+
+  // Silence in the mix: chosen when a plan break covers it.
+  const silent = runsWhere(envMix.db.length, (k) => envMix.db[k] < SILENCE_DBFS)
+    .filter((run) => (run.to - run.from) * hopSec >= MIN_SILENCE_SEC);
+  out.silences = silent.map((run) => {
+    const fromBeat = beatAt(run.from);
+    const toBeat = beatAt(run.to);
+    const chosen = inBreak('mix', fromBeat, toBeat);
+    const item = { fromBeat: r2(fromBeat), toBeat: r2(toBeat), seconds: r2((run.to - run.from) * hopSec), chosen: Boolean(chosen) };
+    findings.push(chosen
+      ? { code: 'CHOSEN_SILENCE', kind: 'note', text: `the mix is silent for ${item.seconds} s from beat ${item.fromBeat}, inside the break the plan chose` }
+      : { code: 'SILENCE', kind: 'problem', text: `the mix is silent for ${item.seconds} s from beat ${item.fromBeat}` });
+    return item;
+  });
+
+  // Per-bar loudness of the mix and the biggest bar-to-bar step.
+  const framesPerBar = Math.max(1, Math.round((bar * spb) / hopSec));
+  const bars = [];
+  for (let k = 0; k + framesPerBar <= envMix.db.length; k += framesPerBar) bars.push(r1(meanDb(envMix.db, k, k + framesPerBar)));
+  out.barLoudnessDb = bars;
+  let jump = 0;
+  for (let i = 1; i < bars.length; i += 1) if (Math.abs(bars[i] - bars[i - 1]) > Math.abs(jump)) jump = bars[i] - bars[i - 1];
+  out.largestBarStepDb = r1(jump);
+
+  const busEnv = {};
+  for (const [name, pcm] of Object.entries(buses)) busEnv[name] = envelopeDb([pcm.l, pcm.r], sampleRate, startFrame, endFrame).db;
+
+  const handoff = Number.isFinite(marks.handoffBeat) ? marks.handoffBeat : null;
+  if (handoff != null && handoff > window.startBeat && handoff < window.endBeat) {
+    // Level balance across the transition: one bar either side of the handoff.
+    const k = kAt(handoff);
+    const before = meanDb(envMix.db, k - framesPerBar, k);
+    const after = meanDb(envMix.db, k, k + framesPerBar);
+    out.handoff = { beat: r2(handoff), mixBeforeDb: r1(before), mixAfterDb: r1(after), mixStepDb: r1(after - before) };
+    const breakHere = inBreak('drums', handoff - bar, handoff + bar) || inBreak('mix', handoff - bar, handoff + bar);
+    if (Math.abs(after - before) > LEVEL_JUMP_DB && !breakHere) {
+      findings.push({ code: 'LEVEL_JUMP', kind: 'problem', text: `the mix moves ${r1(after - before)} dB across the handoff at beat ${r2(handoff)}` });
+    }
+
+    // Drum continuity: the drum group's one-beat energy from one bar before
+    // to one bar after the handoff, against its own loud level in the excerpt.
+    const drums = busEnv.drums ? smoothDb(busEnv.drums, Math.round(spb / hopSec)) : null;
+    if (drums) {
+      const ref = percentile(drums, 0.75);
+      const a = Math.max(0, k - framesPerBar);
+      const b = Math.min(drums.length, k + framesPerBar);
+      let lowest = Infinity;
+      for (let i = a; i < b; i += 1) lowest = Math.min(lowest, drums[i]);
+      const gaps = runsWhere(b - a, (i) => drums[a + i] < ref - DROPOUT_DB)
+        .filter((run) => (run.to - run.from) * hopSec >= MIN_GAP_SEC)
+        .map((run) => ({ fromBeat: beatAt(a + run.from), toBeat: beatAt(a + run.to), seconds: (run.to - run.from) * hopSec }));
+      const longest = gaps.reduce((m, g) => (g.seconds > (m?.seconds ?? 0) ? g : m), null);
+      out.drums = {
+        referenceDb: r1(ref),
+        lowestDb: r1(lowest),
+        lowestBelowReferenceDb: r1(lowest - ref),
+        gapSeconds: r2(longest?.seconds ?? 0),
+        gapFromBeat: longest ? r2(longest.fromBeat) : null,
+      };
+      if (longest) {
+        const chosen = inBreak('drums', longest.fromBeat, longest.toBeat);
+        out.drums.chosen = Boolean(chosen);
+        findings.push(chosen
+          ? { code: 'CHOSEN_DRUM_BREAK', kind: 'note', text: `the drums stop for ${r2(longest.seconds)} s at beat ${r2(longest.fromBeat)}: the break this plan chose` }
+          : { code: 'DRUM_DROPOUT', kind: 'problem', text: `the drums fall ${r1(ref - lowest)} dB below their level for ${r2(longest.seconds)} s at the handoff (beat ${r2(longest.fromBeat)})` });
+      }
+    }
+  }
+
+  // Vocals singing together: both groups near their own loud level.
+  if (busEnv.vocalsA && busEnv.vocalsB) {
+    const ra = percentile(busEnv.vocalsA, 0.9);
+    const rb = percentile(busEnv.vocalsB, 0.9);
+    const active = (env, ref, k) => env[k] > VOCAL_FLOOR_DBFS && env[k] > ref - VOCAL_ACTIVE_DB;
+    const n = Math.min(busEnv.vocalsA.length, busEnv.vocalsB.length);
+    let both = 0;
+    for (let k = 0; k < n; k += 1) if (active(busEnv.vocalsA, ra, k) && active(busEnv.vocalsB, rb, k)) both += 1;
+    out.vocalOverlapSeconds = r2(both * hopSec);
+    if (both * hopSec >= VOCAL_OVERLAP_SEC) {
+      findings.push({ code: 'VOCAL_OVERLAP', kind: 'problem', text: `both songs' vocals sound together for ${r2(both * hopSec)} s` });
+    }
+  }
+
+  // Did each planned entrance start where it was placed?
+  out.entrances = [];
+  for (const entry of marks.entrances ?? []) {
+    const env = busEnv[entry.bus];
+    if (!env || !(entry.beat >= window.startBeat && entry.beat < window.endBeat)) continue;
+    const k0 = Math.max(0, kAt(entry.beat) - 2);
+    const quietBefore = k0 === 0 || env[k0] < SILENCE_DBFS;
+    let onset = null;
+    for (let k = k0; k < env.length; k += 1) if (env[k] >= SILENCE_DBFS) { onset = k; break; }
+    const delaySec = onset == null ? null : r2(((beatAt(onset) - entry.beat) * spb));
+    out.entrances.push({ label: entry.label, plannedBeat: r2(entry.beat), firstSoundBeat: onset == null ? null : r2(beatAt(onset)), delaySec, quietBefore });
+    if (onset == null) {
+      findings.push({ code: 'ENTRANCE_MISSING', kind: 'problem', text: `${entry.label} makes no sound in the excerpt after beat ${r2(entry.beat)}` });
+    } else if (quietBefore && Math.abs(delaySec) > ENTRANCE_TOLERANCE_SEC) {
+      findings.push({ code: 'ENTRANCE_OFFSET', kind: 'note', text: `${entry.label} is first heard ${delaySec} s ${delaySec > 0 ? 'after' : 'before'} its planned beat` });
+    }
+  }
+
+  out.findings = findings;
+  out.problems = findings.filter((f) => f.kind === 'problem').map((f) => f.code);
+  return out;
+}
+
+/**
+ * Compare measured candidates. Fewer measured problems wins; on a tie the
+ * first candidate (the one the musician or the plan asked for) stays, so a
+ * repair never replaces a creative choice for nothing. This is a technical
+ * comparison, not a taste score.
+ */
+export function compareCandidates(candidates) {
+  const scored = candidates.filter((c) => c && c.measures);
+  if (!scored.length) return { choice: null, reason: 'nothing was measured' };
+  let best = scored[0];
+  for (const c of scored.slice(1)) {
+    if (c.measures.problems.length < best.measures.problems.length) best = c;
+  }
+  const first = scored[0];
+  if (best === first) {
+    return {
+      choice: first,
+      reason: first.measures.problems.length
+        ? `the alternative did not measure fewer problems (${scored.map((c) => `${c.label}: ${c.measures.problems.length}`).join(', ')})`
+        : 'it measured no problems',
+    };
+  }
+  const fixed = first.measures.problems.filter((code) => !best.measures.problems.includes(code));
+  return { choice: best, reason: `it removed ${fixed.join(', ').toLowerCase().replace(/_/g, ' ')} and added none` };
+}
+
+/** One plain sentence of the numbers that matter for a reply. */
+export function describeMeasures(m) {
+  const parts = [`peak ${m.peakDbfs} dBFS`, `${m.samplesAtFullScale} samples at full scale`];
+  if (m.drums) {
+    parts.push(m.drums.gapSeconds
+      ? `drums ${-m.drums.lowestBelowReferenceDb} dB down for ${m.drums.gapSeconds} s at the handoff${m.drums.chosen ? ' (the chosen break)' : ''}`
+      : `drums never more than ${-m.drums.lowestBelowReferenceDb} dB below their level at the handoff`);
+  }
+  if (m.handoff) parts.push(`mix ${m.handoff.mixStepDb >= 0 ? '+' : ''}${m.handoff.mixStepDb} dB across the handoff`);
+  if (Number.isFinite(m.vocalOverlapSeconds)) parts.push(`vocals together ${m.vocalOverlapSeconds} s`);
+  const late = (m.entrances ?? []).filter((e) => e.delaySec != null);
+  if (late.length) parts.push(late.map((e) => `${e.label} first heard ${e.delaySec >= 0 ? '+' : ''}${e.delaySec} s from its beat`).join(', '));
+  const silent = (m.silences ?? []).filter((s) => !s.chosen);
+  if (silent.length) parts.push(`${silent.length} unplanned silence${silent.length === 1 ? '' : 's'}`);
+  return parts.join(', ');
+}

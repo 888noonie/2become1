@@ -1,0 +1,127 @@
+// OPERATION FIRST HEARING: the excerpt measures on generated signals.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import {
+  compareCandidates, describeMeasures, envelopeDb, measureExcerpt, peakOf, runsWhere,
+} from '../../../src/twobecomeone/studio_static/js/arrangement/audition.js';
+
+const SR = 48000;
+const BPM = 120; // 0.5 s per beat, 2 s per bar
+const frame = (beat) => Math.round(beat * 0.5 * SR);
+
+/** Drum-like noise hits on every beat over [fromBeat, toBeat), with a linear gain shape. */
+function drums(total, fromBeat, toBeat, shape = () => 1, seed = 7) {
+  const out = new Float32Array(total);
+  let x = seed;
+  for (let i = frame(fromBeat); i < Math.min(total, frame(toBeat)); i += 1) {
+    x = (x * 1103515245 + 12345) % 2147483648;
+    const inBeat = (i % (SR / 2)) / SR; // seconds into the beat
+    out[i] = 0.4 * ((x / 2147483648) * 2 - 1) * Math.exp(-inBeat * 12) * shape(i / SR / 0.5);
+  }
+  return out;
+}
+
+function tone(total, fromBeat, toBeat, amp = 0.2, hz = 220) {
+  const out = new Float32Array(total);
+  for (let i = frame(fromBeat); i < Math.min(total, frame(toBeat)); i += 1) out[i] = amp * Math.sin((2 * Math.PI * hz * i) / SR);
+  return out;
+}
+
+const sum = (...xs) => xs.reduce((acc, x) => acc.map((v, i) => v + x[i]), new Float32Array(xs[0].length));
+const st = (x) => ({ l: x, r: x });
+const fadeOut = (from, to) => (b) => (b < from ? 1 : b >= to ? 0 : (to - b) / (to - from));
+const fadeIn = (from, to) => (b) => (b < from ? 0 : b >= to ? 1 : (b - from) / (to - from));
+
+// The Maestro handoff, as it was written: A's drums fade out over the last 2
+// beats before beat 16, B's drums fade in over the next 4.
+function handoff({ overlap = false } = {}) {
+  const total = frame(24);
+  const a = overlap ? drums(total, 0, 20, fadeOut(16, 20)) : drums(total, 0, 16, fadeOut(14, 16));
+  const b = drums(total, 16, 24, fadeIn(16, 20), 99);
+  const vocalsA = tone(total, 0, 8, 0.15, 330);
+  const vocalsB = tone(total, 8, 16, 0.15, 220);
+  const drumBus = sum(a, b);
+  return { mix: st(sum(drumBus, vocalsA, vocalsB)), buses: { drums: st(drumBus), vocalsA: st(vocalsA), vocalsB: st(vocalsB) } };
+}
+
+const base = { sampleRate: SR, bpm: BPM, beatsPerBar: 4, window: { startBeat: 4, endBeat: 24 } };
+
+test('envelope, peak and runs measure what was generated', () => {
+  const x = tone(SR, 0, 1, 0.5);
+  const env = envelopeDb([x, x], SR, 0, SR);
+  assert.equal(env.db.length, 20);
+  assert.ok(Math.abs(env.db[3] - 20 * Math.log10(0.5 / Math.SQRT2)) < 0.1, `${env.db[3]}`); // sine RMS
+  assert.ok(env.db[19] < -100, 'the second half-second is silent');
+  const p = peakOf([new Float32Array([0.2, -1, 0.5]), new Float32Array([0, 0.9995, Number.NaN])]);
+  assert.equal(p.overs, 2);
+  assert.equal(p.nonFinite, 1);
+  assert.deepEqual(runsWhere(6, (k) => k === 1 || k === 2 || k === 5), [{ from: 1, to: 3 }, { from: 5, to: 6 }]);
+});
+
+test('two fades that meet at zero are a measured drum dropout; a crossfade is not', () => {
+  const marks = { handoffBeat: 16, entrances: [{ bus: 'drums', beat: 16, label: 'the B drums' }, { bus: 'vocalsB', beat: 8, label: 'the B vocals' }] };
+  const gap = measureExcerpt({ ...handoff(), ...base, marks });
+  assert.ok(gap.problems.includes('DRUM_DROPOUT'), JSON.stringify(gap.findings));
+  assert.ok(gap.drums.gapSeconds >= 0.2, `gap ${gap.drums.gapSeconds}`);
+  assert.ok(gap.drums.lowestBelowReferenceDb <= -20, `${gap.drums.lowestBelowReferenceDb}`);
+  const xf = measureExcerpt({ ...handoff({ overlap: true }), ...base, marks });
+  assert.ok(!xf.problems.includes('DRUM_DROPOUT'), JSON.stringify(xf.findings));
+  assert.equal(xf.drums.gapSeconds, 0);
+  assert.ok(xf.drums.lowestBelowReferenceDb > -12, `${xf.drums.lowestBelowReferenceDb}`);
+  assert.equal(gap.vocalOverlapSeconds, 0);
+  assert.equal(gap.samplesAtFullScale, 0);
+  const b = gap.entrances.find((e) => e.label === 'the B vocals');
+  assert.ok(Math.abs(b.delaySec) <= 0.1, `entrance ${b.delaySec}`);
+
+  const verdict = compareCandidates([{ label: 'as planned', measures: gap }, { label: 'with a drum crossfade', measures: xf }]);
+  assert.equal(verdict.choice.label, 'with a drum crossfade');
+  assert.match(verdict.reason, /drum dropout/);
+  assert.match(describeMeasures(gap), /drums \d+(\.\d)? dB down for/);
+});
+
+test('a break the plan chose is named, not penalised', () => {
+  const marks = { handoffBeat: 16, breaks: [{ bus: 'drums', fromBeat: 14, toBeat: 18, reason: 'The drums drop out, then return' }] };
+  const m = measureExcerpt({ ...handoff(), ...base, marks });
+  assert.ok(!m.problems.includes('DRUM_DROPOUT'));
+  assert.equal(m.drums.chosen, true);
+  assert.ok(m.findings.some((f) => f.code === 'CHOSEN_DRUM_BREAK'));
+  // The same gap outside the declared span is still a fault.
+  const elsewhere = measureExcerpt({ ...handoff(), ...base, marks: { handoffBeat: 16, breaks: [{ bus: 'drums', fromBeat: 4, toBeat: 8 }] } });
+  assert.ok(elsewhere.problems.includes('DRUM_DROPOUT'));
+});
+
+test('silence, overlap, clipping, a late entrance and a level jump are each measured', () => {
+  const total = frame(24);
+  const vocalsA = tone(total, 4, 16, 0.2, 330);
+  const vocalsB = tone(total, 8, 16, 0.2, 220);
+  const hot = tone(total, 16, 24, 1.2, 110);
+  const mix = sum(vocalsA, vocalsB, hot); // beats 0-4 silent before the window? window starts at 4
+  const m = measureExcerpt({
+    mix: st(mix), buses: { vocalsA: st(vocalsA), vocalsB: st(vocalsB) }, ...base, window: { startBeat: 0, endBeat: 24 },
+    marks: { handoffBeat: 16, entrances: [{ bus: 'vocalsB', beat: 6, label: 'the B vocals' }] },
+  });
+  assert.ok(m.problems.includes('SILENCE'), 'beats 0-4 are unplanned silence');
+  assert.ok(m.problems.includes('VOCAL_OVERLAP'));
+  assert.ok(Math.abs(m.vocalOverlapSeconds - 4) < 0.11, `${m.vocalOverlapSeconds}`);
+  assert.ok(m.problems.includes('CLIPPING'));
+  assert.ok(m.problems.includes('LEVEL_JUMP'), `${m.handoff.mixStepDb}`);
+  const late = m.entrances[0];
+  assert.ok(Math.abs(late.delaySec - 1) < 0.06, `B vocals placed at beat 6 sound at beat 8: ${late.delaySec}`);
+  assert.ok(m.findings.some((f) => f.code === 'ENTRANCE_OFFSET'));
+  // A deliberate silence is a note, not a problem.
+  const chosen = measureExcerpt({
+    mix: st(mix), buses: {}, ...base, window: { startBeat: 0, endBeat: 16 },
+    marks: { breaks: [{ bus: 'mix', fromBeat: 0, toBeat: 4 }] },
+  });
+  assert.ok(!chosen.problems.includes('SILENCE'));
+  assert.ok(chosen.findings.some((f) => f.code === 'CHOSEN_SILENCE'));
+});
+
+test('a tie keeps the requested candidate: a repair never wins for nothing', () => {
+  const clean = { problems: [], findings: [] };
+  const verdict = compareCandidates([{ label: 'as planned', measures: clean }, { label: 'with a drum crossfade', measures: clean }]);
+  assert.equal(verdict.choice.label, 'as planned');
+  const worse = compareCandidates([{ label: 'as planned', measures: { problems: ['DRUM_DROPOUT'] } }, { label: 'alt', measures: { problems: ['DRUM_DROPOUT', 'CLIPPING'] } }]);
+  assert.equal(worse.choice.label, 'as planned');
+});

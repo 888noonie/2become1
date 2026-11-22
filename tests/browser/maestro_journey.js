@@ -355,7 +355,7 @@ try {
   const reply1 = await page.locator('.daw__talk-log li').last().textContent();
   const map1 = await laneMap();
   evidence.takes.push({ name: 'take 1', reply: reply1, clips: map1.filter((clip) => clip.id.startsWith('idea-')) });
-  check('a complete autonomous take lands and says so', /finished|playing/.test(take1.state) && /did not audition the audio/.test(reply1), `${take1.state}: ${take1.text}`);
+  check('a complete autonomous take lands and says so', /finished|playing/.test(take1.state) && /did not audition the audio|measurement, not listening/.test(reply1), `${take1.state}: ${take1.text}`);
   check('the take uses both songs', map1.some((clip) => clip.id.startsWith('idea-') && clip.song === 'B') && map1.some((clip) => clip.lane < 4), JSON.stringify(evidence.takes[0].clips));
   check('the direction buttons appear while the Producer holds the decks', await page.locator('.daw__direct').isVisible());
   if (EVIDENCE) await page.locator('.daw__producer-card').screenshot({ path: `${EVIDENCE}/1-take-playing.png` }).catch(() => {});

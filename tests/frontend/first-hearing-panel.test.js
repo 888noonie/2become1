@@ -1,0 +1,268 @@
+// OPERATION FIRST HEARING: the Producer renders and measures a take before it
+// writes it. Node has no OfflineAudioContext, so `referenceRender` below
+// stands in for renderOffline: it mixes the SAME compiled plan (clip slices,
+// rate-1 sources, clip gain, linear fades, track volume, lane gain curves)
+// sample by sample. It proves the Producer's wiring — what it renders, what it
+// chooses, what it writes, when it stops — not the Signalsmith bounce. The
+// real bounce is measured in tests/browser/first_hearing_journey.js.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+import { setupDom, teardownDom } from './helpers/dom.js';
+import { mountArrangementPanel } from '../../src/twobecomeone/studio_static/js/components/arrangement-panel.js';
+import { mountArrangementProducer } from '../../src/twobecomeone/studio_static/js/components/arrangement-producer.js';
+import { gainLinearAtBeat } from '../../src/twobecomeone/studio_static/js/arrangement/automation.js';
+import { DawSession } from '../../src/twobecomeone/studio_static/js/arrangement/daw-session.js';
+
+const ROOT = fileURLToPath(new URL('../..', import.meta.url));
+const MAJOR = [1, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0];
+const CLUSTER = [1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+const SR = 48000;
+const SECONDS = 30;
+
+// One generated signal per stem role and song: drums are decaying noise hits
+// on every beat, the rest are steady tones. All bars are 2.4 s (100 BPM).
+const SIGNALS = new Map();
+function signalFor(url) {
+  if (SIGNALS.has(url)) return SIGNALS.get(url);
+  const role = /name=(\w+)/.exec(url)?.[1] ?? 'other';
+  const song = /settB/.test(url) ? 'B' : 'A';
+  const out = new Float32Array(SECONDS * SR);
+  let x = song === 'A' ? 11 : 23;
+  const hz = { vocals: song === 'A' ? 330 : 247, bass: 55, other: 440 }[role] ?? 0;
+  for (let i = 0; i < out.length; i += 1) {
+    if (role === 'drums') {
+      x = (x * 1103515245 + 12345) % 2147483648;
+      out[i] = 0.35 * ((x / 2147483648) * 2 - 1) * Math.exp(-((i % (0.6 * SR)) / SR) * 10);
+    } else out[i] = (role === 'vocals' ? 0.12 : 0.05) * Math.sin((2 * Math.PI * hz * i) / SR);
+  }
+  SIGNALS.set(url, out);
+  return out;
+}
+
+/** Stand-in for renderOffline over the same plan (see the file header). */
+async function referenceRender(plan, buffers, { clipFilter = null } = {}) {
+  const n = plan.output.totalFrames;
+  const l = new Float32Array(n);
+  const spb = 60 / plan.masterBpm;
+  for (const clip of plan.clips) {
+    if (clipFilter && !clipFilter(clip)) continue;
+    const track = plan.tracks[clip.trackIndex];
+    if (!track.audible) continue;
+    const src = buffers[clip.bufferReference].channels[0];
+    const len = clip.timelineDurationFrames;
+    for (let k = 0; k < len; k += 1) {
+      const f = clip.timelineStartFrame + k;
+      if (f >= n) break;
+      let g = clip.clipGainLinear;
+      if (clip.fadeInFrames && k < clip.fadeInFrames) g *= k / clip.fadeInFrames;
+      if (clip.fadeOutFrames && k >= len - clip.fadeOutFrames) g *= (len - k) / clip.fadeOutFrames;
+      const lane = gainLinearAtBeat(track, f / SR / spb);
+      l[f] += (src[clip.sourceStartFrame + Math.floor(k * clip.rate)] ?? 0) * g * lane * plan.master.gainLinear;
+    }
+  }
+  return { audioBuffer: { getChannelData: () => l }, wallMs: 0 };
+}
+
+function section(id, name, label, startBar, chroma, vocal) {
+  const start = (startBar - 1) * 2.4;
+  return {
+    id, name, label, startBar, bars: 4, startSec: start, endSec: start + 4 * 2.4,
+    basis: 'estimated', confidence: 0.8, evidence: ['synthetic chroma'], vocalPresence: vocal,
+    meanChroma: chroma, swingRatio: 0.5, lyrics: null,
+  };
+}
+const analysis = (trackId, title, sections) => ({
+  trackId, title, bpm: 100, barSec: 2.4, firstBarSec: 0, stemSetId: `set${trackId}`, stemSampleRate: SR,
+  key: 'C major', lyrics: { available: false, note: 'synthetic' }, sections,
+});
+const ANALYSIS = {
+  A: analysis('tA', 'Song A', [section('a-verse', 'verse 1', 'verse', 1, CLUSTER, 0.1), section('a-chorus', 'chorus 1', 'chorus', 5, MAJOR, 0.9)]),
+  B: analysis('tB', 'Song B', [section('b-match', 'chorus 1', 'chorus', 1, MAJOR, 0.8), section('b-decoy', 'verse 1', 'verse', 5, CLUSTER, 0.9)]),
+};
+
+function rankFit(body) {
+  const run = spawnSync('.venv/bin/python', ['-c', `
+import json, sys
+from twobecomeone.chorus_fit import rank_fit
+body = json.loads(sys.stdin.read())
+json.dump(rank_fit(body["target"], body["candidates"]), sys.stdout)
+`], { input: JSON.stringify(body), cwd: ROOT, env: { ...process.env, PYTHONPATH: `${ROOT}/src` }, encoding: 'utf8' });
+  if (run.status !== 0) throw new Error(run.stderr || 'rank_fit failed');
+  return JSON.parse(run.stdout);
+}
+
+let dom;
+test.beforeEach(() => { dom = setupDom(); });
+test.afterEach(() => teardownDom(dom));
+
+async function mounted({ render = referenceRender } = {}) {
+  const calls = [];
+  const reply = (status, body, url) => ({ ok: status < 400, status, json: async () => body, arrayBuffer: async () => new TextEncoder().encode(url).buffer });
+  const fetchImpl = async (url, init = {}) => {
+    const body = init.body ? JSON.parse(init.body) : null;
+    calls.push({ url, body });
+    if (url === '/api/producer/model') return reply(200, { provider: 'ollama', model: 'unavailable', local: true, available: false });
+    if (url === '/api/chorus-fit') return reply(200, rankFit(body));
+    if (url === '/api/tracks/tA/listening') return reply(200, ANALYSIS.A);
+    if (url === '/api/tracks/tB/listening') return reply(200, ANALYSIS.B);
+    if (url === '/api/producer/converse') return reply(503, { error: { code: 'PRODUCER_MODEL_UNAVAILABLE', message: 'model not running' } });
+    return reply(200, {}, url);
+  };
+  const decodeAudio = async (bytes) => {
+    const data = signalFor(new TextDecoder().decode(bytes));
+    return { sampleRate: SR, numberOfChannels: 1, length: data.length, getChannelData: () => data };
+  };
+  const renders = [];
+  const s = new DawSession({
+    fetchImpl, decodeAudio, createContext: () => { throw new Error('no live audio in this test'); },
+    RealtimeEngine: class {}, StretchFactory: () => null, modules: {},
+    renderOffline: async (plan, buffers, options) => {
+      renders.push({ revision: s.edit.revision, clips: plan.clips.length, frames: plan.output.totalFrames });
+      return render(plan, buffers, options);
+    },
+  });
+  const container = document.getElementById('main');
+  const api = mountArrangementPanel({
+    container, session: s, listTracks: async () => ({ items: [] }), listStems: async () => ({ variants: [] }), producer: mountArrangementProducer,
+  });
+  for (const song of ['A', 'B']) {
+    const doc = ANALYSIS[song];
+    await s.importGroup(song, {
+      trackId: doc.trackId, title: doc.title, bpm: doc.bpm, section: { startSec: 0, seconds: SECONDS },
+      stems: ['vocals', 'drums', 'bass', 'other'].map((role) => ({ role, url: `/api/stems/set${doc.trackId}/audio?name=${role}&start=0&duration=30`, stemSetId: `set${doc.trackId}` })),
+    });
+  }
+  api.render();
+  const prod = container.querySelector('.daw__producer');
+  const btn = (text) => [...prod.querySelectorAll('button')].find((b) => b.textContent === text);
+  const input = () => prod.querySelector('.daw__talk-input');
+  const tell = async (text) => {
+    input().value = text;
+    prod.querySelector('.daw__talk').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
+    for (let i = 0; i < 120 && (input().disabled || prod.querySelectorAll('.daw__talk-log li').length % 2); i += 1) {
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    return [...prod.querySelectorAll('.daw__talk-log li')].at(-1)?.textContent ?? '';
+  };
+  return { s, calls, renders, prod, btn, tell, input };
+}
+
+const aDrums = (s) => s.state.clips.find((clip) => clip.trackIndex === 1 && !String(clip.id).startsWith('idea-'));
+const bDrums = (s) => s.state.clips.find((clip) => clip.trackIndex === 5 && String(clip.id).startsWith('idea-'));
+const checksum = (s) => Object.values(s.buffers).map((rec) => rec.channels.map((ch) => {
+  let h = 0;
+  for (let i = 0; i < ch.length; i += 97) h = (h * 31 + Math.round(ch[i] * 1e6)) | 0;
+  return h;
+}).join(',')).join(';');
+
+test('the take is rendered and measured before it is written, and the crossfade is chosen for a measured dropout', async () => {
+  const { s, renders, tell } = await mounted();
+  const startRevision = s.edit.revision;
+  const said = await tell('Take the decks');
+  // Every render happened before the first Producer write.
+  assert.ok(renders.length >= 6, `${renders.length} renders`);
+  assert.ok(renders.every((r) => r.revision === startRevision), 'nothing was written while measuring');
+  const a = s.lastAudition;
+  assert.equal(a?.ok, true, JSON.stringify(a));
+  assert.equal(a.plan, 'lock');
+  const [planned, xf] = a.candidates;
+  assert.ok(planned.measures.problems.includes('DRUM_DROPOUT'), JSON.stringify(planned.measures.findings));
+  assert.ok(!xf.measures.problems.includes('DRUM_DROPOUT'), JSON.stringify(xf.measures.findings));
+  assert.equal(a.chosen, 'with a drum crossfade');
+  assert.match(said, /measured the signal/);
+  assert.match(said, /not listening/);
+  assert.match(said, /I used the take with a drum crossfade/);
+  assert.doesNotMatch(said, /beautiful|emotional|sounds great/i);
+  // What landed is the crossfade: A's drums run on under B's entrance and fade.
+  const handoff = bDrums(s).timelineStartBeat;
+  const out = aDrums(s);
+  assert.ok(out.timelineStartBeat + out.durationBeats > handoff + 1, `A drums end ${out.timelineStartBeat + out.durationBeats}, handoff ${handoff}`);
+  assert.ok(out.fadeOutBeats >= 4, `fade ${out.fadeOutBeats}`);
+});
+
+test('the measurement does not touch the sources, and Hear mine returns the drums to their length', async () => {
+  const { s, btn, tell } = await mounted();
+  const before = aDrums(s).durationBeats;
+  const fade = aDrums(s).fadeOutBeats;
+  const sums = checksum(s);
+  const original = Object.keys(s.buffers).length;
+  await tell('Take the decks');
+  assert.ok(Object.keys(s.buffers).length > original, 'the passages were loaded for the render');
+  const now = checksum(s).split(';').slice(0, original).join(';');
+  assert.equal(now, sums, 'the imported sources are unchanged by rendering');
+  assert.notEqual(aDrums(s).durationBeats, before);
+  btn('Hear mine').click();
+  assert.equal(aDrums(s).durationBeats, before);
+  assert.equal(aDrums(s).fadeOutBeats, fade);
+});
+
+test('a break the plan chooses is named and not repaired', async () => {
+  const { s, tell } = await mounted();
+  await tell('Take the decks');
+  await tell('Try another arrangement');
+  const said = await tell('Try another arrangement');
+  assert.equal(s.lastAudition.plan, 'breakdown', said);
+  assert.equal(s.lastAudition.candidates.length, 1, 'no crossfade is offered for a chosen break');
+  const m = s.lastAudition.candidates[0].measures;
+  assert.ok(!m.problems.includes('DRUM_DROPOUT'), JSON.stringify(m.findings));
+  assert.ok(m.findings.some((f) => f.code === 'CHOSEN_DRUM_BREAK'), JSON.stringify(m.findings));
+  assert.match(said, /the break this plan chose/);
+});
+
+test('Take over during the render writes nothing and returns the input at once', async () => {
+  let release;
+  let held = 0;
+  const render = (plan, buffers, options) => {
+    held += 1;
+    if (held === 1) return new Promise((resolve) => { release = () => resolve(referenceRender(plan, buffers, options)); });
+    return referenceRender(plan, buffers, options);
+  };
+  const { s, prod, btn, input } = await mounted({ render });
+  const before = JSON.stringify(s.state.clips);
+  input().value = 'Take the decks';
+  prod.querySelector('.daw__talk').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
+  for (let i = 0; i < 150 && !release; i += 1) await new Promise((r) => setTimeout(r, 20));
+  assert.ok(release, 'the render is in flight');
+  btn('Take over').click();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(input().disabled, false, 'the input is back while the render is still running');
+  release();
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(JSON.stringify(s.state.clips), before, 'no stale take landed');
+  assert.ok(!s.state.clips.some((clip) => String(clip.id).startsWith('idea-')));
+});
+
+test('a hand edit during the render sets the measurement aside and keeps the hand value', async () => {
+  let release;
+  let held = 0;
+  const render = (plan, buffers, options) => {
+    held += 1;
+    if (held === 1) return new Promise((resolve) => { release = () => resolve(referenceRender(plan, buffers, options)); });
+    return referenceRender(plan, buffers, options);
+  };
+  const { s, prod, input } = await mounted({ render });
+  input().value = 'Take the decks';
+  prod.querySelector('.daw__talk').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
+  for (let i = 0; i < 150 && !release; i += 1) await new Promise((r) => setTimeout(r, 20));
+  const drums = aDrums(s);
+  s.apply({ name: 'setClipGain', args: { clipId: drums.id, gainDb: -7 } });
+  s.apply({ name: 'trimClip', args: { clipId: drums.id, edge: 'end', newDurationBeats: 30 } });
+  const hand = { gain: aDrums(s).clipGainDb, length: aDrums(s).durationBeats };
+  release();
+  for (let i = 0; i < 120 && (input().disabled || prod.querySelectorAll('.daw__talk-log li').length % 2); i += 1) await new Promise((r) => setTimeout(r, 50));
+  const said = [...prod.querySelectorAll('.daw__talk-log li')].at(-1).textContent;
+  assert.match(said, /lanes changed while I measured|have not placed/, said);
+  assert.equal(aDrums(s).clipGainDb, hand.gain);
+  assert.equal(aDrums(s).durationBeats, hand.length, 'the hand trim is not overwritten by the take');
+});
+
+test('a render that fails says so and still places the take unheard', async () => {
+  const { s, tell } = await mounted({ render: async () => { throw new Error('no OfflineAudioContext'); } });
+  const said = await tell('Take the decks');
+  assert.match(said, /could not render the take to measure it \(no OfflineAudioContext\), so I did not audition the audio/);
+  assert.ok(bDrums(s));
+  assert.equal(s.lastAudition.ok, false);
+});

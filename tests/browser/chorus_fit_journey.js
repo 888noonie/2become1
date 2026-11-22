@@ -271,10 +271,14 @@ try {
     const input = page.getByLabel('Tell the Producer');
     await input.fill(text);
     await input.press('Enter');
+    const asked = Date.now();
+    // A take is rendered and measured before it lands (OPERATION FIRST
+    // HEARING), which takes several seconds; the wait is logged, not hidden.
     await waitFor(async () => {
       const lines = await page.locator('.daw__talk-log li').allTextContents();
       return lines.at(-1) && lines.at(-1) !== text ? lines.at(-1) : null;
-    }, `reply to ${text}`, 20000);
+    }, `reply to ${text}`, 60000);
+    console.log(`reply to “${text}” in ${Date.now() - asked} ms`);
     return page.locator('.daw__talk-log li').last().textContent();
   }
   const clips = () => page.evaluate(() => window.__arrangement.session.state.clips.map((clip) => ({
@@ -361,7 +365,7 @@ try {
     throw new Error(`${error.message}\nlast=${lastLine.slice(0, 400)}\nlog=${log.slice(-4).join(' | ').slice(0, 800)}`);
   }
   check('Take the decks writes from the ranker without a separate Hear it', /on the lanes|playing/.test(took), took.slice(0, 180));
-  check('the Producer says this was not an audition', /did not audition the audio/.test(took), took.slice(0, 220));
+  check('the Producer says it measured and did not listen', /did not audition the audio|measurement, not listening/.test(took), took.slice(0, 220));
   const shape = await page.evaluate(() => {
     const ideas = window.__arrangement.session.state.clips.filter((item) => item.id.startsWith('idea-'));
     return { tracks: ideas.map((item) => item.trackIndex), count: ideas.length };
