@@ -199,9 +199,16 @@ export function measureExcerpt({ mix, buses = {}, sampleRate, bpm, beatsPerBar =
       out.handoff = { beat: r2(handoff), measured: false };
       findings.push({ code: 'HANDOFF_NOT_COVERED', kind: 'note', text: `the excerpt does not hold a bar either side of the handoff at beat ${r2(handoff)}, so it was not measured` });
     } else {
-      // Level balance across the transition: one bar either side of the handoff.
-      const before = meanDb(envMix.db, Math.max(0, k - framesPerBar), k);
-      const after = meanDb(envMix.db, k, Math.min(envMix.db.length, k + framesPerBar));
+      // Level balance across the transition: one bar either side, split at
+      // the exact handoff sample (not at a rounded 50 ms frame).
+      const rmsDb = (from, to) => {
+        let sum = 0;
+        let n = 0;
+        for (const ch of [mix.l, mix.r]) for (let i = Math.max(0, Math.round(from)); i < Math.min(ch.length, Math.round(to)); i += 1) { sum += ch[i] * ch[i]; n += 1; }
+        return n ? db(sum / n) : FLOOR_DB;
+      };
+      const before = rmsDb(Math.max(startFrame, atSample - barSamples), atSample);
+      const after = rmsDb(atSample, Math.min(endFrame, atSample + barSamples));
       out.handoff = { beat: r2(handoff), measured: true, mixBeforeDb: r1(before), mixAfterDb: r1(after), mixStepDb: r1(after - before) };
       const breakHere = inBreak('drums', handoff - bar, handoff + bar) || inBreak('mix', handoff - bar, handoff + bar);
       if (Math.abs(after - before) > LEVEL_JUMP_DB && !breakHere) {
@@ -210,9 +217,14 @@ export function measureExcerpt({ mix, buses = {}, sampleRate, bpm, beatsPerBar =
 
       // Drum continuity: the drum group's one-beat energy from one bar before
       // to one bar after the handoff, against its own loud level in the excerpt.
-      const drums = busEnv.drums ? smoothDb(busEnv.drums, Math.round(spb / hopSec)) : null;
+      const drums = busEnv.drums && marks.scoreDrums !== false ? smoothDb(busEnv.drums, Math.round(spb / hopSec)) : null;
+      if (busEnv.drums && marks.scoreDrums === false) {
+        findings.push({ code: 'DRUMS_NOT_SCORED', kind: 'note', text: 'the incoming drums are muted or not part of this take, so drum continuity was not scored' });
+      }
       if (drums) {
-        const ref = percentile(drums, 0.75);
+        // Their own loud level: the upper quartile of the frames where the
+        // drums actually sound, so a long stop does not drag the reference down.
+        const ref = percentile(Array.from(drums).filter((v) => v > SILENCE_DBFS), 0.75);
         const a = Math.max(0, k - framesPerBar);
         const b = Math.min(drums.length, k + framesPerBar);
         let lowest = Infinity;
@@ -220,12 +232,7 @@ export function measureExcerpt({ mix, buses = {}, sampleRate, bpm, beatsPerBar =
         out.drums = { referenceDb: r1(ref), lowestDb: r1(lowest), lowestBelowReferenceDb: r1(lowest - ref), gapSeconds: 0, gapFromBeat: null, gaps: [] };
         let loudest = -Infinity;
         for (let i = 0; i < drums.length; i += 1) loudest = Math.max(loudest, drums[i]);
-        if (loudest > SILENCE_DBFS && ref <= SILENCE_DBFS) {
-          // Some drums, but under a quarter of the excerpt: there is no steady
-          // level to measure continuity against.
-          out.drums.sparse = true;
-          findings.push({ code: 'DRUMS_SPARSE', kind: 'note', text: 'the drums sound for under a quarter of the excerpt, so their continuity was not measured' });
-        } else if (loudest <= SILENCE_DBFS) {
+        if (loudest <= SILENCE_DBFS) {
           // Drums are on the lanes but the group stays below the floor throughout.
           const chosen = inBreak('drums', window.startBeat, window.endBeat);
           out.drums.silent = true;
@@ -237,7 +244,9 @@ export function measureExcerpt({ mix, buses = {}, sampleRate, bpm, beatsPerBar =
           // beside an accidental dropout does not hide the dropout.
           // A run is split at declared break edges: the part inside a break
           // is chosen, the part outside is judged on its own length.
-          const declared = (k2) => breaks.some((br) => (br.bus === 'drums' || br.bus === 'mix') && beatAt(k2) >= br.fromBeat - 0.5 && beatAt(k2) < br.toBeat + 0.5);
+          // Exact declared edges: a measured overrun past the break is not
+          // credited to it.
+          const declared = (k2) => breaks.some((br) => (br.bus === 'drums' || br.bus === 'mix') && beatAt(k2) >= br.fromBeat && beatAt(k2) < br.toBeat);
           const gaps = [];
           for (const run of runsWhere(b - a, (i) => drums[a + i] < ref - DROPOUT_DB)) {
             let from = a + run.from;
@@ -303,8 +312,11 @@ export function measureExcerpt({ mix, buses = {}, sampleRate, bpm, beatsPerBar =
     for (let k = k0; k < searchEnd; k += 1) if (env[k] >= SILENCE_DBFS) { onset = k; break; }
     // On a bus that is already sounding (the outgoing drums share the drum
     // group), the first sound cannot be told apart from the clip before it.
-    if (!quietBefore) {
-      out.entrances.push({ label: entry.label, plannedBeat: r2(entry.beat), firstSoundBeat: null, delaySec: null, quietBefore, measured: false });
+    const coveredAfter = window.endBeat - entry.beat >= 2;
+    // Timed only when the caller says the clip is alone on its lanes there.
+    if (!quietBefore || entry.alone !== true || !coveredAfter) {
+      out.entrances.push({ label: entry.label, plannedBeat: r2(entry.beat), firstSoundBeat: null, delaySec: null, quietBefore, measured: false,
+        why: !coveredAfter ? 'the excerpt ends within two beats of it' : 'another clip shares its lanes there' });
       continue;
     }
     const delaySec = onset == null ? null : r2(((beatAt(onset) - entry.beat) * spb));
@@ -348,7 +360,17 @@ export function compareCandidates(candidates) {
   const base = countCodes(first.measures.problems);
   let best = null;
   const notes = [];
+  // A measure the first candidate had must still be there: an alternative
+  // cannot win by making its drums unmeasurable.
+  const available = (m) => ({ drums: Boolean(m.drums) && !m.drums.silent, handoff: m.handoff?.measured === true });
   for (const c of scored.slice(1)) {
+    const had = available(first.measures);
+    const has = available(c.measures);
+    const lost = Object.keys(had).filter((key) => had[key] && !has[key]);
+    if (lost.length) {
+      notes.push(`${c.label} could not be measured the same way (${lost.join(', ')})`);
+      continue;
+    }
     const mine = countCodes(c.measures.problems);
     const removed = [];
     const added = [];
@@ -378,7 +400,6 @@ export function compareCandidates(candidates) {
 export function describeMeasures(m) {
   const parts = [`peak ${m.peakDbfs} dBFS`, `${m.samplesAtFullScale} samples at full scale`];
   if (m.drums?.silent) parts.push(`drums below ${SILENCE_DBFS} dBFS throughout the excerpt`);
-  else if (m.drums?.sparse) parts.push('drums too sparse in the excerpt to measure their continuity');
   else if (m.drums) {
     parts.push(m.drums.gapSeconds
       ? `drums ${-m.drums.lowestBelowReferenceDb} dB down for ${m.drums.gapSeconds} s at the handoff${m.drums.chosen ? ' (the chosen break)' : ''}`

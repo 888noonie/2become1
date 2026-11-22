@@ -313,6 +313,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
    * so a lengthened clip is restored only after its in-point has moved back.
    */
   function writeAll(values, reverse = false, gestureKey = null) {
+    noteHandBeds();
     const commands = [];
     const wrote = [];
     const ordered = reverse ? [...idea.fields].reverse() : idea.fields;
@@ -323,13 +324,32 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
       if (!same(f.read(state), v)) commands.push(...flat(f.command(state, v)));
       wrote.push(f);
     }
-    const ok = commands.length ? session.apply({ name: 'batch', args: { commands } }, gestureKey).ok : true;
+    conv.writing = true;
+    let ok;
+    try {
+      ok = commands.length ? session.apply({ name: 'batch', args: { commands } }, gestureKey).ok : true;
+    } finally {
+      conv.writing = false;
+    }
     // A Producer write (Hear it, Hear mine, Undo) during a load is not a hand edit.
     if (ok && conv.loadBase) for (const f of wrote) conv.loadOwn.set(f.key, f.read(session.state));
     // Remember what the project now holds (the edit API may round or clamp),
     // so only a real human move counts as one.
     state = session.state;
     if (ok) for (const f of wrote) idea.last.set(f.key, f.read(state));
+    // The Producer's own bed trims are not hand edits. A bed the musician
+    // already changed stays theirs (noteHandBeds runs before every write).
+    if (ok) {
+      conv.bedLast ??= new Map();
+      conv.handBeds ??= new Set();
+      conv.bedWritten ??= new Set();
+      for (const clip of bedClips()) {
+        if (conv.handBeds.has(clip.id)) continue;
+        const now = JSON.stringify(clip);
+        if (conv.bedLast.has(clip.id) && conv.bedLast.get(clip.id) !== now) conv.bedWritten.add(clip.id);
+        conv.bedLast.set(clip.id, now);
+      }
+    }
     return ok;
   }
 
@@ -350,6 +370,11 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     conv.vocalChoices = [];
     conv.harmony = null;
     conv.yieldedTracks = new Set();
+    conv.bedLast = new Map();
+    conv.bedFirst = new Map();
+    conv.handBeds = new Set();
+    conv.bedWritten = new Set();
+    rememberBeds();
     conv.musicianClips = new Set(session.state.clips.filter((clip) => String(clip.id).startsWith('idea-')).map((clip) => clip.id));
     if (conv.mode === 'decks') { conv.mode = 'jam'; conv.epoch += 1; }
   }
@@ -357,6 +382,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
   function sync() {
     followArrangement();
     noteHumanMoves();
+    noteHandBeds();
     const ready = session.state.clips.length > 0;
     ask.disabled = !ready;
     askClip.disabled = !ready;
@@ -732,6 +758,60 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
   }
 
   /** Turn a spec into fields, decode its passage (silently) if needed, then offer or re-hear it. */
+  /** Another project is open, or an Open/New has begun and not finished. */
+  function projectMoved(engine, transitions) {
+    return session.edit !== engine || (session.transitions ?? 0) !== transitions || (session.pendingTransitions ?? 0) > 0;
+  }
+
+  // Bed clips (the songs' own clips, not idea-*) as the Producer last saw or
+  // left them. A bed that differs from that was changed by the musician, and
+  // stays theirs for this project: no later take trims it.
+  function bedClips(state = session.state) {
+    return state.clips.filter((clip) => !String(clip.id).startsWith('idea-'));
+  }
+  function rememberBeds() {
+    conv.bedLast ??= new Map();
+    for (const clip of bedClips()) conv.bedLast.set(clip.id, JSON.stringify(clip));
+  }
+  /** Record bed clips the Producer has not seen yet, as they first appear. */
+  function seeBeds() {
+    if (conv.engine !== session.edit) return;
+    conv.bedLast ??= new Map();
+    conv.bedFirst ??= new Map();
+    for (const clip of bedClips()) {
+      if (conv.bedFirst.has(clip.id)) continue;
+      const now = JSON.stringify(clip);
+      conv.bedFirst.set(clip.id, now);
+      if (!conv.bedLast.has(clip.id)) conv.bedLast.set(clip.id, now);
+    }
+  }
+
+  function noteHandBeds() {
+    // session.apply notifies synchronously: a Producer write in progress is
+    // not a hand edit.
+    if (conv.writing) return;
+    conv.bedLast ??= new Map();
+    conv.bedFirst ??= new Map();
+    conv.handBeds ??= new Set();
+    for (const clip of bedClips()) {
+      const now = JSON.stringify(clip);
+      if (!conv.bedFirst.has(clip.id)) conv.bedFirst.set(clip.id, now);
+      const last = conv.bedLast.get(clip.id);
+      if (last == null) conv.bedLast.set(clip.id, now);
+      else if (now === conv.bedFirst.get(clip.id)) {
+        // Back exactly as it came onto the lanes (an Undo, say): not an edit.
+        conv.handBeds.delete(clip.id);
+        conv.bedLast.set(clip.id, now);
+      } else if (last !== now && conv.bedWritten?.has(clip.id)) {
+        // Changed by hand AFTER the Producer wrote it: the musician overrode a
+        // Producer decision, so it is theirs. A bed shaped before the Producer
+        // ever touched it follows the accepted trim contract (split pieces are
+        // trimmed or moved so two vocals do not collide, and the reply names them).
+        conv.handBeds.add(clip.id);
+      } else if (last !== now) conv.bedLast.set(clip.id, now);
+    }
+  }
+
   async function realise(spec, guard = null) {
     const turn = conv.turn;
     const stopped = () => ({
@@ -745,7 +825,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     const engine = guard?.engine ?? session.edit;
     const bank = guard?.bank ?? bankStamp();
     const transitions = guard?.transitions ?? session.transitions ?? 0;
-    const moved = () => session.edit !== engine || (session.transitions ?? 0) !== transitions;
+    const moved = () => projectMoved(engine, transitions);
     if (moved()) return replaced();
     if (bankStamp() !== bank) return { ok: false, text: 'The songs on the lanes changed, so I have not placed it.' };
     const groups = session.groups();
@@ -1162,11 +1242,12 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
       ? ` The project tempo would play this at ${projectRatio == null ? 'an unknown rate' : projectRatio.toFixed(3)} rather than the qualified ${qualified.toFixed(3)}, so the passage keeps its own speed.`
       : '';
     if (commit) {
-      const guard = { epoch: conv.epoch, mode: 'decks' };
+      const transitions = session.transitions ?? 0;
+      const guard = { epoch: conv.epoch, mode: 'decks', transitions };
       const engine = session.edit;
       const heard = await realise(outcome.spec, guard);
       if (!heard.ok) return `${text}${pitchNote}${alt}${tempoNote} ${heard.text}`.trim();
-      if (session.edit !== engine) return 'A new arrangement is open, so I have not placed it.';
+      if (projectMoved(engine, transitions)) return 'A new arrangement is open, so I have not placed it.';
       if (!idea || idea.hearing === 'kept') return heard.text || text;
       if (heard.wrote) rememberWrite(heard.before, heard.revision, true);
       else {
@@ -1180,8 +1261,8 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
         conv.vocalChoices = conv.vocalChoices ?? [];
         if (conv.vocalChoices.at(-1) !== section.id) conv.vocalChoices.push(section.id);
       }
-      if (session.edit !== engine || (session.transitions ?? 0) !== transitions) return 'A new arrangement is open, so I have not played my take.';
-    const playing = typeof session.play === 'function' ? await session.play() : false;
+      if (projectMoved(engine, transitions)) return 'A new arrangement is open, so I have not played my take.';
+      const playing = typeof session.play === 'function' ? await session.play() : false;
       const surprise = deckChoice(found.rank);
       const extra = surprise?.adventurous ? ' I took a playable neighbour of the closest chroma match, not only the safest one.' : '';
       const unsure = found.rank.ask ? ' The readings were close, so this is a choice, not a proof.' : '';
@@ -1266,10 +1347,17 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     const started = editingSerial();
     if (started === checkpoint) return 'There is nothing of mine to put back: the lanes are as you kept them.';
     let guard = 0;
-    while (editingSerial() !== checkpoint && guard < 32) {
-      if (!session.undo()) break;
-      guard += 1;
+    noteHandBeds();
+    conv.writing = true;
+    try {
+      while (editingSerial() !== checkpoint && guard < 32) {
+        if (!session.undo()) break;
+        guard += 1;
+      }
+    } finally {
+      conv.writing = false;
     }
+    for (const clip of bedClips()) if (!conv.handBeds?.has(clip.id)) conv.bedLast?.set(clip.id, JSON.stringify(clip));
     if (editingSerial() !== checkpoint) {
       while (editingSerial() !== started) { if (!session.redo()) break; }
       return 'I could not restore the arrangement from before I played.';
@@ -1353,9 +1441,10 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     const kept = new Set([outcome.spec.main.clipId, ...outcome.spec.parts.map((part) => part.clipId)]);
     const mine = conv.musicianClips ?? new Set();
     const touchedIds = new Set([...(idea?.touched ?? [])].filter((key) => String(key).endsWith(':clip')).map((key) => key.slice(0, -5)));
-    // A bed clip the musician changed while an idea was heard is theirs too:
-    // its trim is not replayed over their edit.
-    outcome.spec.protect = [...new Set([...mine, ...[...touchedIds].filter((id) => !String(id).startsWith('idea-'))])];
+    // A bed clip the musician changed after the Producer last wrote it is
+    // theirs for this project (conv.handBeds): no later take trims it.
+    noteHandBeds();
+    outcome.spec.protect = [...new Set([...mine, ...(conv.handBeds ?? [])])];
     // Only a part the Producer wrote and the musician kept owns its lane time.
     outcome.spec.kept = keptClips().map((clip) => clip.id);
     // A clip the musician changed is not deleted to make room for the new plan.
@@ -1396,7 +1485,17 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
       audition.release?.();
       return audition.text;
     }
-    if (audition.spec) outcome.spec = audition.spec;
+    const asked = outcome.spec;
+    if (audition.valid && !audition.valid()) {
+      // Something changed between the measurement and the write: the numbers
+      // describe lanes that are no longer there, so they are not used.
+      audition.spec = null;
+      audition.crossfade = false;
+      audition.report = null;
+      audition.line = ' The lanes changed after I measured, so I set the measurement aside and did not audition the audio.';
+      session.lastAudition = { ok: false, error: 'the lanes changed before the write' };
+    }
+    outcome.spec = audition.spec ?? asked;
     if (audition.crossfade) conv.plan = { ...plan, crossfade: true };
     const guard = { epoch: conv.epoch, mode: 'decks', load: audition.load ?? null, engine: audition.engine, bank: audition.bank, transitions: audition.transitions };
     const engine = session.edit;
@@ -1405,6 +1504,8 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     const heard = await realise(outcome.spec, guard);
     // Only this take's plan is put back; a newer turn's plan stays.
     if (!heard.ok && conv.plan === myPlan) conv.plan = priorPlan;
+    // A measurement is published only for the write it measured, once it landed.
+    if (audition.report && !heard.ok) session.lastAudition = { ok: false, error: `the take was not written: ${heard.text}` };
     else {
       conv.vocalChoices = conv.vocalChoices ?? [];
       if (conv.vocalChoices.at(-1) !== plan.vocal.sectionId) conv.vocalChoices.push(plan.vocal.sectionId);
@@ -1412,24 +1513,40 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     if (conv.mode === 'you-play') return heard.text || 'You play is on, so I have not placed it.';
     if (conv.cancelled || conv.mode !== 'decks') return heard.ok ? 'The decks are yours. I have stopped.' : 'The decks are yours, so I have not placed it.';
     if (!heard.ok) return heard.text;
-    if (session.edit !== engine || (session.transitions ?? 0) !== transitions) return 'A new arrangement is open, so I have not placed it.';
+    if (projectMoved(engine, transitions)) return 'A new arrangement is open, so I have not placed it.';
     if (!idea || idea.hearing === 'kept') return heard.text || plan.title;
     if (heard.wrote) rememberWrite(heard.before, heard.revision, true);
     else {
+      // realise() only offered the idea; the write is the Hear it below. An
+      // edit that landed in between makes the measurement describe other lanes.
+      if (audition.report && audition.valid && !audition.valid(true)) {
+        session.lastAudition = { ok: false, error: 'the lanes changed before the write' };
+        audition.line = ' The lanes changed after I measured, so I set the measurement aside and did not audition the audio.';
+        audition.report = null;
+      }
       const beforeWrite = editingSerial();
       const beforeRevision = session.edit.revision;
       if (idea.hearing !== 'idea') hearToggle();
       if (!idea || idea.hearing !== 'idea') return `${plan.title} The arrangement did not change.`;
       rememberWrite(beforeWrite, beforeRevision, true);
     }
+    // Published only now, for the write it measured, after that write landed.
+    if (audition.report) session.lastAudition = audition.report;
     if (conv.mode === 'you-play') return 'You play is on, so I have not placed it.';
     if (conv.cancelled || conv.mode !== 'decks') return 'The decks are yours. I have stopped.';
+    if (projectMoved(engine, transitions)) return 'A new arrangement is open, so I have not played my take.';
     const playing = typeof session.play === 'function' ? await session.play() : false;
     if (conv.mode !== 'decks' || conv.cancelled) {
       if (typeof session.stop === 'function') session.stop();
       return conv.mode === 'you-play' ? 'You play is on, so I have not placed it.' : 'The decks are yours. I have stopped.';
     }
     const keptLine = keptSummary();
+    // A bed the take would have trimmed but that is the musician's still plays as they set it.
+    const owned = new Set(outcome.spec.protect ?? []);
+    const sparedNames = [...new Set((plan.trims ?? []).map((trim) => laneIndex(trim.song, trim.stem))
+      .filter((lane) => session.state.clips.some((clip) => clip.trackIndex === lane && owned.has(clip.id) && !String(clip.id).startsWith('idea-')))
+      .map((lane) => session.state.tracks[lane].name))];
+    const sparedLine = sparedNames.length ? ` Your ${sparedNames.join(' and ')} ${sparedNames.length === 1 ? 'clip stays' : 'clips stay'} as you set it, so ${sparedNames.length === 1 ? 'it' : 'they'} may still play under my take.` : '';
     const layered = [...(heard.text ?? '').matchAll(/another ([A-Z] [A-Za-z]+) clip also plays from (bar [0-9]+(?: beat [0-9.]+)?)/g)];
     const resumes = [...(heard.text ?? '').matchAll(/the ([A-Z] [A-Za-z]+) clip (?:from (bar [0-9]+(?: beat [0-9.]+)?) |that started there )?now comes back at (bar [0-9]+(?: beat [0-9.]+)?)/g)];
     const layerLine = `${layered.length ? ` ${layered.length === 1 ? 'Another' : 'Other'} ${layered.map((m) => `${m[1]} clip${layered.length === 1 ? ' also plays' : ''} from ${m[2]}`).join(', ')}${layered.length === 1 ? '' : ' also play'}, under mine: mute or trim ${layered.length === 1 ? 'it' : 'them'} if you do not want both.` : ''}${resumes.length
@@ -1446,7 +1563,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     const unsure = found.rank.ask ? ' The readings were close, so this is a choice, not a proof.' : '';
     const heardWord = playing ? "It's playing." : "It's on the lanes.";
     const handoff = plan.transition ? 'the handoff is a real edit' : 'this sketch has no later handoff';
-    return `${plan.title}. ${reading.count} measurable checks held: both songs are in it, ${handoff}, and no pitch was applied.${audition.line}${keptLine}${layerLine}${issue}${unsure} ${heardWord}`;
+    return `${plan.title}. ${reading.count} measurable checks held: both songs are in it, ${handoff}, and no pitch was applied.${audition.line}${keptLine}${sparedLine}${layerLine}${issue}${unsure} ${heardWord}`;
   }
 
   // ------------------------------------------------ OPERATION FIRST HEARING
@@ -1531,22 +1648,35 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     const main = clipOf(spec.main.clipId);
     if (!main) return null;
     const entrances = [];
+    const busLanes = { drums: [laneIndex('A', 'drums'), laneIndex('B', 'drums')], vocalsA: [laneIndex('A', 'vocals')], vocalsB: [laneIndex('B', 'vocals')] };
+    // An entrance is timed only when its clip is the one clip on its lane
+    // group from a beat before to two beats after it; otherwise the sound
+    // cannot be told apart from the clip next to it.
+    const alone = (bus, clip) => !state.clips.some((other) => other.id !== clip.id && busLanes[bus].includes(other.trackIndex)
+      && other.timelineStartBeat < clip.timelineStartBeat + 2 && other.timelineStartBeat + other.durationBeats > clip.timelineStartBeat - 1);
     const mainBus = busOf(spec.main.stem, spec.main.song);
-    if (mainBus) entrances.push({ bus: mainBus, beat: main.timelineStartBeat, label: `the ${spec.main.song} ${spec.main.stem}` });
+    if (mainBus) entrances.push({ bus: mainBus, beat: main.timelineStartBeat, label: `the ${spec.main.song} ${spec.main.stem}`, alone: alone(mainBus, main) });
     let handoffBeat = spec.main.stem === 'drums' ? main.timelineStartBeat : null;
     let returnFade = spec.main.stem === 'drums' ? main.fadeInBeats : 0;
     for (const part of spec.parts ?? []) {
       const clip = clipOf(part.clipId);
       if (!clip) continue;
       const bus = busOf(part.stem, part.song);
-      if (bus) entrances.push({ bus, beat: clip.timelineStartBeat, label: `the ${part.song} ${part.stem}` });
+      if (bus) entrances.push({ bus, beat: clip.timelineStartBeat, label: `the ${part.song} ${part.stem}`, alone: alone(bus, clip) });
       if (part.stem === 'drums' && handoffBeat == null) {
         handoffBeat = clip.timelineStartBeat;
         returnFade = clip.fadeInBeats;
       }
     }
     const mainEnd = main.timelineStartBeat + main.durationBeats;
+    const drumHandoff = handoffBeat != null;
     if (handoffBeat == null) handoffBeat = mainEnd;
+    // Drum continuity is scored only when the incoming drums can be heard: a
+    // muted (or solo-silenced) incoming lane is the musician's choice.
+    const anySolo = state.tracks.some((t) => t.solo);
+    const incomingSong = spec.main.stem === 'drums' ? spec.main.song : (spec.parts ?? []).find((part) => part.stem === 'drums')?.song;
+    const incomingLane = incomingSong ? laneIndex(incomingSong, 'drums') : null;
+    const incomingAudible = incomingLane == null ? false : (anySolo ? state.tracks[incomingLane].solo : !state.tracks[incomingLane].mute);
     const breaks = [];
     if (plan.drumBreak) {
       const from = (spec.trims ?? []).find((trim) => trim.stem === 'drums')?.endBeat;
@@ -1566,7 +1696,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
       startBeat = Math.max(0, handoffBeat - capBeats / 2);
       endBeat = Math.min(lastEnd, startBeat + capBeats);
     }
-    return { window: { startBeat, endBeat }, marks: { handoffBeat, entrances, breaks } };
+    return { window: { startBeat, endBeat }, marks: { handoffBeat, entrances, breaks, scoreDrums: drumHandoff && incomingAudible } };
   }
 
   /**
@@ -1641,6 +1771,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     // revision; a measurement is only valid for the ownership it was made under.
     const owners = () => JSON.stringify([[...(conv.musicianClips ?? [])].sort(), idea?.hearing ?? null, idea?.fields?.map((f) => f.key) ?? null]);
     const ownedAs = owners();
+    const keptAs = JSON.stringify([...(conv.musicianClips ?? [])].sort());
     const stopped = () => ({ stopped: true, text: conv.mode === 'you-play' ? 'You play is on, so I have not placed it.' : 'The decks are yours, so I have not placed it.' });
     // Why the audition must stop, checked after every load and every render.
     const halt = () => {
@@ -1690,7 +1821,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     const chosen = verdict.choice;
     const m = candidates[0].measures;
     const span = `${fmtPos(m.window.startBeat, bpb)} to ${fmtPos(m.window.endBeat, bpb)}`;
-    session.lastAudition = {
+    const report = {
       ok: true,
       plan: plan.id,
       chosen: chosen.label,
@@ -1710,6 +1841,12 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
       bank,
       transitions,
       load,
+      report,
+      // Still the lanes, ownership and project that were measured? After
+      // realise() has offered the idea, the idea itself is the Producer's own
+      // change, so only the lanes, the project and what was kept are compared.
+      valid: (offered = false) => !halt() && editingSerial() === serial
+        && (offered ? keptAs === JSON.stringify([...(conv.musicianClips ?? [])].sort()) : owners() === ownedAs),
       spec: chosen.spec,
       crossfade: Boolean(chosen.crossfade),
       line: ` Before placing it I rendered ${span} (${m.window.seconds} s) through the export engine and measured the signal. That is measurement, not listening: I did not judge how it sounds. ${heardAs}.${choice}${breakLine}${left}`,
@@ -2048,7 +2185,9 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
   return {
     dispose: () => container.ownerDocument.defaultView.clearInterval(timer),
     /** The idea's clips that are not playing yet, for the timeline outline. */
-    preview: () => (idea && idea.hearing === 'mine' ? idea.fields.filter((f) => f.preview && !idea.touched.has(f.key)).map((f) => f.preview) : []),
+    // The panel asks for this on every render, which follows every session
+    // change: that is where a bed clip is first seen (at import).
+    preview: () => (seeBeds(), idea && idea.hearing === 'mine' ? idea.fields.filter((f) => f.preview && !idea.touched.has(f.key)).map((f) => f.preview) : []),
     /**
      * The idea's gain curves while they are still an idea, so the lane can
      * draw them apart from the musician's own: 'proposed' before Hear it (not

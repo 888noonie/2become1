@@ -74,7 +74,6 @@ the `lock` plan (A keeps drums and bass, B sings):
 | Mix level, one bar before → after the handoff | −8.4 → −11.6 dB (−3.3) | −8.3 → −11.4 dB (−3.1) |
 | Peak / samples at full scale | −0.30 dBFS / 0 | −0.30 dBFS / 0 |
 | Both songs' vocals together | 0 s | 0 s |
-| B vocal first heard vs its planned beat | +0.41 s (under a −60 dB entrance curve) | +0.41 s |
 | Largest bar-to-bar loudness step | −2.3 dB | −2.2 dB |
 | Measured problems | `DRUM_DROPOUT` | none |
 | Render time | 9.5 s (4 bounces) | 6.9 s (2 bounces; the vocal groups were identical and reused) |
@@ -83,11 +82,12 @@ The Producer chose the crossfade "because it removed drum dropout and added
 none". The committed lanes, measured again as exported, show no dropout
 (lowest drum level −7.1 dB).
 
-Consistency with Export: the excerpt and a full export of the same lanes
-agree to within 1.07×10⁻⁶ (−119.4 dBFS) at worst. They are **not
-bit-identical**. The control explains why: the same export rendered twice
-differs by up to 6.0×10⁻⁷ by itself, so the offline renderer is not
-bit-deterministic. The export peak is −0.30 dBFS, with no non-finite samples.
+Consistency with Export: on the final run, the excerpt and a full export of
+the same lanes agreed to within 7.7×10⁻⁷ (−122 dBFS) at worst. They are
+**not bit-identical**. The control explains why: in the same run, one export
+rendered twice differed by up to 1.25×10⁻⁶ from itself. The offline renderer
+is not bit-deterministic, and across runs the worst difference fell between
+5×10⁻⁷ and 1.3×10⁻⁶. The export peak is −0.30 dBFS, with no non-finite samples.
 
 Take over during the second take's measurement returned the input in 45 ms
 while a render was in flight. The journey then waited for the retired render
@@ -97,7 +97,7 @@ to settle: nothing landed, and a hash of every decoded source was unchanged.
 
 | Run | Result |
 | --- | --- |
-| `npm test` | 1,065 pass, 0 fail, 1 skipped (the untracked bounce artifact) |
+| `npm test` | 1,070 pass, 0 fail, 1 skipped (the untracked bounce artifact) |
 | `node tests/browser/maestro_journey.js` | 31/31. Live vs export: 50 ms envelope correlation 0.963 at 115 ms lag, median −0.12 dB |
 | `node tests/browser/chorus_fit_journey.js` | 28/28 |
 | `node tests/browser/first_hearing_journey.js` | 21/21 |
@@ -207,6 +207,69 @@ cases pass. The other four expect a different design:
   "did not hold a full bar on both sides".
 - **The removed-count wording.** The new text, "1 of 2 drum dropouts", is
   more exact than the pattern it expected.
+
+## Codex review, round 3 (`773d089`): BLOCKED, then repaired
+
+Codex confirmed the round-2 repairs and accepted the four disputed cases as
+sound design. It reproduced four new blockers. Each repair below has a test
+that fails on `773d089`.
+
+1. **Blocker, my own bug.** A ranked-match follow-up such as *Try the next
+   best match instead* wrote, then threw `transitions is not defined` before
+   Play. The round-2 stamp check had been pasted into the wrong function. That
+   path now captures its own stamp.
+2. **Blocker: a take asked for while Open was already pending wrote and
+   played the old project.** `DawSession.pendingTransitions` counts Open and
+   New calls still in flight. While one is pending, no Producer write or Play
+   goes ahead (`projectMoved`). Open and New also abort the session's passage
+   fetches (`loadSource` joins the caller's signal to a project signal).
+3. **Blocker: hand-trim protection lasted one take.** Bed ownership is now
+   kept per project in `conv.handBeds`. It compares each bed clip with what
+   the Producer last wrote to it:
+   - The Producer's own writes are excluded. `session.apply` notifies
+     synchronously, so a `conv.writing` flag marks a write in progress.
+   - A bed put back exactly as it first appeared (an Undo, for example) is
+     not owned.
+   - The reply names a spared bed and says it may still play under the take.
+4. **Blocker: an edit between the measurement and the write.** Validity is
+   checked again right before the write. In decks mode that is just before
+   Hear it, because `realise` only offers the idea there. The measurement is
+   published (`session.lastAudition`) only after the write it describes has
+   landed.
+
+Should-fix:
+
+- The handoff averages are split at the exact sample.
+- An entrance is timed only when the caller says its clip is alone on its
+  lanes from a beat before to two beats after. The Producer works that out
+  from the clips.
+- The excerpt must hold two beats after the mark.
+- The drum reference is the upper quartile of the frames where drums sound.
+- An alternative that loses a measure the first candidate had cannot win.
+- Muted incoming drums are not scored.
+- Break edges are exact.
+
+### Open product question for the PM
+
+Codex's case *"a hand-trimmed bed before the first take is preserved"* still
+fails on purpose. Two reviewed rules point different ways here:
+
+| Rule | Source |
+| --- | --- |
+| A vocal bed the musician split before the first take is trimmed or moved so two vocals never sing together, and the reply names each piece | The Maestro, accepted, with tests |
+| Every bed the musician shaped is never trimmed | Codex round 3 |
+
+This branch follows a narrower rule: a bed changed by hand **after the
+Producer wrote it** belongs to the musician. A bed shaped before the
+Producer touched it follows the accepted trim rule. If the PM wants the
+stricter rule, change one line in `noteHandBeds`, and the three Maestro
+split-bed tests have to change with it.
+
+Codex's case *"a lane edit in the audition-to-write handoff"* also still
+fails. Its instrumentation edits the lanes when the measurement is
+published, and publication now comes after the write. So that edit is a
+change made after the write, and the measurement is still a correct
+description of what was written.
 
 ## Limits, stated plainly
 

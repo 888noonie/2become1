@@ -60,7 +60,7 @@ test('envelope, peak and runs measure what was generated', () => {
 });
 
 test('two fades that meet at zero are a measured drum dropout; a crossfade is not', () => {
-  const marks = { handoffBeat: 16, entrances: [{ bus: 'drums', beat: 16, label: 'the B drums' }, { bus: 'vocalsB', beat: 8, label: 'the B vocals' }] };
+  const marks = { handoffBeat: 16, entrances: [{ bus: 'drums', beat: 16, label: 'the B drums' }, { bus: 'vocalsB', beat: 8, label: 'the B vocals', alone: true }] };
   const gap = measureExcerpt({ ...handoff(), ...base, marks });
   assert.ok(gap.problems.includes('DRUM_DROPOUT'), JSON.stringify(gap.findings));
   assert.ok(gap.drums.gapSeconds >= 0.2, `gap ${gap.drums.gapSeconds}`);
@@ -99,7 +99,7 @@ test('silence, overlap, clipping, a late entrance and a level jump are each meas
   const mix = sum(vocalsA, vocalsB, hot); // beats 0-4 silent before the window? window starts at 4
   const m = measureExcerpt({
     mix: st(mix), buses: { vocalsA: st(vocalsA), vocalsB: st(vocalsB) }, ...base, window: { startBeat: 0, endBeat: 24 },
-    marks: { handoffBeat: 16, entrances: [{ bus: 'vocalsB', beat: 6, label: 'the B vocals' }] },
+    marks: { handoffBeat: 16, entrances: [{ bus: 'vocalsB', beat: 6, label: 'the B vocals', alone: true }] },
   });
   assert.ok(m.problems.includes('SILENCE'), 'beats 0-4 are unplanned silence');
   assert.ok(m.problems.includes('VOCAL_OVERLAP'));
@@ -139,7 +139,7 @@ test('Codex round 1: every gap is classified, silent drums are named, a shared-b
   assert.ok(quiet.problems.includes('DRUMS_SILENT'), JSON.stringify(quiet.findings));
   // Outgoing drums until 13.5 on the same bus: B's entrance at 12 is not timed from A's hits.
   const out = drums(total, 0, 13.5);
-  const shared = measureExcerpt({ mix: st(out), buses: { drums: st(out) }, ...base, marks: { handoffBeat: 16, entrances: [{ bus: 'drums', beat: 12, label: 'the B drums' }] } });
+  const shared = measureExcerpt({ mix: st(out), buses: { drums: st(out) }, ...base, marks: { handoffBeat: 16, entrances: [{ bus: 'drums', beat: 12, label: 'the B drums', alone: true }] } });
   assert.equal(shared.entrances[0].delaySec, null);
   assert.equal(shared.entrances[0].measured, false);
 });
@@ -203,4 +203,27 @@ test('Codex round 2: 135 BPM with exactly a bar either side is covered; one loud
   // beat and staying out across the handoff is measured as a dropout.
   assert.ok(!sparse.problems.includes('DRUMS_SILENT'), JSON.stringify(sparse.findings));
   assert.ok(sparse.problems.includes('DRUM_DROPOUT'), JSON.stringify(sparse.findings));
+});
+
+test('Codex round 3: the handoff averages split at the exact sample; timing needs a lone clip; losing a measure is not a repair', () => {
+  const bpm = 135;
+  const spb = 60 / bpm;
+  const at = Math.round(4 * spb * SR);
+  const n = Math.round(8 * spb * SR);
+  const step = new Float32Array(n).map((_, i) => (i < at ? 0.001 : 0.5));
+  const m = measureExcerpt({ mix: st(step), buses: {}, sampleRate: SR, bpm, beatsPerBar: 4, window: { startBeat: 0, endBeat: 8 }, marks: { handoffBeat: 4 } });
+  assert.ok(Math.abs(m.handoff.mixBeforeDb - -60) < 0.15, JSON.stringify(m.handoff));
+  assert.ok(Math.abs(m.handoff.mixAfterDb - 20 * Math.log10(0.5)) < 0.15, JSON.stringify(m.handoff));
+  // Without the caller saying the clip is alone on its lanes, no onset is claimed.
+  const total = frame(24);
+  const hit = drums(total, 12.7, 13.5);
+  const shared = measureExcerpt({ mix: st(hit), buses: { drums: st(hit) }, ...base, marks: { handoffBeat: 16, entrances: [{ bus: 'drums', beat: 12, label: 'the B drums' }] } });
+  assert.equal(shared.entrances[0].firstSoundBeat, null);
+  // A quiet floor that turns a dropout into "unmeasurable" does not win.
+  const stop = drums(total, 0, 24, (b) => (b < 14 ? 1 : 0));
+  const floor = sum(stop, new Float32Array(total).fill(0.0003));
+  const a = measureExcerpt({ mix: st(stop), buses: { drums: st(stop) }, ...base, marks: { handoffBeat: 16 } });
+  const b = measureExcerpt({ mix: st(floor), buses: { drums: st(floor) }, ...base, marks: { handoffBeat: 16 } });
+  assert.ok(a.problems.includes('DRUM_DROPOUT'), JSON.stringify(a.drums));
+  assert.equal(compareCandidates([{ label: 'as planned', measures: a }, { label: 'with a drum crossfade', measures: b }]).choice.label, 'as planned');
 });

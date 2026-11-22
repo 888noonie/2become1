@@ -98,6 +98,11 @@ export class DawSession {
     // the edit engine is swapped, so a take measured or loaded across one is
     // retired and a decode that started before one is not cached after it.
     this.transitions = 0;
+    // How many Open/New calls are still in flight. While one is, the old
+    // project must not be written or played by anything automatic.
+    this.pendingTransitions = 0;
+    // Aborted when Open or New begins, so a passage fetch for the old project stops.
+    this._sourceAbort = new AbortController();
     this.decodedBytes = 0;
     this.ctx = null;
     this.monitor = null;
@@ -335,7 +340,10 @@ export class DawSession {
    */
   async loadSource(url, { signal } = {}) {
     const usesFull = Object.values(this.edit.state.assets).some((a) => a.source?.section === 'full');
-    return this.#decode(url, usesFull ? DECODE_LIMITS.full : DECODE_LIMITS.section, signal);
+    // The caller's cancel, or Open/New beginning, stops the fetch.
+    const project = this._sourceAbort.signal;
+    const both = !signal ? project : typeof AbortSignal.any === 'function' ? AbortSignal.any([signal, project]) : signal;
+    return this.#decode(url, usesFull ? DECODE_LIMITS.full : DECODE_LIMITS.section, both);
   }
 
   /** Which library track each bank holds, read from the clips on its lanes. */
@@ -531,7 +539,22 @@ export class DawSession {
 
   /** Reopen a saved arrangement: validated restore, then its stems decoded. */
   async open(id) {
+    this.#beginTransition();
+    try {
+      return await this.#openNow(id);
+    } finally {
+      this.pendingTransitions -= 1;
+    }
+  }
+
+  #beginTransition() {
     this.transitions += 1;
+    this.pendingTransitions += 1;
+    this._sourceAbort.abort();
+    this._sourceAbort = new AbortController();
+  }
+
+  async #openNow(id) {
     const res = await this.deps.fetchImpl(`/api/arrangements/${encodeURIComponent(id)}`);
     if (!res.ok) throw new Error(`opening answered ${res.status}`);
     const envelope = await res.json();
@@ -557,7 +580,15 @@ export class DawSession {
 
   /** Start a new, empty arrangement (the current one is left as saved). */
   async newProject() {
-    this.transitions += 1;
+    this.#beginTransition();
+    try {
+      await this.#newNow();
+    } finally {
+      this.pendingTransitions -= 1;
+    }
+  }
+
+  async #newNow() {
     await this.#retireEngine();
     this.edit = new EditEngine();
     this.projectId = null;
@@ -626,9 +657,10 @@ export class DawSession {
    * OPERATION FIRST HEARING: bounce a CANDIDATE ProjectState (never this
    * session's own state object, and nothing is written to it) through the
    * export path — the same compileRenderPlan, renderOffline, Signalsmith and
-   * limiter — up to `endBeat`. Rendering always starts at arrangement frame 0,
-   * so the excerpt's samples are the export's samples over that span; only
-   * the end is cut. `tracks` (lane indices) renders one lane group through the
+   * limiter — up to `endBeat`. Rendering always starts at arrangement frame 0
+   * and only the end is cut, so the excerpt agrees with the export over that
+   * span within render tolerance (the offline render is not bit-exact run to
+   * run; docs/first-hearing.md has the measured figure). `tracks` (lane indices) renders one lane group through the
    * same chain, for measuring drums or vocals on their own.
    */
   async renderExcerpt(state, { endBeat, tracks = null } = {}) {

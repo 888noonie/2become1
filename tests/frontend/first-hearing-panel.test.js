@@ -434,3 +434,77 @@ test('New during a held passage decode leaves nothing in the cache (Codex round 
   assert.equal(s.state.clips.length, 0);
   assert.equal(s.decodedBytes, bytes, `the retired decode cached ${url}`);
 });
+
+// Codex round 3 (773d089) -----------------------------------------------------
+
+test('a ranked-match follow-up while holding the decks writes, replies and plays (Codex round 3)', async () => {
+  const { s, tell } = await mounted();
+  let plays = 0;
+  s.play = async () => { plays += 1; return true; };
+  assert.match(await tell('Take the decks'), /It's playing/);
+  const revision = s.edit.revision;
+  const said = await tell('Try the next best match instead');
+  assert.ok(s.edit.revision > revision, said);
+  assert.equal(plays, 2, said);
+  assert.doesNotMatch(said, /is not defined/);
+});
+
+test('a take asked for while Open is pending never writes or plays the old project (Codex round 3)', async () => {
+  const { s, tell } = await mounted();
+  const opening = gate();
+  const old = s.edit;
+  const revision = old.revision;
+  const snapshot = old.snapshot();
+  const original = s.deps.fetchImpl;
+  s.deps.fetchImpl = async (url, opts) => {
+    if (url === '/api/arrangements/slow-open') {
+      await opening.hold(url);
+      return { ok: true, json: async () => ({ id: 'slow-open', name: 'Opening', project: snapshot }) };
+    }
+    return original(url, opts);
+  };
+  let plays = 0;
+  s.play = async () => { plays += 1; return true; };
+  const task = s.open('slow-open');
+  await opening.entered;
+  try {
+    const said = await tell('Take the decks');
+    assert.equal(s.edit, old);
+    assert.deepEqual({ plays, revision: old.revision }, { plays: 0, revision }, said);
+  } finally {
+    opening.release();
+    await task;
+  }
+});
+
+test('a bed lengthened after the Producer trimmed it stays the musician\'s for two more takes (Codex round 3)', async () => {
+  const { s, tell } = await mounted();
+  await tell('Take the decks');
+  assert.ok(s.apply({ name: 'trimClip', args: { clipId: aDrums(s).id, edge: 'end', deltaBeats: 5 } }).ok);
+  const mine = structuredClone(aDrums(s));
+  await tell('Take the decks');
+  assert.deepEqual(aDrums(s), mine, 'the first later take keeps it');
+  const said = await tell('Take the decks');
+  assert.deepEqual(aDrums(s), mine, said);
+  assert.match(said, /stays as you set it/);
+});
+
+test('New aborts a pending Producer passage fetch (Codex round 3)', async () => {
+  const { s, prod, input } = await mounted();
+  const fetching = gate();
+  const original = s.deps.fetchImpl;
+  s.deps.fetchImpl = async (url, opts) => {
+    if (url.startsWith('/api/stems/') && opts?.signal) await fetching.hold(opts.signal);
+    return original(url, opts);
+  };
+  input().value = 'Take the decks';
+  prod.querySelector('.daw__talk').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
+  const signal = await fetching.entered;
+  try {
+    await s.newProject();
+    assert.ok(signal.aborted, 'the retired passage request was aborted');
+  } finally {
+    fetching.release();
+    await waitUntil(() => !input().disabled);
+  }
+});

@@ -340,6 +340,12 @@ Evidence, measures and limits: `docs/first-hearing.md`.
   `guard.bank`). Every load and render re-checks turn, epoch, Take over, a
   new arrangement and replaced songs. Lanes changed during the measurement:
   the measurement is set aside and the reply says so.
+- Open and New count as a project change from the moment they begin
+  (`DawSession.transitions`, `pendingTransitions`). No Producer write or Play
+  happens while one is pending. A bed clip the musician changed after the
+  Producer wrote it is theirs for the project (`conv.handBeds`), and no later
+  take trims it. The measurement is published only after the write it
+  describes has landed.
 - The reply gives the numbers and says they are measurement, not listening.
   Never say the Producer heard, liked or judged the music.
 
