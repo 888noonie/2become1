@@ -183,6 +183,21 @@ test('the take is rendered and measured before it is written, and the crossfade 
   assert.ok(out.fadeOutBeats >= 4, `fade ${out.fadeOutBeats}`);
 });
 
+// JUNIOR REPAIR 002 / BLOCKER 3. Timing evidence must be tied to the take
+// that generated it. The audition report must carry the Producer's existing
+// authoritative lifecycle markers (conv.turn / conv.epoch) so a browser
+// journey can verify freshness instead of mistaking an old report for the
+// current take.
+test('the audition report carries take lifecycle markers for freshness evidence (BLOCKER 3)', async () => {
+  const { s, tell } = await mounted();
+  await tell('Take the decks');
+  const a = s.lastAudition;
+  assert.equal(a?.ok, true, JSON.stringify(a));
+  assert.ok(Number.isInteger(a.turn) && a.turn > 0, `report.turn is a positive integer take identity, got ${a.turn}`);
+  assert.ok(Number.isInteger(a.epoch) && a.epoch >= 0, `report.epoch is an integer generation, got ${a.epoch}`);
+  assert.ok(a.candidates.every((c) => Number.isFinite(c.measures.renderMs) && c.measures.renderMs >= 0), 'every measured candidate reports a renderMs');
+});
+
 test('the measurement does not touch the sources, and Hear mine returns the drums to their length', async () => {
   const { s, btn, tell } = await mounted();
   const before = aDrums(s).durationBeats;

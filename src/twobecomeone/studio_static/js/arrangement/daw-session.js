@@ -122,6 +122,12 @@ export class DawSession {
     this._sync = Promise.resolve();
     this._disposed = false;
     this._playTicket = 0;
+    // Ownership of the transport (OPERATION IGNITION / BLOCKER 1). Each play
+    // mints a transport-operation id; only the operation that started the
+    // CURRENT playback may stop it. stop() retires that ownership, so a retired
+    // Producer callback can never stop a newer operation's Play.
+    this._transportOp = 0;
+    this._transportOwner = 0;
   }
 
   // ---------------------------------------------------------------- reading
@@ -414,13 +420,17 @@ export class DawSession {
     }
   }
 
-  async play() {
+  async play(token = null) {
     if (!this.edit.state.clips.length) {
       this.say('notice', 'NOTHING_TO_PLAY', 'bring stems onto the lanes first');
       return false;
     }
     if (this.isPlaying()) return true;
     const ticket = this._playTicket;
+    // Identify the transport operation entitled to own the playback this play
+    // starts. A caller may reserve a token beforehand so it can later stop ONLY
+    // its own transport; otherwise a fresh operation id is minted here.
+    const op = token ?? ++this._transportOp;
     try {
       const engine = await this.#ensureEngine();
       if (!engine || ticket !== this._playTicket) return false;
@@ -429,6 +439,7 @@ export class DawSession {
       if (this.ctx.state !== 'running') await this.ctx.resume();
       if (ticket !== this._playTicket) return false;
       engine.play(this.cueFrame);
+      this._transportOwner = op;
       this.#emit('transport');
       return ACTIVE.has(engine.state().phase);
     } catch (err) {
@@ -438,9 +449,25 @@ export class DawSession {
     }
   }
 
+  /** Mint a transport-operation token before a play that may later be stopped. */
+  transportToken() { return ++this._transportOp; }
+
+  /**
+   * Stop only the playback owned by `token`. A stop, a newer play, or a
+   * takeover has already retired any older token, so a retired operation
+   * becomes a no-op instead of stopping the newer transport. Returns whether
+   * a stop was actually performed.
+   */
+  stopOwned(token) {
+    if (!token || token !== this._transportOwner) return false;
+    this.stop();
+    return true;
+  }
+
   /** Stop fades out and returns to the cue (where Play last started). */
   stop() {
     this._playTicket += 1;
+    this._transportOwner = 0;
     const e = this.engine;
     if (e && ACTIVE.has(e.state().phase)) e.stop();
     this.#emit('transport');
@@ -522,6 +549,13 @@ export class DawSession {
   async save(name = this.projectName) {
     const label = String(name || '').trim() || 'Untitled arrangement';
     const rand = this.deps.randomId ?? (() => Math.random().toString(36).slice(2, 8));
+    // BLOCKER 2: explicit initiating-project identity and operation
+    // generation. A save (including the save inside Export) may update active
+    // project metadata ONLY while the exact project it began for is still the
+    // active one and no Open/New has started. Checked when the response
+    // arrives, not inferred from callback completion order.
+    const initiatingEdit = this.edit;
+    const generation = this.transitions;
     const id = this.projectId ?? `${slug(label)}-${rand()}`;
     const revision = this.edit.revision;
     const res = await this.deps.fetchImpl(`/api/arrangements/${id}`, {
@@ -532,6 +566,12 @@ export class DawSession {
     if (!res.ok) {
       const body = await res.json().catch(() => null);
       throw new Error(body?.error?.message || `save answered ${res.status}`);
+    }
+    if (this.edit !== initiatingEdit || this.transitions !== generation) {
+      // A newer project owns this session. The stale response must not change
+      // its id, source bindings, arrangement, undo history or Save target;
+      // the export that depended on it fails clearly.
+      throw new Error('this save belongs to an arrangement that is no longer open');
     }
     this.projectId = id;
     this.projectName = label;

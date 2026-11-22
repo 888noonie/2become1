@@ -334,3 +334,35 @@ fifth review has run.** That commit is unreviewed by Codex.
    reply names the drum silence as the chosen break, not as a fault.
 5. Press **Try another** and then **Take over** at once. Nothing new should
    land.
+
+## JUNIOR REPAIR 002 — three corrected invariants (ad65359)
+
+A bounded correction after three reproduced blockers. No audio DSP, renderer,
+model, project model or timing measurement changed. No clearance is claimed;
+the next step is a read-only Codex review of the repaired commit.
+
+- **Retired transport (BLOCKER 1).** `DawSession` now mints a transport
+  operation token (`transportToken()`), a `play(token)` records the operation
+  that owns the live playback, and `stopOwned(token)` stops only that owner's
+  transport. `commitArrangement`'s retired callback uses `stopOwned` instead
+  of an unconditional `session.stop()`, so a retired take cannot stop (or, via
+  `_playTicket`, cancel) the musician's newer Play. Takeover paths still call
+  the legitimate unguarded `session.stop()`. Regression:
+  `node --test --test-name-pattern="BLOCKER 1" tests/frontend/chorus-fit-panel.test.js`.
+- **Late save identity (BLOCKER 2).** `DawSession.save()` captures the
+  initiating `this.edit` identity and `this.transitions` generation at the
+  start and, when the response arrives, refuses to update project metadata if a
+  newer arrangement (Open/New) has taken the session; the obsolete export
+  fails clearly. Both the Save and Export button handlers already catch this.
+  Regression: `node --test --test-name-pattern="BLOCKER 2" tests/frontend/arrangement/full-house.test.js`.
+- **Timing-evidence freshness (BLOCKER 3).** The audition report now carries the
+  existing `conv.turn`/`conv.epoch` lifecycle markers. The Chorus Fit journey
+  reads `session.lastAudition.candidates[*].measures.renderMs` through a
+  test-only validator (`tests/browser/audition-evidence.js`) that accepts
+  evidence only for a fresh, completed audition with a strictly newer turn, a
+  positive finite renderMs per candidate, and the expected 2/2/1 pattern.
+  Stale/missing evidence is an explicit failed check / absent-data status, not
+  a silent PASS. The 60-second reply wait is unchanged. Regressions:
+  `node --test tests/frontend/arrangement/audition-evidence.test.js`,
+  `node --test --test-name-pattern="BLOCKER 3" tests/frontend/first-hearing-panel.test.js`,
+  `node tests/browser/chorus_fit_journey.js`.

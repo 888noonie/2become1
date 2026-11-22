@@ -776,6 +776,49 @@ test('typing You play stops a take that is already playing', async () => {
   assert.equal(prod.querySelector('button[aria-pressed="true"]').textContent, 'You play');
 });
 
+// JUNIOR REPAIR 002 / BLOCKER 1. A retired Producer operation must not stop
+// transport owned by a newer operation. The take's Play is held on the
+// AudioContext.resume; the musician takes over and starts fresh playback; when
+// the old resume completes, the retired callback must not stop that new Play.
+test('a retired take does not stop playback the musician started (BLOCKER 1 negative control)', async () => {
+  let releaseResume;
+  let resumed = false;
+  const held = new Promise((resolve) => { releaseResume = resolve; });
+  const gain = { connect() {}, gain: { value: 1 } };
+  const ctx = {
+    state: 'suspended', currentTime: 0, destination: {},
+    createGain: () => gain,
+    resume: () => { resumed = true; ctx.state = 'running'; return held; },
+  };
+  class Engine {
+    constructor() { this.phaseName = 'ready'; }
+    prepare() { return Promise.resolve(); }
+    play() { this.phaseName = 'playing'; }
+    stop() { this.phaseName = 'stopped'; }
+    state() { return { phase: this.phaseName, loop: null }; }
+    playheadAt() { return 0; }
+    outputDelaySec() { return 0; }
+    setLoop() {}
+    dispose() {}
+  }
+  const { s, prod, btn } = await mounted({ createContext: () => ctx, RealtimeEngine: Engine });
+  const input = () => prod.querySelector('.daw__talk-input');
+  input().value = 'Take the decks';
+  prod.querySelector('.daw__talk').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
+  for (let i = 0; i < 100 && !resumed; i += 1) await new Promise((r) => setTimeout(r, 20));
+  assert.ok(resumed, 'the Producer play is held at the audio-context resume');
+
+  // Take over retires the take; then the musician starts a NEW playback.
+  btn('You play').click();
+  const musician = s.play();
+  await new Promise((r) => setTimeout(r, 20));
+  releaseResume();
+  const musicianPlayed = await musician;
+  await new Promise((r) => setTimeout(r, 150));
+  assert.equal(musicianPlayed, true, 'the musician’s new playback did start');
+  assert.equal(s.isPlaying(), true, 'the musician’s new playback is still playing after the retired callback resolved');
+});
+
 test('a late creative reply does not retake the decks', async () => {
   let release;
   globalThis.creativeGate = new Promise((done) => { release = done; });

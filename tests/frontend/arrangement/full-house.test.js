@@ -402,6 +402,66 @@ test('save then open restores the identical arrangement and decodes its referenc
   assert.equal(reopen.projectName, 'My song');
 });
 
+// JUNIOR REPAIR 002 / BLOCKER 2. A late export save for project A must not
+// replace the identity of project B, opened while A's save response was held.
+// The export must fail clearly (its session is obsolete) and B keeps its id,
+// sources, arrangement state, undo engine and Save target.
+test('a late export save from A cannot replace B identity (BLOCKER 2 negative control)', async () => {
+  // Build a valid project B document with independent sources.
+  const fixture = makeSession();
+  await fixture.session.importGroup('B', group('Lanterns', 84.3));
+  const bProject = JSON.parse(fixture.session.edit.serialize());
+  const bEnvelope = { id: 'song-b', name: 'Song B', project: bProject };
+
+  const putUrls = [];
+  let releaseSave;
+  const heldSave = new Promise((resolve) => { releaseSave = resolve; });
+  const fetchImpl = async (url, init = {}) => {
+    if (url.startsWith('/api/stems/')) {
+      return { ok: true, status: 200, arrayBuffer: async () => new TextEncoder().encode(url).buffer };
+    }
+    if (url === '/api/arrangements/song-b' && (init.method ?? 'GET') === 'GET') {
+      return { ok: true, status: 200, json: async () => bEnvelope };
+    }
+    if (init.method === 'PUT' && /^\/api\/arrangements\//.test(url)) {
+      putUrls.push(url);
+      if (url.endsWith('song-a')) await heldSave; // hold project A's export save
+      return { ok: true, status: 200, json: async () => ({ id: 'ok' }) };
+    }
+    return { ok: false, status: 404, json: async () => ({}) };
+  };
+  const { session } = makeSession({ fetchImpl });
+
+  // Project A is already saved; begin its Export WAV (save PUT is held).
+  await session.importGroup('A', group('Midnight', 96.8));
+  session.projectId = 'song-a';
+  session.projectName = 'Song A';
+  const exportTask = session.exportMix().then(() => 'EXPORT_OK', (err) => `EXPORT_FAILED: ${err.message}`);
+  for (let i = 0; i < 100 && !putUrls.length; i += 1) await new Promise((r) => setTimeout(r, 10));
+  assert.ok(putUrls.includes('/api/arrangements/song-a'), 'A export save is in flight');
+
+  // Open project B with independent sources while A's save is still pending.
+  await session.open('song-b');
+  const bEdit = session.edit;
+  assert.equal(session.projectId, 'song-b');
+  releaseSave();
+  const exportOutcome = await exportTask;
+  assert.match(exportOutcome, /EXPORT_FAILED/, 'the obsolete export fails clearly instead of touching B');
+
+  // B retains its identity, sources, arrangement and undo engine.
+  assert.equal(session.projectId, 'song-b', 'B keeps its project id');
+  assert.equal(session.projectName, 'Song B', 'B keeps its name');
+  assert.equal(session.edit, bEdit, 'B keeps its ProjectState and undo engine');
+  assert.ok(Object.keys(session.buffers).some((key) => key.includes('Lanterns')), 'B keeps its independent source bindings');
+  assert.equal(session.state.clips.length, bProject.clips.length, 'B keeps its arrangement');
+
+  // A subsequent Save targets B, not A.
+  putUrls.length = 0;
+  await session.save('Song B revisited');
+  assert.deepEqual(putUrls, ['/api/arrangements/song-b'], 'the next Save writes project B');
+  assert.equal(session.projectId, 'song-b');
+});
+
 test('Export saves first, renders that saved state with a 0.5 s tail and encodes 24-bit WAV', async () => {
   const { session, server, rendered } = makeSession();
   await session.importGroup('A', group('Midnight', 96.8));

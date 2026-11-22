@@ -1551,9 +1551,16 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     if (conv.cancelled || conv.mode !== 'decks') return 'The decks are yours. I have stopped.';
     if (projectMoved(engine, transitions)) return 'A new arrangement is open, so I have not played my take.';
     if (retiredTurn()) return 'The decks are yours. I have stopped.';
-    const playing = typeof session.play === 'function' ? await session.play() : false;
+    // Reserve a transport token for THIS operation before playing. If the
+    // operation is retired while the AudioContext.resume is in flight, it may
+    // stop only the transport it still owns; a newer operation's Play must stay
+    // untouched (BLOCKER 1). The takeover paths already stop the old playback;
+    // this guarded stop must not stop the musician's new one.
+    const transportToken = typeof session.transportToken === 'function' ? session.transportToken() : null;
+    const playing = typeof session.play === 'function' ? await session.play(transportToken) : false;
     if (conv.mode !== 'decks' || conv.cancelled || retiredTurn()) {
-      if (typeof session.stop === 'function') session.stop();
+      if (transportToken != null && typeof session.stopOwned === 'function') session.stopOwned(transportToken);
+      else if (typeof session.stop === 'function') session.stop();
       return conv.mode === 'you-play' ? 'You play is on, so I have not placed it.' : 'The decks are yours. I have stopped.';
     }
     const keptLine = keptSummary();
@@ -1842,6 +1849,11 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
       plan: plan.id,
       chosen: chosen.label,
       reason: verdict.reason,
+      // BLOCKER 3: the existing authoritative lifecycle markers of the take
+      // that produced this measurement. Timing evidence can then be verified
+      // as fresh instead of an old report being mistaken for the current take.
+      turn,
+      epoch,
       candidates: candidates.map((c) => ({ label: c.label, crossfade: Boolean(c.crossfade), measures: c.measures })),
     };
     const heardAs = candidates.map((c) => `${c.label[0].toUpperCase()}${c.label.slice(1)}: ${describeMeasures(c.measures)}`).join('. ');
