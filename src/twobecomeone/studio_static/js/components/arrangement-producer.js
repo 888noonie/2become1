@@ -554,11 +554,25 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
   }
 
   youPlay.addEventListener('click', () => {
+    // A take still loading or measuring is retired exactly as Take over
+    // retires it: the turn moves on, the fetch is aborted, the input returns.
+    const retired = conv.busy;
+    if (retired) {
+      conv.turn += 1;
+      conv.loadAbort?.abort();
+      conv.busy = false;
+    }
     conv.cancelled = true;
     conv.epoch += 1;
     if (typeof session.stop === 'function') session.stop();
     setMode('you-play');
-    say('You play. The lanes stay yours.');
+    if (retired) {
+      // The retired take will not answer, so its answer is given here.
+      const reply = 'You play is on, so I have not placed it. The lanes stay yours.';
+      line('producer', reply, 'is-local');
+      say(reply);
+    } else say('You play. The lanes stay yours.');
+    sync();
   });
   jam.addEventListener('click', () => {
     conv.cancelled = false;
@@ -741,17 +755,22 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     // A measured audition already opened this snapshot when the take was
     // asked for, and may have done the loading: a hand edit made during the
     // audition is then judged against the lanes from before it.
-    const inherited = Boolean(guard?.inheritLoad && conv.loadBase);
+    // Inherited only when the snapshot is still the one that audition made.
+    const inherited = Boolean(guard?.load && conv.loadBase === guard.load.base);
     if (!inherited) {
       conv.loadBase = structuredClone(session.state);
       conv.loadOwn = new Map();
     }
+    const myBase = conv.loadBase;
     const abort = new AbortController();
     conv.loadAbort = abort;
+    // Release only this call's snapshot: a newer turn's protection stays.
     const dropLoad = () => {
       if (conv.loadAbort === abort) conv.loadAbort = null;
-      conv.loadBase = null;
-      conv.loadOwn = null;
+      if (conv.loadBase === myBase) {
+        conv.loadBase = null;
+        conv.loadOwn = null;
+      }
     };
     while (built.needsSource && loads < 6) {
       say('Fetching that passage of the stem…');
@@ -783,6 +802,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     if (onKept) {
       return { ok: false, text: `You kept ${onKept.label(session.state)}, so I have not changed it. Ask again and I will build around it.` };
     }
+    if (conv.loadBase !== myBase) return stopped();
     const asked = conv.loadBase;
     const own = conv.loadOwn ?? new Map();
     conv.loadBase = null;
@@ -1365,14 +1385,14 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     // through the export path before anything is written, then choose.
     const audition = await auditionTake(outcome.spec, plan, bpb);
     if (audition.stopped) {
-      conv.plan = priorPlan;
-      conv.loadBase = null;
-      conv.loadOwn = null;
+      // A retired take touches nothing a newer turn owns.
+      if (conv.plan === plan) conv.plan = priorPlan;
+      audition.release?.();
       return audition.text;
     }
     if (audition.spec) outcome.spec = audition.spec;
     if (audition.crossfade) conv.plan = { ...plan, crossfade: true };
-    const guard = { epoch: conv.epoch, mode: 'decks', inheritLoad: true, engine: audition.engine, bank: audition.bank };
+    const guard = { epoch: conv.epoch, mode: 'decks', load: audition.load ?? null, engine: audition.engine, bank: audition.bank };
     const engine = session.edit;
     const heard = await realise(outcome.spec, guard);
     if (!heard.ok) conv.plan = priorPlan;
@@ -1520,10 +1540,16 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     }
     const lastEnd = Math.max(...state.clips.map((clip) => clip.timelineStartBeat + clip.durationBeats));
     let startBeat = Math.max(0, Math.min(main.timelineStartBeat, handoffBeat) - bpb);
-    const endBeat = Math.min(lastEnd, Math.max(handoffBeat, main.timelineStartBeat) + 2 * bpb);
-    // Bound the measured span to about 40 s; keep the handoff in it.
+    let endBeat = Math.min(lastEnd, Math.max(handoffBeat, main.timelineStartBeat) + 2 * bpb);
+    // Bound the measured span to about 40 s, centred on the handoff so a bar
+    // either side of it is always inside (the measure says when it is not).
     const spb = 60 / state.transport.masterBpm;
-    if ((endBeat - startBeat) * spb > 40) startBeat = Math.max(0, endBeat - Math.floor(40 / spb));
+    const capBeats = 40 / spb;
+    if (endBeat - startBeat > capBeats) {
+      const half = Math.max(bpb, capBeats / 2);
+      startBeat = Math.max(0, handoffBeat - half);
+      endBeat = Math.min(lastEnd, handoffBeat + half);
+    }
     return { window: { startBeat, endBeat }, marks: { handoffBeat, entrances, breaks } };
   }
 
@@ -1575,14 +1601,25 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     const gone = () => conv.turn !== turn || conv.epoch !== epoch || conv.cancelled === true || conv.mode !== 'decks';
     // The lanes as the take was asked for. realise() inherits this snapshot,
     // so a hand edit made while the audition loads or renders keeps the hand value.
-    conv.loadBase = structuredClone(session.state);
-    conv.loadOwn = new Map();
+    const load = { base: structuredClone(session.state), own: new Map() };
+    conv.loadBase = load.base;
+    conv.loadOwn = load.own;
+    load.release = () => {
+      if (conv.loadBase === load.base) {
+        conv.loadBase = null;
+        conv.loadOwn = null;
+      }
+    };
+    // Keep, Hear it and Hear mine change who owns what without an edit
+    // revision; a measurement is only valid for the ownership it was made under.
+    const owners = () => JSON.stringify([[...(conv.musicianClips ?? [])].sort(), idea?.hearing ?? null, idea?.fields?.map((f) => f.key) ?? null]);
+    const ownedAs = owners();
     const stopped = () => ({ stopped: true, text: conv.mode === 'you-play' ? 'You play is on, so I have not placed it.' : 'The decks are yours, so I have not placed it.' });
     // Why the audition must stop, checked after every load and every render.
     const halt = () => {
-      if (gone()) return stopped();
-      if (session.edit !== engine) return { stopped: true, text: 'A new arrangement is open, so I have not placed it.' };
-      if (bankStamp() !== bank) return { stopped: true, text: 'The songs on the lanes changed, so I have not placed it.' };
+      if (gone()) return { ...stopped(), release: load.release };
+      if (session.edit !== engine) return { stopped: true, release: load.release, text: 'A new arrangement is open, so I have not placed it.' };
+      if (bankStamp() !== bank) return { stopped: true, release: load.release, text: 'The songs on the lanes changed, so I have not placed it.' };
       return null;
     };
     const candidates = [{ label: 'as planned', spec }];
@@ -1597,25 +1634,29 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     };
     say('Rendering and measuring the take before I place it…');
     try {
-      if (!(await measure(candidates[0]))) return halt() ?? stopped();
+      if (!(await measure(candidates[0]))) return halt() ?? { ...stopped(), release: load.release };
       // The alternative is built only when the measurement found something it
       // can repair: a drum dropout, or a level jump, at the handoff.
-      const repairable = candidates[0].measures.problems.some((code) => code === 'DRUM_DROPOUT' || code === 'LEVEL_JUMP');
-      const alt = repairable ? crossfadeVariant(spec, plan, bpb) : null;
+      const trigger = candidates[0].measures.problems.find((code) => code === 'DRUM_DROPOUT' || code === 'LEVEL_JUMP');
+      const alt = trigger ? crossfadeVariant(spec, plan, bpb) : null;
       if (alt) {
         candidates.push({ label: 'with a drum crossfade', spec: alt, crossfade: true });
-        say('The drums drop out at the handoff in what I measured. Measuring a crossfade before I place it…');
-        if (!(await measure(candidates[1]))) return halt() ?? stopped();
+        say(`${trigger === 'DRUM_DROPOUT' ? 'The drums drop out at the handoff' : 'The level jumps at the handoff'} in what I measured. Measuring a crossfade before I place it…`);
+        if (!(await measure(candidates[1]))) return halt() ?? { ...stopped(), release: load.release };
       }
     } catch (err) {
       if (halt()) return halt();
       session.lastAudition = { ok: false, error: err.message };
-      return { engine, bank, line: ` I could not render the take to measure it (${err.message}), so I did not audition the audio.` };
+      return { engine, bank, load, line: ` I could not render the take to measure it (${err.message}), so I did not audition the audio.` };
     }
     if (halt()) return halt();
     if (editingSerial() !== serial) {
       session.lastAudition = { ok: false, error: 'the lanes changed during the measurement' };
-      return { engine, bank, line: ' The lanes changed while I measured, so I set the measurement aside and did not audition the audio.' };
+      return { engine, bank, load, line: ' The lanes changed while I measured, so I set the measurement aside and did not audition the audio.' };
+    }
+    if (owners() !== ownedAs) {
+      session.lastAudition = { ok: false, error: 'what you kept or are hearing changed during the measurement' };
+      return { engine, bank, load, line: ' What you kept or were hearing changed while I measured, so I set the measurement aside and did not audition the audio.' };
     }
     const verdict = compareCandidates(candidates);
     const chosen = verdict.choice;
@@ -1639,6 +1680,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     return {
       engine,
       bank,
+      load,
       spec: chosen.spec,
       crossfade: Boolean(chosen.crossfade),
       line: ` Before placing it I rendered ${span} (${m.window.seconds} s) through the export engine and measured the signal. That is measurement, not listening: I did not judge how it sounds. ${heardAs}.${choice}${breakLine}${left}`,

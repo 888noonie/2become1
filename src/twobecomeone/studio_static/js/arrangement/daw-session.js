@@ -236,6 +236,9 @@ export class DawSession {
     const audio = await (this.deps.decodeAudio
       ? this.deps.decodeAudio(bytes)
       : new OfflineAudioContext(2, 1, SAMPLE_RATE).decodeAudioData(bytes));
+    // A load cancelled while it decoded (Take over, You play) leaves nothing
+    // behind: no cached buffer, no byte accounting, no peaks.
+    if (signal?.aborted) throw new DOMException('the load was cancelled', 'AbortError');
     if (audio.sampleRate !== SAMPLE_RATE) throw new Error(`decoded at ${audio.sampleRate} Hz, expected ${SAMPLE_RATE}`);
     if (audio.numberOfChannels > 2) throw new Error('only mono or stereo stems are supported');
     const decoded = audio.length * audio.numberOfChannels * 4;

@@ -89,14 +89,15 @@ bit-identical**. The control explains why: the same export rendered twice
 differs by up to 6.0×10⁻⁷ by itself, so the offline renderer is not
 bit-deterministic. The export peak is −0.30 dBFS, with no non-finite samples.
 
-Take over during the second take's measurement returned the input in 63 ms,
-and nothing landed afterwards.
+Take over during the second take's measurement returned the input in 45 ms
+while a render was in flight. The journey then waited for the retired render
+to settle: nothing landed, and a hash of every decoded source was unchanged.
 
 ## Regression runs on this branch
 
 | Run | Result |
 | --- | --- |
-| `npm test` | see the final report for the exact-HEAD count |
+| `npm test` | 1,059 pass, 0 fail, 1 skipped (the untracked bounce artifact) |
 | `node tests/browser/maestro_journey.js` | 31/31. Live vs export: 50 ms envelope correlation 0.963 at 115 ms lag, median −0.12 dB |
 | `node tests/browser/chorus_fit_journey.js` | 28/28 |
 | `node tests/browser/first_hearing_journey.js` | 20/20 |
@@ -107,6 +108,49 @@ Both older journeys looked for the phrase "did not audition the audio". They
 now accept the measured wording, "measurement, not listening", as well. The
 Chorus Fit journey's reply wait went from 20 s to 60 s, and it now logs each
 wait (see the limits below).
+
+## Codex review, round 1 (`5752456`): BLOCKED, then repaired
+
+Codex reproduced every blocker with a runnable test. Each repair below has a
+test in `tests/frontend/first-hearing-panel.test.js` or
+`tests/frontend/arrangement/audition.test.js`. All six new tests fail on
+`5752456` and pass after the repair.
+
+1. **Blocker: a retired take cleared the newer take's hand-edit
+   protection.** The cause was one shared `conv.loadBase`.
+   - Each audition now owns a `load` object, and `realise` inherits it only
+     when `conv.loadBase` is still that object.
+   - Every cleanup releases only its own snapshot.
+   - A retired take restores `conv.plan` only if it still holds that take's
+     plan.
+2. **Blocker: Keep during a render.** Keep changes ownership without an edit
+   revision. The audition now also stamps the kept set, the hearing state and
+   the idea's fields. A change sets the measurement aside, and the reply says
+   so.
+3. **You play left the input disabled and the fetch running.** It now retires
+   the turn as Take over does. `#decode` also throws on an aborted signal
+   before caching, so a cancelled load leaves no buffer, byte count or peaks
+   behind.
+4. **The 40 s cap could exclude the handoff.** The capped span is now centred
+   on the handoff. A handoff without a bar either side is reported as *not
+   measured* (`HANDOFF_NOT_COVERED`) instead of an 84 dB jump read from an
+   empty envelope.
+5. **A chosen break hid a second dropout.** Every gap is classified on its
+   own. A drum group with no usable level at all is `DRUMS_SILENT`.
+6. **An entrance on a bus that was already sounding was timed from the
+   outgoing drums.** Such an entrance is now *not measured*. "Quiet before"
+   means the whole beat before the entrance, not one 50 ms frame.
+7. **Overstated wording.**
+   - Silence is now "below −50 dBFS for N s".
+   - The vocal measure is "both vocal stems active together, in all".
+   - An alternative that removes one problem but adds another no longer wins.
+     The reply names what was added.
+8. **The hand-trim test read back an unchanged length** (`newDurationBeats` is
+   not a `trimClip` argument). It now trims by `deltaBeats`, from 50 to 40
+   beats, a length the take would overwrite, and asserts the trim landed.
+
+The Chromium journey now gates Take over on a render actually in flight,
+waits for that render to settle, and compares source hashes.
 
 ## Limits, stated plainly
 
@@ -119,6 +163,12 @@ wait (see the limits below).
 - The measures are signal measures on synthetic songs. They do not show
   whether a crossfade suits the music. Its drums are linear amplitude fades
   that dip about 3 dB at the middle.
+- The crossfade overlap comes from the planned trim point. If a kept clip
+  pushes B's drums later, the overlap can miss them. The measurement then
+  shows the same dropout, the tie keeps the plan, and the reply says so. It is
+  not repaired.
+- Bar loudness uses bar-length bins counted from the excerpt start, not the
+  project's bar lines.
 - One alternative, one kind of repair (drum handoff). Vocal overlap, clipping,
   silence and late entrances are measured and reported, but not repaired.
 - Only Take the decks, Try another, More energy and Previous vocal (all of

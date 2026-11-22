@@ -125,3 +125,44 @@ test('a tie keeps the requested candidate: a repair never wins for nothing', () 
   const worse = compareCandidates([{ label: 'as planned', measures: { problems: ['DRUM_DROPOUT'] } }, { label: 'alt', measures: { problems: ['DRUM_DROPOUT', 'CLIPPING'] } }]);
   assert.equal(worse.choice.label, 'as planned');
 });
+
+test('Codex round 1: every gap is classified, silent drums are named, a shared-bus entrance is not timed', () => {
+  // A declared break at 14-17 and an accidental gap at 18.5-19.5, both inside the handoff bars.
+  const total = frame(24);
+  const shape = (b) => ((b >= 14 && b < 17) || (b >= 18.5 && b < 19.5) ? 0 : 1);
+  const d = drums(total, 0, 24, shape);
+  const m = measureExcerpt({ mix: st(d), buses: { drums: st(d) }, ...base, marks: { handoffBeat: 16, breaks: [{ bus: 'drums', fromBeat: 14, toBeat: 17 }] } });
+  assert.ok(m.findings.some((f) => f.code === 'CHOSEN_DRUM_BREAK'), JSON.stringify(m.findings));
+  assert.ok(m.problems.includes('DRUM_DROPOUT'), 'the accidental gap beside the break is still a dropout');
+  const silent = new Float32Array(total);
+  const quiet = measureExcerpt({ mix: st(tone(total, 0, 24)), buses: { drums: st(silent) }, ...base, marks: { handoffBeat: 16 } });
+  assert.ok(quiet.problems.includes('DRUMS_SILENT'), JSON.stringify(quiet.findings));
+  // Outgoing drums until 13.5 on the same bus: B's entrance at 12 is not timed from A's hits.
+  const out = drums(total, 0, 13.5);
+  const shared = measureExcerpt({ mix: st(out), buses: { drums: st(out) }, ...base, marks: { handoffBeat: 16, entrances: [{ bus: 'drums', beat: 12, label: 'the B drums' }] } });
+  assert.equal(shared.entrances[0].delaySec, null);
+  assert.equal(shared.entrances[0].measured, false);
+});
+
+test('Codex round 1: a handoff without a bar either side is reported as not measured', () => {
+  const x = handoff();
+  const m = measureExcerpt({ ...x, ...base, window: { startBeat: 15.98, endBeat: 24 }, marks: { handoffBeat: 16 } });
+  assert.equal(m.handoff.measured, false);
+  assert.ok(!m.problems.includes('LEVEL_JUMP'));
+  assert.ok(m.findings.some((f) => f.code === 'HANDOFF_NOT_COVERED'));
+});
+
+test('Codex round 1: a candidate that trades one problem for another does not win, and silence is worded as a threshold', () => {
+  const v = compareCandidates([
+    { label: 'as planned', measures: { problems: ['DRUM_DROPOUT', 'SILENCE'] } },
+    { label: 'with a drum crossfade', measures: { problems: ['LEVEL_JUMP'] } },
+  ]);
+  assert.equal(v.choice.label, 'as planned');
+  assert.match(v.reason, /added level jump/);
+  const total = frame(24);
+  const low = tone(total, 0, 24, 0.003); // about -53.5 dBFS RMS: below the threshold, not "nothing"
+  const m = measureExcerpt({ mix: st(low), buses: {}, ...base, marks: {} });
+  const f = m.findings.find((x) => x.code === 'SILENCE');
+  assert.match(f.text, /below -50 dBFS/);
+  assert.doesNotMatch(f.text, /silent/);
+});

@@ -313,11 +313,12 @@ try {
   // Count every write while the Producer measures: none may happen before the choice.
   await page.evaluate(() => {
     const s = window.__arrangement.session;
-    window.__fh = { renders: [], writesDuringRender: 0 };
+    window.__fh = { renders: [], started: 0, settled: 0 };
     const original = s.renderExcerpt.bind(s);
     s.renderExcerpt = async (state, opts) => {
       const rev = s.edit.revision;
-      const out = await original(state, opts);
+      window.__fh.started += 1;
+      const out = await original(state, opts).finally(() => { window.__fh.settled += 1; });
       window.__fh.renders.push({ endBeat: opts.endBeat, tracks: opts.tracks ?? null, ms: Math.round(out.wallMs), revBefore: rev, revAfter: s.edit.revision });
       return out;
     };
@@ -390,19 +391,33 @@ try {
   check('the handoff that is on the lanes measures no drum dropout', !landed.problems.includes('DRUM_DROPOUT'), JSON.stringify(landed.drums));
 
   // Take over while the next take is being measured: nothing new lands, the input returns.
-  await page.evaluate(() => { window.__fh.renders = []; });
+  const sourceHash = () => page.evaluate(() => {
+    let h = 0;
+    for (const [url, rec] of Object.entries(window.__arrangement.session.buffers).sort()) {
+      for (const ch of rec.channels) for (let i = 0; i < ch.length; i += 31) h = (h * 31 + Math.round(ch[i] * 1e7)) | 0;
+      h = (h * 31 + url.length) | 0;
+    }
+    return h;
+  });
+  const hashBefore = await sourceHash();
+  const sourcesBefore = await page.evaluate(() => Object.keys(window.__arrangement.session.buffers).length);
+  await page.evaluate(() => { window.__fh.renders = []; window.__fh.started = 0; window.__fh.settled = 0; });
   const lanesBefore = await lanes();
   await page.getByRole('button', { name: 'Try another' }).click();
-  await waitFor(async () => (await page.evaluate(() => window.__fh.renders.length)) > 0 || (await nowState())?.state === 'creating', 'next take measuring', 20000);
+  // Gate on a render actually in flight, not on the generic creating state.
+  await waitFor(async () => (await page.evaluate(() => window.__fh.started - window.__fh.settled)) > 0, 'next take rendering', 30000);
   const tStop = Date.now();
   await page.getByRole('button', { name: 'Take over' }).click();
   await waitFor(async () => !(await page.locator('.daw__talk-input').isDisabled()), 'input returns', 5000);
   const inputBackMs = Date.now() - tStop;
-  await sleep(4000);
+  // Wait for the retired render to finish, then give a write every chance to land.
+  await waitFor(async () => page.evaluate(() => window.__fh.started === window.__fh.settled), 'retired render settles', 60000);
+  await sleep(1500);
   const lanesAfter = await lanes();
   check('Take over during measuring returns the input at once', inputBackMs < 1500, `${inputBackMs} ms`);
   check('no measured take lands after Take over', lanesAfter === lanesBefore, `${(await page.evaluate(() => window.__arrangement.session.state.clips.length))} clips`);
-  check('the decoded sources were not changed by measuring', await page.evaluate(() => Object.values(window.__arrangement.session.buffers).every((r) => r.channels.every((ch) => ch.every(Number.isFinite)))));
+  const sourcesAfter = await page.evaluate(() => Object.keys(window.__arrangement.session.buffers).length);
+  check('the decoded sources were not changed by measuring', sourcesAfter === sourcesBefore && (await sourceHash()) === hashBefore, `${sourcesBefore} sources, hash ${hashBefore}`);
 
   // Export, as the musician would.
   const exported = await page.evaluate(async () => {

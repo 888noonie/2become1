@@ -248,8 +248,10 @@ test('a hand edit during the render sets the measurement aside and keeps the han
   prod.querySelector('.daw__talk').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
   for (let i = 0; i < 150 && !release; i += 1) await new Promise((r) => setTimeout(r, 20));
   const drums = aDrums(s);
-  s.apply({ name: 'setClipGain', args: { clipId: drums.id, gainDb: -7 } });
-  s.apply({ name: 'trimClip', args: { clipId: drums.id, edge: 'end', newDurationBeats: 30 } });
+  assert.ok(s.apply({ name: 'setClipGain', args: { clipId: drums.id, gainDb: -7 } }).ok);
+  // 50 -> 40 beats: a length the take (trim to the handoff) would overwrite.
+  assert.ok(s.apply({ name: 'trimClip', args: { clipId: drums.id, edge: 'end', deltaBeats: -10 } }).ok);
+  assert.equal(aDrums(s).durationBeats, 40);
   const hand = { gain: aDrums(s).clipGainDb, length: aDrums(s).durationBeats };
   release();
   for (let i = 0; i < 120 && (input().disabled || prod.querySelectorAll('.daw__talk-log li').length % 2); i += 1) await new Promise((r) => setTimeout(r, 50));
@@ -265,4 +267,66 @@ test('a render that fails says so and still places the take unheard', async () =
   assert.match(said, /could not render the take to measure it \(no OfflineAudioContext\), so I did not audition the audio/);
   assert.ok(bDrums(s));
   assert.equal(s.lastAudition.ok, false);
+});
+
+/** Hold every render until released, in order. */
+function heldRenders() {
+  const queue = [];
+  const render = (plan, buffers, options) => new Promise((resolve) => { queue.push(() => resolve(referenceRender(plan, buffers, options))); });
+  return { render, queue, releaseAll: () => { while (queue.length) queue.shift()(); } };
+}
+const settleTurns = async (prod, input) => {
+  for (let i = 0; i < 160 && (input().disabled || prod.querySelectorAll('.daw__talk-log li').length % 2); i += 1) await new Promise((r) => setTimeout(r, 50));
+};
+
+test('a retired take does not clear the newer take\'s hand-edit protection (Codex round 1)', async () => {
+  const held = heldRenders();
+  const { s, prod, btn, input } = await mounted({ render: held.render });
+  const submit = (text) => { input().value = text; prod.querySelector('.daw__talk').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true })); };
+  submit('Take the decks');
+  for (let i = 0; i < 150 && !held.queue.length; i += 1) await new Promise((r) => setTimeout(r, 20));
+  const firstBatch = held.queue.splice(0);
+  btn('Take over').click();
+  await new Promise((r) => setTimeout(r, 20));
+  submit('Take the decks');
+  for (let i = 0; i < 150 && !held.queue.length; i += 1) await new Promise((r) => setTimeout(r, 20));
+  const drums = aDrums(s);
+  assert.ok(s.apply({ name: 'trimClip', args: { clipId: drums.id, edge: 'end', deltaBeats: -10 } }).ok);
+  assert.equal(aDrums(s).durationBeats, 40);
+  for (const go of firstBatch) go();
+  await new Promise((r) => setTimeout(r, 100));
+  for (let i = 0; i < 100; i += 1) { held.releaseAll(); await new Promise((r) => setTimeout(r, 20)); }
+  await settleTurns(prod, input);
+  assert.equal(aDrums(s).durationBeats, 40, 'the hand trim survives the second take');
+});
+
+test('Keep pressed during a measurement sets that measurement aside (Codex round 1)', async () => {
+  const held = heldRenders();
+  const { s, prod, btn, input, tell } = await mounted();
+  await tell('Take the decks');
+  s.deps.renderOffline = (plan, buffers, options) => held.render(plan, buffers, options);
+  input().value = 'Try another arrangement';
+  prod.querySelector('.daw__talk').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
+  for (let i = 0; i < 150 && !held.queue.length; i += 1) await new Promise((r) => setTimeout(r, 20));
+  assert.ok(held.queue.length, 'the next take is rendering');
+  btn('Keep it').click();
+  for (let i = 0; i < 100; i += 1) { held.releaseAll(); await new Promise((r) => setTimeout(r, 20)); }
+  await settleTurns(prod, input);
+  const said = [...prod.querySelectorAll('.daw__talk-log li')].at(-1).textContent;
+  assert.match(said, /changed while I measured|have not placed/, said);
+  assert.notEqual(s.lastAudition?.ok, true, 'no measurement is reported for a write it did not measure');
+});
+
+test('You play during a held load returns the input and aborts the fetch (Codex round 1)', async () => {
+  const { s, prod, btn, input } = await mounted();
+  let signal = null;
+  s.loadSource = (url, opts) => { signal = opts?.signal ?? null; return new Promise(() => {}); };
+  input().value = 'Take the decks';
+  prod.querySelector('.daw__talk').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
+  for (let i = 0; i < 150 && !signal; i += 1) await new Promise((r) => setTimeout(r, 20));
+  assert.ok(signal, 'a passage load is in flight');
+  btn('You play').click();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(input().disabled, false);
+  assert.equal(signal.aborted, true);
 });
