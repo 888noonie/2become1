@@ -434,6 +434,8 @@ export class DawSession {
     // own request when its take is retired. Both are re-checked at each async
     // boundary and immediately before deferred playback begins.
     const authority = ++this._playTicket;
+    // The old owner's cleanup must also leave a newer, still-pending Play alone.
+    this._transportOwner = 0;
     // Identify the transport operation entitled to own the playback this play
     // starts. A caller may reserve a token beforehand so it can later stop ONLY
     // its own transport; otherwise a fresh operation id is minted here.
@@ -446,10 +448,10 @@ export class DawSession {
       if (!alive()) return false;
       if (this.ctx.state !== 'running') await this.ctx.resume();
       if (!alive()) return false; // request identity re-checked immediately before deferred playback begins
-      engine.play(this.cueFrame);
       this._transportOwner = op;
+      engine.play(this.cueFrame);
       this.#emit('transport');
-      return ACTIVE.has(engine.state().phase);
+      return alive() && ACTIVE.has(engine.state().phase);
     } catch (err) {
       this.say('error', 'PLAY_FAILED', errorText(err));
       this.#emit('transport');

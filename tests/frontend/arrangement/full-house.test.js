@@ -383,6 +383,33 @@ test('Play creates the one context and engine; edits reach it; Stop and Pause be
   assert.equal(contexts[0].state, 'closed');
 });
 
+test('old owned cleanup cannot cancel a newer Play waiting for resume', async () => {
+  const { session, contexts } = makeSession();
+  await session.importGroup('A', group('Midnight', 96.8));
+  const oldToken = session.transportToken();
+  assert.equal(await session.play(oldToken), true);
+  session.pause();
+
+  const context = contexts[0];
+  let release;
+  let entered;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const holding = new Promise((resolve) => { entered = resolve; });
+  context.state = 'suspended';
+  context.resume = async () => {
+    entered();
+    await gate;
+    context.state = 'running';
+  };
+  const play = session.play();
+  await holding;
+  const stopped = session.stopOwned(oldToken);
+  release();
+  assert.equal(await play, true);
+  assert.equal(stopped, false);
+  assert.equal(session.isPlaying(), true);
+});
+
 test('save then open restores the identical arrangement and decodes its references', async () => {
   const { session, server } = makeSession();
   await session.importGroup('A', group('Midnight', 96.8));

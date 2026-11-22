@@ -124,6 +124,9 @@ async function mounted({ render = referenceRender } = {}) {
       return render(plan, buffers, options);
     },
   });
+  // These signal fixtures exercise measurement and edits without a live audio
+  // device. Transport races use the real session Play in the panel controls.
+  s.play = async () => true;
   const container = document.getElementById('main');
   const api = mountArrangementPanel({
     container, session: s, listTracks: async () => ({ items: [] }), listStems: async () => ({ variants: [] }), producer: mountArrangementProducer,
@@ -193,9 +196,19 @@ test('the audition report carries take lifecycle markers for freshness evidence 
   await tell('Take the decks');
   const a = s.lastAudition;
   assert.equal(a?.ok, true, JSON.stringify(a));
+  assert.equal(a.status, 'completed');
   assert.ok(Number.isInteger(a.turn) && a.turn > 0, `report.turn is a positive integer take identity, got ${a.turn}`);
   assert.ok(Number.isInteger(a.epoch) && a.epoch >= 0, `report.epoch is an integer generation, got ${a.epoch}`);
   assert.ok(a.candidates.every((c) => Number.isFinite(c.measures.renderMs) && c.measures.renderMs >= 0), 'every measured candidate reports a renderMs');
+});
+
+test('a measured take whose Play fails never completes its report', async () => {
+  const { s, tell } = await mounted();
+  s.play = async () => false;
+  assert.match(await tell('Take the decks'), /It's on the lanes/);
+  assert.equal(s.lastAudition.status, 'cancelled');
+  assert.equal(s.lastAudition.ok, false);
+  assert.ok(s.lastAudition.candidates.length > 0, 'measurement finished before Play failed');
 });
 
 test('the measurement does not touch the sources, and Hear mine returns the drums to their length', async () => {

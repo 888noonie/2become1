@@ -209,17 +209,36 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
   /** idea: { fields, before: Map, last: Map, touched: Set, hearing: 'idea'|'mine'|'kept', spec? } */
   let idea = null;
   const fetcher = fetchImpl ?? session.deps?.fetchImpl ?? ((...a) => fetch(...a));
-  const conv = { spec: null, history: [], analyses: {}, busy: false, model: null, absorbed: null, pending: null, mode: 'jam', harmony: null, decks: null, epoch: 0, turn: 0, loadAbort: null, auditionSeq: 0 };
+  const conv = { spec: null, history: [], analyses: {}, busy: false, model: null, absorbed: null, pending: null, mode: 'jam', harmony: null, decks: null, epoch: 0, turn: 0, loadAbort: null };
 
-  // REPAIR 003: a measurement that is published but whose take never reaches
-  // its terminal successful reply is explicitly cancelled, never 'completed'.
-  // An OLD retired request must not clobber a NEWER request's report.
-  function markAuditionCancelled(requestId, error) {
-    if (session.activeAuditionRequest != null && session.activeAuditionRequest !== requestId) return;
-    session.lastAudition = {
-      ok: false, status: 'cancelled', requestId,
-      projectGeneration: session.transitions ?? 0, error,
-    };
+  function captureAuthority() {
+    const { turn, epoch, mode } = conv;
+    const engine = session.edit;
+    const projectGeneration = session.transitions ?? 0;
+    const current = () => conv.turn === turn && conv.epoch === epoch && conv.mode === mode
+      && !conv.cancelled && !projectMoved(engine, projectGeneration);
+    return { turn, epoch, mode, engine, projectGeneration, current };
+  }
+
+  async function playFor(current) {
+    if (!current() || typeof session.play !== 'function') return false;
+    const token = session.transportToken?.();
+    const playing = await session.play(token, current);
+    if (current()) return playing;
+    session.stopOwned?.(token);
+    return false;
+  }
+
+  function pendingAudition({ requestId, projectGeneration }) {
+    const report = session.lastAudition;
+    if (session.activeAuditionRequest === requestId && report?.requestId === requestId
+      && report.projectGeneration === projectGeneration && report.status === 'pending') return report;
+    return null;
+  }
+
+  function markAuditionCancelled(request, error) {
+    const report = pendingAudition(request);
+    if (report) session.lastAudition = { ...report, ok: false, status: 'cancelled', error };
   }
 
   const status = h('p', { class: 'daw__producer-status', role: 'status', 'aria-live': 'polite' });
@@ -766,10 +785,6 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     return spec;
   }
 
-  function stale(guard) {
-    return conv.cancelled === true || Boolean(guard && (guard.epoch !== conv.epoch || conv.mode !== guard.mode));
-  }
-
   /** Turn a spec into fields, decode its passage (silently) if needed, then offer or re-hear it. */
   /** Another project is open, or an Open/New has begun and not finished. */
   function projectMoved(engine, transitions) {
@@ -826,13 +841,13 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
   }
 
   async function realise(spec, guard = null) {
-    const turn = conv.turn;
     const stopped = () => ({
       ok: false,
       text: conv.mode === 'you-play' ? 'You play is on, so I have not placed it.' : 'The decks are yours, so I have not placed it.',
     });
     const replaced = () => ({ ok: false, text: 'A new arrangement is open, so I have not placed it.' });
-    const retired = () => conv.turn !== turn || stale(guard);
+    const current = guard?.current ?? captureAuthority().current;
+    const retired = () => !current();
     // An audition that ran first hands over the project and songs it was asked
     // about, so a change during its load or render is still seen here.
     const engine = guard?.engine ?? session.edit;
@@ -990,7 +1005,9 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     if (idea && idea.hearing !== 'idea' && idea.hearing !== 'kept') {
       const next = followTempo(conv.spec);
       if (next && (next !== conv.spec || previewHitsKept())) {
+        const authority = captureAuthority();
         const heard = await realise(next);
+        if (!authority.current()) return false;
         if (!heard.ok) { say(heard.text); return false; }
       }
     }
@@ -1255,15 +1272,13 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
       ? ` The project tempo would play this at ${projectRatio == null ? 'an unknown rate' : projectRatio.toFixed(3)} rather than the qualified ${qualified.toFixed(3)}, so the passage keeps its own speed.`
       : '';
     if (commit) {
-      const transitions = session.transitions ?? 0;
-      const guard = { epoch: conv.epoch, mode: 'decks', transitions };
-      const engine = session.edit;
-      const myTurn = conv.turn;
-      const myEpoch = conv.epoch;
+      const authority = captureAuthority();
+      const { engine, projectGeneration: transitions } = authority;
+      const guard = { current: authority.current, engine, transitions };
       const heard = await realise(outcome.spec, guard);
-      if (conv.turn !== myTurn || conv.epoch !== myEpoch) return heard.ok ? 'The decks are yours. I have stopped.' : 'The decks are yours, so I have not placed it.';
-      if (!heard.ok) return `${text}${pitchNote}${alt}${tempoNote} ${heard.text}`.trim();
       if (projectMoved(engine, transitions)) return 'A new arrangement is open, so I have not placed it.';
+      if (!authority.current()) return heard.ok ? 'The decks are yours. I have stopped.' : 'The decks are yours, so I have not placed it.';
+      if (!heard.ok) return `${text}${pitchNote}${alt}${tempoNote} ${heard.text}`.trim();
       if (!idea || idea.hearing === 'kept') return heard.text || text;
       if (heard.wrote) rememberWrite(heard.before, heard.revision, true);
       else {
@@ -1278,8 +1293,8 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
         if (conv.vocalChoices.at(-1) !== section.id) conv.vocalChoices.push(section.id);
       }
       if (projectMoved(engine, transitions)) return 'A new arrangement is open, so I have not played my take.';
-      if (conv.turn !== myTurn || conv.epoch !== myEpoch) return 'The decks are yours. I have stopped.';
-      const playing = typeof session.play === 'function' ? await session.play() : false;
+      const playing = await playFor(authority.current);
+      if (!authority.current()) return 'The decks are yours. I have stopped.';
       const surprise = deckChoice(found.rank);
       const extra = surprise?.adventurous ? ' I took a playable neighbour of the closest chroma match, not only the safest one.' : '';
       const unsure = found.rank.ask ? ' The readings were close, so this is a choice, not a proof.' : '';
@@ -1387,13 +1402,19 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
   }
 
   async function commitArrangement(found, style, options = {}) {
-    // REPAIR 003 / BLOCKER 2: bind evidence to ONE exact take request and to
-    // the project generation it started in. A new request immediately retires
-    // any earlier report as current evidence (a pending marker), so a cancelled
-    // take cannot leave a published-but-uncompleted report authoritative.
-    const requestId = ++conv.auditionSeq;
+    const authority = captureAuthority();
+    const requestId = (session.activeAuditionRequest ?? 0) + 1;
+    const request = { ...authority, requestId, current: () => authority.current() && session.activeAuditionRequest === requestId };
     session.activeAuditionRequest = requestId;
-    session.lastAudition = { ok: false, status: 'pending', requestId, projectGeneration: session.transitions ?? 0 };
+    session.lastAudition = { ok: false, status: 'pending', requestId, projectGeneration: request.projectGeneration };
+    try {
+      return await placeMeasuredTake(found, style, options, request);
+    } finally {
+      markAuditionCancelled(request, 'the take did not complete');
+    }
+  }
+
+  async function placeMeasuredTake(found, style, options, request) {
     const bpb = session.state.transport.timeSignature[0];
     const chorusBeat = arrangementBeatForSource(session.state, found.targetSong, found.target.startSec);
     if (chorusBeat == null) return 'I cannot see where that chorus sits on the lanes yet.';
@@ -1502,12 +1523,12 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     if (conv.cancelled || conv.mode !== 'decks') return 'The decks are yours, so I have not placed it.';
     // OPERATION FIRST HEARING: render the take (and one measured alternative)
     // through the export path before anything is written, then choose.
-    const audition = await auditionTake(outcome.spec, plan, bpb, requestId);
-    if (audition.stopped) {
+    const audition = await auditionTake(outcome.spec, plan, bpb, request);
+    if (audition.stopped || !request.current()) {
       // A retired take touches nothing a newer turn owns.
       if (conv.plan === plan) conv.plan = priorPlan;
-      audition.release?.();
-      return audition.text;
+      (audition.release ?? audition.load?.release)?.();
+      return audition.text ?? 'The decks are yours, so I have not placed it.';
     }
     const asked = outcome.spec;
     if (audition.valid && !audition.valid()) {
@@ -1517,43 +1538,35 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
       audition.crossfade = false;
       audition.report = null;
       audition.line = ' The lanes changed after I measured, so I set the measurement aside and did not audition the audio.';
-      markAuditionCancelled(requestId, 'the lanes changed before the write');
+      markAuditionCancelled(request, 'the lanes changed before the write');
     }
     outcome.spec = audition.spec ?? asked;
     if (audition.crossfade) conv.plan = { ...plan, crossfade: true };
-    const guard = { epoch: conv.epoch, mode: 'decks', load: audition.load ?? null, engine: audition.engine, bank: audition.bank, transitions: audition.transitions };
-    const engine = session.edit;
-    const transitions = audition.transitions ?? session.transitions ?? 0;
+    const { engine, projectGeneration: transitions } = request;
+    const guard = { current: request.current, load: audition.load, engine, bank: audition.bank, transitions };
     const myPlan = conv.plan;
-    const myTurn = conv.turn;
-    const myEpoch = conv.epoch;
-    // After any await: a newer turn (Take over, then another request) may have
-    // put the mode back to decks; only this turn's own turn and epoch count.
-    const retiredTurn = () => conv.turn !== myTurn || conv.epoch !== myEpoch;
     const heard = await realise(outcome.spec, guard);
-    if (retiredTurn()) {
+    if (!request.current()) {
       if (conv.plan === myPlan) conv.plan = priorPlan;
+      if (projectMoved(engine, transitions)) return 'A new arrangement is open, so I have not placed it.';
       return heard.ok ? 'The decks are yours. I have stopped.' : 'The decks are yours, so I have not placed it.';
     }
     // Only this take's plan is put back; a newer turn's plan stays.
     if (!heard.ok && conv.plan === myPlan) conv.plan = priorPlan;
     // A measurement is published only for the write it measured, once it landed.
-    if (audition.report && !heard.ok) markAuditionCancelled(requestId, `the take was not written: ${heard.text}`);
+    if (audition.report && !heard.ok) markAuditionCancelled(request, `the take was not written: ${heard.text}`);
     else {
       conv.vocalChoices = conv.vocalChoices ?? [];
       if (conv.vocalChoices.at(-1) !== plan.vocal.sectionId) conv.vocalChoices.push(plan.vocal.sectionId);
     }
-    if (conv.mode === 'you-play') return heard.text || 'You play is on, so I have not placed it.';
-    if (conv.cancelled || conv.mode !== 'decks') return heard.ok ? 'The decks are yours. I have stopped.' : 'The decks are yours, so I have not placed it.';
     if (!heard.ok) return heard.text;
-    if (projectMoved(engine, transitions)) return 'A new arrangement is open, so I have not placed it.';
     if (!idea || idea.hearing === 'kept') return heard.text || plan.title;
     if (heard.wrote) rememberWrite(heard.before, heard.revision, true);
     else {
       // realise() only offered the idea; the write is the Hear it below. An
       // edit that landed in between makes the measurement describe other lanes.
       if (audition.report && audition.valid && !audition.valid(true)) {
-        markAuditionCancelled(requestId, 'the lanes changed before the write');
+        markAuditionCancelled(request, 'the lanes changed before the write');
         audition.line = ' The lanes changed after I measured, so I set the measurement aside and did not audition the audio.';
         audition.report = null;
       }
@@ -1563,36 +1576,16 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
       if (!idea || idea.hearing !== 'idea') return `${plan.title} The arrangement did not change.`;
       rememberWrite(beforeWrite, beforeRevision, true);
     }
-    // Published only now, for the write it measured, after that write landed.
-    // REPAIR 003: this is PRELIMINARY ('pending'); it becomes authoritative
-    // evidence only at the take's TERMINAL successful reply below.
-    if (audition.report) {
-      session.lastAudition = { ...audition.report, status: 'pending', requestId, projectGeneration: transitions };
-    }
-    if (conv.mode === 'you-play') return 'You play is on, so I have not placed it.';
-    if (conv.cancelled || conv.mode !== 'decks') return 'The decks are yours. I have stopped.';
     if (projectMoved(engine, transitions)) return 'A new arrangement is open, so I have not played my take.';
-    if (retiredTurn()) return 'The decks are yours. I have stopped.';
-    // Reserve a transport token for THIS operation before playing. This exact
-    // take must still own the request when its deferred AudioContext.resume
-    // completes: a newer Play, a Stop, or a Jam together/Take over/You play
-    // retirement supersedes it before it can reach the engine (BLOCKER 1).
-    const transportToken = typeof session.transportToken === 'function' ? session.transportToken() : null;
-    const stillMine = () => !retiredTurn() && conv.mode === 'decks' && !conv.cancelled && !projectMoved(engine, transitions);
-    const playing = typeof session.play === 'function' ? await session.play(transportToken, stillMine) : false;
-    if (conv.mode !== 'decks' || conv.cancelled || retiredTurn()) {
-      // A retired take never completed: its measurement is cancelled, not
-      // authoritative evidence.
-      if (audition.report) markAuditionCancelled(requestId, 'the take was retired before its terminal reply');
-      // A retired callback may stop ONLY the transport it still owns; never a
-      // newer Play. stopOwned re-checks request ownership before any Stop.
-      if (transportToken != null && typeof session.stopOwned === 'function') session.stopOwned(transportToken);
+    if (!request.current()) return 'The decks are yours. I have stopped.';
+    // Publish the measurement for the write that just landed. Its originating
+    // request and project were recorded before measuring and remain attached.
+    const pending = pendingAudition(request);
+    if (pending && audition.report) session.lastAudition = { ...pending, ...audition.report };
+    const playing = await playFor(request.current);
+    if (!request.current()) {
+      if (projectMoved(engine, transitions)) return 'A new arrangement is open, so I have not played my take.';
       return conv.mode === 'you-play' ? 'You play is on, so I have not placed it.' : 'The decks are yours. I have stopped.';
-    }
-    // Terminal successful completion: all retirement checks passed and the take
-    // was written and played. Only now is the measurement authoritative.
-    if (audition.report && session.lastAudition?.requestId === requestId) {
-      session.lastAudition = { ...session.lastAudition, status: 'completed', projectGeneration: session.transitions ?? 0 };
     }
     const keptLine = keptSummary();
     // A bed the take would have trimmed but that is the musician's still plays as they set it.
@@ -1617,6 +1610,8 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     const unsure = found.rank.ask ? ' The readings were close, so this is a choice, not a proof.' : '';
     const heardWord = playing ? "It's playing." : "It's on the lanes.";
     const handoff = plan.transition ? 'the handoff is a real edit' : 'this sketch has no later handoff';
+    const report = pendingAudition(request);
+    if (playing && report?.ok && request.current()) session.lastAudition = { ...report, status: 'completed' };
     return `${plan.title}. ${reading.count} measurable checks held: both songs are in it, ${handoff}, and no pitch was applied.${audition.line}${keptLine}${sparedLine}${layerLine}${issue}${unsure} ${heardWord}`;
   }
 
@@ -1800,16 +1795,12 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
    * Render and measure the take, and a crossfade alternative when there is a
    * drum handoff. Returns the spec to write, or `stopped` when control moved.
    */
-  async function auditionTake(spec, plan, bpb, requestId) {
+  async function auditionTake(spec, plan, bpb, request) {
     const unheard = ' I did not audition the audio.';
-    const turn = conv.turn;
-    const epoch = conv.epoch;
-    const engine = session.edit;
+    const { turn, epoch, engine, projectGeneration: transitions } = request;
     const bank = bankStamp();
-    const transitions = session.transitions ?? 0;
-    if (typeof session.renderExcerpt !== 'function') return { line: unheard, engine, bank, transitions };
+    if (typeof session.renderExcerpt !== 'function') return { line: unheard, bank };
     const serial = editingSerial();
-    const gone = () => conv.turn !== turn || conv.epoch !== epoch || conv.cancelled === true || conv.mode !== 'decks';
     // The lanes as the take was asked for. realise() inherits this snapshot,
     // so a hand edit made while the audition loads or renders keeps the hand value.
     const load = { base: structuredClone(session.state), own: new Map() };
@@ -1829,8 +1820,8 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     const stopped = () => ({ stopped: true, text: conv.mode === 'you-play' ? 'You play is on, so I have not placed it.' : 'The decks are yours, so I have not placed it.' });
     // Why the audition must stop, checked after every load and every render.
     const halt = () => {
-      if (gone()) return { ...stopped(), release: load.release };
-      if (session.edit !== engine || (session.transitions ?? 0) !== transitions) return { stopped: true, release: load.release, text: 'A new arrangement is open, so I have not placed it.' };
+      if (projectMoved(engine, transitions)) return { stopped: true, release: load.release, text: 'A new arrangement is open, so I have not placed it.' };
+      if (!request.current()) return { ...stopped(), release: load.release };
       if (bankStamp() !== bank) return { stopped: true, release: load.release, text: 'The songs on the lanes changed, so I have not placed it.' };
       return null;
     };
@@ -1859,17 +1850,17 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
       }
     } catch (err) {
       if (halt()) return halt();
-      markAuditionCancelled(requestId, err.message);
-      return { engine, bank, transitions, load, line: ` I could not render the take to measure it (${err.message}), so I did not audition the audio.` };
+      markAuditionCancelled(request, err.message);
+      return { bank, load, line: ` I could not render the take to measure it (${err.message}), so I did not audition the audio.` };
     }
     if (halt()) return halt();
     if (editingSerial() !== serial) {
-      markAuditionCancelled(requestId, 'the lanes changed during the measurement');
-      return { engine, bank, transitions, load, line: ' The lanes changed while I measured, so I set the measurement aside and did not audition the audio.' };
+      markAuditionCancelled(request, 'the lanes changed during the measurement');
+      return { bank, load, line: ' The lanes changed while I measured, so I set the measurement aside and did not audition the audio.' };
     }
     if (owners() !== ownedAs) {
-      markAuditionCancelled(requestId, 'what you kept or are hearing changed during the measurement');
-      return { engine, bank, transitions, load, line: ' What you kept or were hearing changed while I measured, so I set the measurement aside and did not audition the audio.' };
+      markAuditionCancelled(request, 'what you kept or are hearing changed during the measurement');
+      return { bank, load, line: ' What you kept or were hearing changed while I measured, so I set the measurement aside and did not audition the audio.' };
     }
     const verdict = compareCandidates(candidates);
     const chosen = verdict.choice;
@@ -1885,13 +1876,6 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
       // as fresh instead of an old report being mistaken for the current take.
       turn,
       epoch,
-      // REPAIR 003 / BLOCKER 2: an explicit request identity, the project
-      // generation in which the take ran, and a status that is only 'completed'
-      // at the take's TERMINAL successful reply. Publication of measurements
-      // alone is 'pending' and must never be collected as completed evidence.
-      requestId,
-      projectGeneration: transitions,
-      status: 'pending',
       candidates: candidates.map((c) => ({ label: c.label, crossfade: Boolean(c.crossfade), measures: c.measures })),
     };
     const heardAs = candidates.map((c) => `${c.label[0].toUpperCase()}${c.label.slice(1)}: ${describeMeasures(c.measures)}`).join('. ');
@@ -1903,9 +1887,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     const chosenBreak = chosen.measures.findings.find((f) => f.code === 'CHOSEN_DRUM_BREAK' || f.code === 'CHOSEN_SILENCE');
     const breakLine = chosenBreak ? ` ${chosenBreak.text[0].toUpperCase()}${chosenBreak.text.slice(1)}.` : '';
     return {
-      engine,
       bank,
-      transitions,
       load,
       report,
       // Still the lanes, ownership and project that were measured? After
@@ -1920,8 +1902,8 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
   }
 
   async function harmonyTurn(request) {
-    const turn = conv.turn;
-    const abandoned = () => conv.turn !== turn;
+    let authority = captureAuthority();
+    const abandoned = () => !authority.current();
     if (request.kind === 'you-play') {
       conv.cancelled = true;
       conv.epoch += 1;
@@ -1969,7 +1951,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
       if ((request.style === 'energy' || request.style === 'transition') && conv.mode === 'decks' && conv.plan) {
         const found = await rankedFit({ kind: 'fit', targetSong: 'A', sourceSong: 'B', label: 'chorus' });
         if (found.say) return found.say;
-        if (abandoned() || conv.cancelled || conv.mode !== 'decks') return 'The decks are yours, so I have not placed it.';
+        if (abandoned()) return 'The decks are yours, so I have not placed it.';
         const current = planAsPlaced();
         const styled = stylePlan(current, request.style, { bpb: session.state.transport.timeSignature[0] });
         if (request.style === 'energy' && styled.vocal.startBeat === current.vocal.startBeat
@@ -1980,9 +1962,10 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
       }
       conv.cancelled = false;
       setMode('decks');
+      authority = captureAuthority();
       const found = await rankedFit({ kind: 'fit', targetSong: 'A', sourceSong: 'B', label: 'chorus' });
       if (found.say) return found.say;
-      if (abandoned() || conv.cancelled || conv.mode !== 'decks') return 'The decks are yours, so I have not placed it.';
+      if (abandoned()) return 'The decks are yours, so I have not placed it.';
       conv.planIndex = request.style === 'surprise' ? 1 : 0;
       return commitArrangement(found, request.style || 'lock');
     }
@@ -2114,8 +2097,11 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
       if (local?.transport && typeof session[local.transport] === 'function') {
         let reply;
         if (local.transport === 'play' && (session.pendingTransitions ?? 0) > 0) reply = 'An arrangement is opening, so I have not started playback.';
-        else if (local.transport === 'play') reply = (await session.play()) ? 'Playing.' : 'Play did not start.';
-        else { session.stop(); reply = 'Stopped.'; }
+        else if (local.transport === 'play') {
+          const authority = captureAuthority();
+          const playing = await playFor(authority.current);
+          reply = playing && authority.current() ? 'Playing.' : 'Play did not start.';
+        } else { session.stop(); reply = 'Stopped.'; }
         answer(reply);
         return;
       }
@@ -2172,12 +2158,12 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
           return;
         }
         try {
-          const epoch = conv.epoch;
+          const authority = captureAuthority();
           conv.askedModel = true;
           const classified = await json('/api/producer/creative', {
             method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ message, project }),
           });
-          if (!live() || conv.cancelled || conv.epoch !== epoch || conv.mode !== 'decks') {
+          if (!authority.current()) {
             answer('The decks are yours, so I have not placed it.');
             return;
           }
@@ -2250,7 +2236,10 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     if (sig !== lastGroups) { lastGroups = sig; void analysesFor(groups).catch(() => {}); }
   }, 500);
   return {
-    dispose: () => container.ownerDocument.defaultView.clearInterval(timer),
+    dispose: () => {
+      conv.epoch += 1;
+      container.ownerDocument.defaultView.clearInterval(timer);
+    },
     /** The idea's clips that are not playing yet, for the timeline outline. */
     // The panel asks for this on every render, which follows every session
     // change: that is where a bed clip is first seen (at import).

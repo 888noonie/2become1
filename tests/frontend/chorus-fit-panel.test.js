@@ -13,6 +13,7 @@ import { mountArrangementPanel } from '../../src/twobecomeone/studio_static/js/c
 import { mountArrangementProducer } from '../../src/twobecomeone/studio_static/js/components/arrangement-producer.js';
 import { gainLinearAtBeat } from '../../src/twobecomeone/studio_static/js/arrangement/automation.js';
 import { DawSession } from '../../src/twobecomeone/studio_static/js/arrangement/daw-session.js';
+import { validateAuditionReport } from '../browser/audition-evidence.js';
 
 const ROOT = fileURLToPath(new URL('../..', import.meta.url));
 const MAJOR = [1, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0];
@@ -824,20 +825,23 @@ test('a retired take does not stop playback the musician started (BLOCKER 1 nega
 // immediately; the Producer's deferred Play is then held on ITS OWN
 // audio-context resume, while a separate musician Play can start first. The
 // released Producer Play must not overwrite ownership or stop the newer Play.
-async function heldProducerPlay() {
+async function heldTransport() {
   let releaseProducer;
   let producerHeld = false;
+  let enterResume;
+  const entered = new Promise((resolve) => { enterResume = resolve; });
   const gate = new Promise((resolve) => { releaseProducer = resolve; });
   const gain = { connect() {}, gain: { value: 1 } };
   const ctx = {
     state: 'running', currentTime: 0, destination: {},
     createGain: () => gain,
-    resume: () => { producerHeld = true; return gate; }, // held Producer resume
+    resume: () => { producerHeld = true; enterResume(); return gate; },
   };
   let engine;
   class Engine {
     constructor() { this.phaseName = 'ready'; this.playCount = 0; this.stopCount = 0; engine = this; }
     prepare() { return Promise.resolve(); }
+    async replacePlan() {}
     play() { this.playCount += 1; this.phaseName = 'playing'; }
     stop() { this.stopCount += 1; this.phaseName = 'stopped'; }
     state() { return { phase: this.phaseName, loop: null }; }
@@ -846,10 +850,16 @@ async function heldProducerPlay() {
     setLoop() {}
     dispose() {}
   }
-  const { s, prod, btn } = await mounted({ createContext: () => ctx, RealtimeEngine: Engine });
+  const ui = await mounted({ createContext: () => ctx, RealtimeEngine: Engine });
+  return { ...ui, ctx, engine: () => engine, releaseProducer, entered, producerHeld: () => producerHeld };
+}
+
+async function heldProducerPlay() {
+  const { s, prod, btn, ctx, engine: getEngine, releaseProducer, producerHeld } = await heldTransport();
   // Prepare the one engine/context; then stop so no playback is active.
   await s.play();
   s.stop();
+  const engine = getEngine();
   engine.playCount = 0;
   engine.stopCount = 0;
   // A suspended state makes the Producer's Play await the held resume; the
@@ -858,8 +868,8 @@ async function heldProducerPlay() {
   const input = prod.querySelector('.daw__talk-input');
   input.value = 'Take the decks';
   prod.querySelector('.daw__talk').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
-  for (let i = 0; i < 150 && !producerHeld; i += 1) await new Promise((r) => setTimeout(r, 20));
-  assert.ok(producerHeld, 'the Producer play is held at its audio-context resume');
+  for (let i = 0; i < 150 && !producerHeld(); i += 1) await new Promise((r) => setTimeout(r, 20));
+  assert.ok(producerHeld(), 'the Producer play is held at its audio-context resume');
   return { s, ctx, engine, btn, releaseProducer };
 }
 
@@ -887,6 +897,65 @@ test('B: a retired Producer Play neither starts nor stops playback (REPAIR 003)'
   assert.equal(engine.playCount, 0, 'the retired operation did not start playback');
   assert.equal(engine.stopCount, 0, 'the retired operation did not stop playback');
   assert.equal(s.isPlaying(), false);
+});
+
+test('ranked follow-up cannot play after Jam retires its held resume', { timeout: 10000 }, async () => {
+  const { s, ctx, engine, btn, tell, entered, releaseProducer } = await heldTransport();
+  assert.match(await tell('Take the decks'), /It's playing/);
+  s.stop();
+  assert.deepEqual([engine().playCount, engine().stopCount], [1, 1]);
+  ctx.state = 'suspended';
+  const followUp = tell('Try the next best match instead');
+  await entered;
+  btn('Jam together').click();
+  releaseProducer();
+  await followUp;
+  assert.deepEqual([engine().playCount, engine().stopCount], [1, 1], 'the retired follow-up neither starts nor stops the engine');
+  assert.equal(s.isPlaying(), false);
+});
+
+test('Open during held Producer Play cannot complete evidence under the new project', { timeout: 10000 }, async () => {
+  const { s, ctx, engine, tell, entered, releaseProducer } = await heldTransport();
+  // Successful synthetic bounce. This test exercises the report lifecycle.
+  s.deps.renderOffline = async (plan) => {
+    const samples = new Float32Array(plan.output.totalFrames).fill(0.05);
+    return { audioBuffer: { getChannelData: () => samples }, wallMs: 10 };
+  };
+  const project = s.edit.snapshot();
+  const origin = s.edit;
+  const fetch = s.deps.fetchImpl;
+  let releaseOpen;
+  const heldOpen = new Promise((resolve) => { releaseOpen = resolve; });
+  s.deps.fetchImpl = async (url, init) => {
+    if (url !== '/api/arrangements/project-b') return fetch(url, init);
+    await heldOpen;
+    return { ok: true, json: async () => ({ id: 'project-b', name: 'Project B', project }) };
+  };
+  assert.equal(await s.play(), true);
+  s.stop();
+  ctx.state = 'suspended';
+  const take = tell('Take the decks');
+  await entered;
+  const pending = s.lastAudition;
+  assert.equal(pending.status, 'pending');
+  assert.ok(pending.candidates.length > 0, 'a measured report was published');
+  const opening = s.open('project-b');
+  assert.equal(s.pendingTransitions, 1);
+  releaseProducer();
+  await take;
+  assert.equal(s.edit, origin, 'the old Play settled while Open was still waiting for the fetch');
+  assert.equal(engine().playCount, 1, 'the retired Play never reached the engine');
+  releaseOpen();
+  await opening;
+  assert.equal(s.projectId, 'project-b');
+  const evidence = validateAuditionReport(s.lastAudition, {
+    expectedRequest: s.activeAuditionRequest,
+    projectGeneration: s.transitions,
+    expectedCandidates: pending.candidates.length,
+  });
+  assert.equal(evidence.ok, false, 'project A cannot supply evidence for project B');
+  assert.equal(s.lastAudition.status, 'cancelled');
+  assert.equal(s.lastAudition.projectGeneration, pending.projectGeneration);
 });
 
 test('a late creative reply does not retake the decks', async () => {
