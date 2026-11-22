@@ -152,6 +152,11 @@ const work = mkdtempSync(join(tmpdir(), 'chorus-fit-'));
 const dataDir = join(work, 'data');
 const outDir = join(work, 'out');
 const checks = [];
+// First Hearing bounces one or two candidate renders through the export path
+// before each take is written. Each measured candidate's render duration is
+// collected here straight from the session's audition report and added to the
+// browser evidence output below; nothing in the journey's timing is changed.
+const candidateRenderMs = [];
 function check(name, ok, detail = '') {
   checks.push({ name, ok: Boolean(ok), detail });
   console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${detail ? ` — ${detail}` : ''}`);
@@ -281,6 +286,21 @@ try {
     console.log(`reply to “${text}” in ${Date.now() - asked} ms`);
     return page.locator('.daw__talk-log li').last().textContent();
   }
+  // Read-only: pull each measured candidate's renderMs out of the audition
+  // report the Producer published for the take that just landed. No state is
+  // written and the 60-second reply wait above is left exactly as it was.
+  async function collectCandidateRenderMs(when) {
+    const durations = await page.evaluate(() => {
+      const audition = window.__arrangement?.session?.lastAudition;
+      if (!Array.isArray(audition?.candidates)) return [];
+      return audition.candidates.map((candidate) => ({
+        label: candidate.label,
+        renderMs: candidate.measures?.renderMs ?? null,
+      }));
+    });
+    for (const entry of durations) candidateRenderMs.push({ when, ...entry });
+    console.log(`candidate render durations (${when}): ${JSON.stringify(durations)}`);
+  }
   const clips = () => page.evaluate(() => window.__arrangement.session.state.clips.map((clip) => ({
     id: clip.id,
     trackIndex: clip.trackIndex,
@@ -364,6 +384,7 @@ try {
     const log = await page.locator('.daw__talk-log li').allTextContents();
     throw new Error(`${error.message}\nlast=${lastLine.slice(0, 400)}\nlog=${log.slice(-4).join(' | ').slice(0, 800)}`);
   }
+  await collectCandidateRenderMs('Take the decks');
   check('Take the decks writes from the ranker without a separate Hear it', /on the lanes|playing/.test(took), took.slice(0, 180));
   check('the Producer says it measured and did not listen', /did not audition the audio|measurement, not listening/.test(took), took.slice(0, 220));
   const shape = await page.evaluate(() => {
@@ -378,8 +399,10 @@ try {
   });
   const firstStart = await vocalStart();
   const secondReply = await tell('Try something completely different');
+  await collectCandidateRenderMs('second take');
   const secondStart = await vocalStart();
   const thirdReply = await tell('Try something completely different');
+  await collectCandidateRenderMs('third take');
   const thirdStart = await vocalStart();
   const starts = [firstStart, secondStart, thirdStart];
   const titles = [took, secondReply, thirdReply].map((reply) => reply.split('.')[0]);
@@ -445,5 +468,5 @@ try {
 }
 
 const failed = checks.filter((item) => !item.ok);
-console.log(JSON.stringify({ passed: checks.length - failed.length, failed: failed.length, checks }, null, 2));
+console.log(JSON.stringify({ passed: checks.length - failed.length, failed: failed.length, candidateRenderMs, checks }, null, 2));
 process.exit(failed.length ? 1 : 0);
