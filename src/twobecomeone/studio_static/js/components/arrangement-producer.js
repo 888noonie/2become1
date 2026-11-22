@@ -744,7 +744,9 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     // about, so a change during its load or render is still seen here.
     const engine = guard?.engine ?? session.edit;
     const bank = guard?.bank ?? bankStamp();
-    if (session.edit !== engine) return replaced();
+    const transitions = guard?.transitions ?? session.transitions ?? 0;
+    const moved = () => session.edit !== engine || (session.transitions ?? 0) !== transitions;
+    if (moved()) return replaced();
     if (bankStamp() !== bank) return { ok: false, text: 'The songs on the lanes changed, so I have not placed it.' };
     const groups = session.groups();
     const ctx = { analyses: conv.analyses, groups, records: session.buffers };
@@ -779,7 +781,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
         if (retired()) return stopped();
         return { ok: false, text: `I couldn't load that passage: ${err.message}` };
       }
-      if (session.edit !== engine) { dropLoad(); return replaced(); }
+      if (moved()) { dropLoad(); return replaced(); }
       if (bankStamp() !== bank) {
         dropLoad();
         return { ok: false, text: 'The songs on the lanes changed, so I have not placed it.' };
@@ -789,17 +791,18 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
       built = buildIdea(session.state, spec, ctx);
     }
     if (conv.loadAbort === abort) conv.loadAbort = null;
-    if (session.edit !== engine) { dropLoad(); return replaced(); }
+    if (moved()) { dropLoad(); return replaced(); }
     // A hand move or a Keep made while the passage loaded is read now, not at
     // the next poll: the write below must not roll it back or drop it.
     noteHumanMoves();
     if (retired()) { dropLoad(); return stopped(); }
     spec = respectKept(followTempo(spec));
     built = buildIdea(session.state, spec, ctx);
-    if (built.refusal) return { ok: false, text: built.refusal };
+    if (built.refusal) { dropLoad(); return { ok: false, text: built.refusal }; }
     const keptIds = new Set(keptClips().map((clip) => clip.id));
     const onKept = built.fields.find((f) => f.key.endsWith(':clip') && keptIds.has(f.key.slice(0, -5)));
     if (onKept) {
+      dropLoad();
       return { ok: false, text: `You kept ${onKept.label(session.state)}, so I have not changed it. Ask again and I will build around it.` };
     }
     if (conv.loadBase !== myBase) return stopped();
@@ -1177,7 +1180,8 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
         conv.vocalChoices = conv.vocalChoices ?? [];
         if (conv.vocalChoices.at(-1) !== section.id) conv.vocalChoices.push(section.id);
       }
-      const playing = typeof session.play === 'function' ? await session.play() : false;
+      if (session.edit !== engine || (session.transitions ?? 0) !== transitions) return 'A new arrangement is open, so I have not played my take.';
+    const playing = typeof session.play === 'function' ? await session.play() : false;
       const surprise = deckChoice(found.rank);
       const extra = surprise?.adventurous ? ' I took a playable neighbour of the closest chroma match, not only the safest one.' : '';
       const unsure = found.rank.ask ? ' The readings were close, so this is a choice, not a proof.' : '';
@@ -1349,7 +1353,9 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     const kept = new Set([outcome.spec.main.clipId, ...outcome.spec.parts.map((part) => part.clipId)]);
     const mine = conv.musicianClips ?? new Set();
     const touchedIds = new Set([...(idea?.touched ?? [])].filter((key) => String(key).endsWith(':clip')).map((key) => key.slice(0, -5)));
-    outcome.spec.protect = [...mine];
+    // A bed clip the musician changed while an idea was heard is theirs too:
+    // its trim is not replayed over their edit.
+    outcome.spec.protect = [...new Set([...mine, ...[...touchedIds].filter((id) => !String(id).startsWith('idea-'))])];
     // Only a part the Producer wrote and the musician kept owns its lane time.
     outcome.spec.kept = keptClips().map((clip) => clip.id);
     // A clip the musician changed is not deleted to make room for the new plan.
@@ -1392,10 +1398,13 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     }
     if (audition.spec) outcome.spec = audition.spec;
     if (audition.crossfade) conv.plan = { ...plan, crossfade: true };
-    const guard = { epoch: conv.epoch, mode: 'decks', load: audition.load ?? null, engine: audition.engine, bank: audition.bank };
+    const guard = { epoch: conv.epoch, mode: 'decks', load: audition.load ?? null, engine: audition.engine, bank: audition.bank, transitions: audition.transitions };
     const engine = session.edit;
+    const transitions = audition.transitions ?? session.transitions ?? 0;
+    const myPlan = conv.plan;
     const heard = await realise(outcome.spec, guard);
-    if (!heard.ok) conv.plan = priorPlan;
+    // Only this take's plan is put back; a newer turn's plan stays.
+    if (!heard.ok && conv.plan === myPlan) conv.plan = priorPlan;
     else {
       conv.vocalChoices = conv.vocalChoices ?? [];
       if (conv.vocalChoices.at(-1) !== plan.vocal.sectionId) conv.vocalChoices.push(plan.vocal.sectionId);
@@ -1403,7 +1412,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     if (conv.mode === 'you-play') return heard.text || 'You play is on, so I have not placed it.';
     if (conv.cancelled || conv.mode !== 'decks') return heard.ok ? 'The decks are yours. I have stopped.' : 'The decks are yours, so I have not placed it.';
     if (!heard.ok) return heard.text;
-    if (session.edit !== engine) return 'A new arrangement is open, so I have not placed it.';
+    if (session.edit !== engine || (session.transitions ?? 0) !== transitions) return 'A new arrangement is open, so I have not placed it.';
     if (!idea || idea.hearing === 'kept') return heard.text || plan.title;
     if (heard.wrote) rememberWrite(heard.before, heard.revision, true);
     else {
@@ -1490,8 +1499,9 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
    * drums for the length of their entrance: a crossfade instead of two fades
    * that meet at zero. Null when the plan has no drum handoff to repair.
    */
-  function crossfadeVariant(spec, plan, bpb) {
+  function crossfadeVariant(spec, plan, bpb, measured = null) {
     if (plan.drumBreak) return null;
+    const placed = (id) => measured?.state?.clips.find((clip) => clip.id === id) ?? null;
     const next = structuredClone(spec);
     let changed = false;
     for (const trim of next.trims ?? []) {
@@ -1503,7 +1513,12 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
       if (!incoming) continue;
       const curve = next.envelopes?.[laneIndex(incoming.song, 'drums')];
       const rise = curve?.length > 1 ? curve.at(-1).beat - curve[0].beat : 0;
-      trim.overlapBeats = Math.max(incoming.fadeIn || 0, rise, bpb);
+      // Measured from where the parts actually landed: a kept clip can push
+      // the incoming drums later than the plan's boundary.
+      const main = placed(next.main?.clipId);
+      const nominalEnd = trim.atVocalEnd && main ? main.timelineStartBeat + main.durationBeats : trim.endBeat;
+      const arrives = placed(incoming.clipId)?.timelineStartBeat ?? nominalEnd;
+      trim.overlapBeats = Math.max(0, arrives - nominalEnd) + Math.max(incoming.fadeIn || 0, rise, bpb);
       changed = true;
     }
     return changed ? next : null;
@@ -1546,9 +1561,10 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     const spb = 60 / state.transport.masterBpm;
     const capBeats = 40 / spb;
     if (endBeat - startBeat > capBeats) {
-      const half = Math.max(bpb, capBeats / 2);
-      startBeat = Math.max(0, handoffBeat - half);
-      endBeat = Math.min(lastEnd, handoffBeat + half);
+      // Never past the cap. When a bar either side does not fit in 40 s, the
+      // measure reports the handoff as not covered instead of guessing.
+      startBeat = Math.max(0, handoffBeat - capBeats / 2);
+      endBeat = Math.min(lastEnd, startBeat + capBeats);
     }
     return { window: { startBeat, endBeat }, marks: { handoffBeat, entrances, breaks } };
   }
@@ -1565,17 +1581,27 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     const keyOf = (tracks) => JSON.stringify([endBeat, state.transport, state.master ?? null, tracks.map((t) => [
       state.tracks[t], state.clips.filter((clip) => clip.trackIndex === t).map((clip) => [clip, state.assets[clip.assetId]?.bufferReference]),
     ])]);
+    // Only lane groups the musician's mix lets through are scored: a group
+    // muted, or silenced by another lane's solo, is not "missing".
+    const anySolo = state.tracks.some((t) => t.solo);
+    const audible = (t) => (anySolo ? state.tracks[t].solo : !state.tracks[t].mute);
     const jobs = [['mix', null]];
-    for (const [name, tracks] of Object.entries(groups)) {
-      if (state.clips.some((clip) => tracks.includes(clip.trackIndex))) jobs.push([name, tracks]);
+    for (const [name, all] of Object.entries(groups)) {
+      const tracks = all.filter(audible);
+      if (tracks.length && state.clips.some((clip) => tracks.includes(clip.trackIndex))) jobs.push([name, tracks]);
     }
     const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
-    const rendered = await Promise.all(jobs.map(([name, tracks]) => {
+    // Every bounce settles before anything else happens, so a failed one
+    // never lets the unmeasured fallback write while the others still run.
+    const settled = await Promise.allSettled(jobs.map(([name, tracks]) => {
       if (!tracks) return session.renderExcerpt(state, { endBeat });
       const key = keyOf(tracks);
       if (!cache.has(key)) cache.set(key, session.renderExcerpt(state, { endBeat, tracks }));
       return cache.get(key);
     }));
+    const failed = settled.find((r) => r.status === 'rejected');
+    if (failed) throw failed.reason;
+    const rendered = settled.map((r) => r.value);
     const wallMs = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0;
     const mix = rendered[0];
     const buses = Object.fromEntries(jobs.slice(1).map(([name], i) => [name, rendered[i + 1]]));
@@ -1596,7 +1622,8 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     const epoch = conv.epoch;
     const engine = session.edit;
     const bank = bankStamp();
-    if (typeof session.renderExcerpt !== 'function') return { line: unheard, engine, bank };
+    const transitions = session.transitions ?? 0;
+    if (typeof session.renderExcerpt !== 'function') return { line: unheard, engine, bank, transitions };
     const serial = editingSerial();
     const gone = () => conv.turn !== turn || conv.epoch !== epoch || conv.cancelled === true || conv.mode !== 'decks';
     // The lanes as the take was asked for. realise() inherits this snapshot,
@@ -1618,7 +1645,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     // Why the audition must stop, checked after every load and every render.
     const halt = () => {
       if (gone()) return { ...stopped(), release: load.release };
-      if (session.edit !== engine) return { stopped: true, release: load.release, text: 'A new arrangement is open, so I have not placed it.' };
+      if (session.edit !== engine || (session.transitions ?? 0) !== transitions) return { stopped: true, release: load.release, text: 'A new arrangement is open, so I have not placed it.' };
       if (bankStamp() !== bank) return { stopped: true, release: load.release, text: 'The songs on the lanes changed, so I have not placed it.' };
       return null;
     };
@@ -1630,6 +1657,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
       const where = marksFor(state, c.spec, plan, bpb);
       if (!where) throw new Error('the take did not place its main clip');
       c.measures = await measureCandidate(state, where, cache);
+      c.state = state;
       return !halt();
     };
     say('Rendering and measuring the take before I place it…');
@@ -1638,7 +1666,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
       // The alternative is built only when the measurement found something it
       // can repair: a drum dropout, or a level jump, at the handoff.
       const trigger = candidates[0].measures.problems.find((code) => code === 'DRUM_DROPOUT' || code === 'LEVEL_JUMP');
-      const alt = trigger ? crossfadeVariant(spec, plan, bpb) : null;
+      const alt = trigger ? crossfadeVariant(spec, plan, bpb, candidates[0]) : null;
       if (alt) {
         candidates.push({ label: 'with a drum crossfade', spec: alt, crossfade: true });
         say(`${trigger === 'DRUM_DROPOUT' ? 'The drums drop out at the handoff' : 'The level jumps at the handoff'} in what I measured. Measuring a crossfade before I place it…`);
@@ -1647,16 +1675,16 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     } catch (err) {
       if (halt()) return halt();
       session.lastAudition = { ok: false, error: err.message };
-      return { engine, bank, load, line: ` I could not render the take to measure it (${err.message}), so I did not audition the audio.` };
+      return { engine, bank, transitions, load, line: ` I could not render the take to measure it (${err.message}), so I did not audition the audio.` };
     }
     if (halt()) return halt();
     if (editingSerial() !== serial) {
       session.lastAudition = { ok: false, error: 'the lanes changed during the measurement' };
-      return { engine, bank, load, line: ' The lanes changed while I measured, so I set the measurement aside and did not audition the audio.' };
+      return { engine, bank, transitions, load, line: ' The lanes changed while I measured, so I set the measurement aside and did not audition the audio.' };
     }
     if (owners() !== ownedAs) {
       session.lastAudition = { ok: false, error: 'what you kept or are hearing changed during the measurement' };
-      return { engine, bank, load, line: ' What you kept or were hearing changed while I measured, so I set the measurement aside and did not audition the audio.' };
+      return { engine, bank, transitions, load, line: ' What you kept or were hearing changed while I measured, so I set the measurement aside and did not audition the audio.' };
     }
     const verdict = compareCandidates(candidates);
     const chosen = verdict.choice;
@@ -1680,6 +1708,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     return {
       engine,
       bank,
+      transitions,
       load,
       spec: chosen.spec,
       crossfade: Boolean(chosen.crossfade),

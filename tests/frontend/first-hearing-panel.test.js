@@ -330,3 +330,107 @@ test('You play during a held load returns the input and aborts the fetch (Codex 
   assert.equal(input().disabled, false);
   assert.equal(signal.aborted, true);
 });
+
+test('a drum bed the musician kept or lengthened is not trimmed by the next take (Codex round 2)', async () => {
+  const kept = await mounted();
+  await kept.tell('Take the decks');
+  kept.btn('Keep it').click();
+  const before = structuredClone(aDrums(kept.s));
+  await kept.tell('Try another arrangement');
+  await kept.tell('Try another arrangement');
+  assert.deepEqual(aDrums(kept.s), before, 'Keep holds through the breakdown');
+  teardownDom(dom);
+  dom = setupDom();
+  const hand = await mounted();
+  await hand.tell('Take the decks');
+  assert.ok(hand.s.apply({ name: 'trimClip', args: { clipId: aDrums(hand.s).id, edge: 'end', deltaBeats: 5 } }).ok);
+  const mine = structuredClone(aDrums(hand.s));
+  const said = await hand.tell('Take the decks');
+  assert.deepEqual(aDrums(hand.s), mine, said);
+});
+
+const gate = () => {
+  let release;
+  let signal;
+  const entered = new Promise((r) => { signal = r; });
+  const held = new Promise((r) => { release = r; });
+  return { release, entered, hold: async (value) => { signal(value); await held; } };
+};
+const waitUntil = async (ready) => {
+  for (let i = 0; i < 400 && !ready(); i += 1) await new Promise((r) => setTimeout(r, 10));
+  assert.ok(ready(), 'expected checkpoint reached');
+};
+
+test('Open during a measurement places and plays nothing from the old arrangement (Codex round 2)', async () => {
+  const rendering = gate();
+  const opening = gate();
+  let captured = false;
+  const { s, prod, input } = await mounted({ render: async (plan, buffers, opts) => {
+    const result = await referenceRender(plan, buffers, opts);
+    if (!opts.clipFilter && !captured) { captured = true; await rendering.hold(plan); }
+    return result;
+  } });
+  let plays = 0;
+  s.play = async () => { plays += 1; return true; };
+  input().value = 'Take the decks';
+  prod.querySelector('.daw__talk').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
+  await rendering.entered;
+  const snapshot = s.edit.snapshot();
+  const asset = Object.values(snapshot.assets).at(-1);
+  const openOnly = asset.bufferReference.replace('settB', 'setopened');
+  asset.bufferReference = openOnly;
+  const original = s.deps.fetchImpl;
+  s.deps.fetchImpl = async (url, opts) => {
+    if (url === '/api/arrangements/slow-open') return { ok: true, json: async () => ({ id: 'slow-open', name: 'Opening', project: snapshot }) };
+    if (url === openOnly) await opening.hold(url);
+    return original(url, opts);
+  };
+  const task = s.open('slow-open');
+  await opening.entered;
+  rendering.release();
+  try {
+    await waitUntil(() => !input().disabled);
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal(plays, 0, 'the old take was not played while Open was pending');
+  } finally {
+    opening.release();
+    await task;
+  }
+});
+
+test('a failed bounce waits for the others before the unmeasured fallback writes (Codex round 2)', async () => {
+  const rendering = gate();
+  const { s, prod, input } = await mounted({ render: async (plan, buffers, opts) => {
+    if (!opts.clipFilter) throw new Error('mix render refused');
+    await rendering.hold(plan);
+    return referenceRender(plan, buffers, opts);
+  } });
+  const before = s.edit.revision;
+  input().value = 'Take the decks';
+  prod.querySelector('.daw__talk').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
+  await rendering.entered;
+  try {
+    await new Promise((r) => setTimeout(r, 250));
+    assert.equal(s.edit.revision, before, 'nothing written while bounces still run');
+  } finally {
+    rendering.release();
+    await waitUntil(() => !input().disabled);
+  }
+});
+
+test('New during a held passage decode leaves nothing in the cache (Codex round 2)', async () => {
+  const { s, prod, input } = await mounted();
+  const decoding = gate();
+  const original = s.deps.decodeAudio;
+  s.deps.decodeAudio = async (bytes) => { await decoding.hold(bytes); return original(bytes); };
+  input().value = 'Take the decks';
+  prod.querySelector('.daw__talk').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
+  const url = new TextDecoder().decode(await decoding.entered);
+  assert.ok(!s.buffers[url]);
+  await s.newProject();
+  const bytes = s.decodedBytes;
+  decoding.release();
+  await waitUntil(() => !input().disabled);
+  assert.equal(s.state.clips.length, 0);
+  assert.equal(s.decodedBytes, bytes, `the retired decode cached ${url}`);
+});

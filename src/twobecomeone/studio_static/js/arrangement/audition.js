@@ -156,7 +156,10 @@ export function measureExcerpt({ mix, buses = {}, sampleRate, bpm, beatsPerBar =
   }
 
   // Silence in the mix: chosen when a plan break covers it.
-  const silent = runsWhere(envMix.db.length, (k) => envMix.db[k] < SILENCE_DBFS)
+  // Below the absolute floor AND well below the excerpt's own level: a
+  // steady quiet passage is a level reading, not a hole.
+  const mixRef = percentile(envMix.db, 0.75);
+  const silent = runsWhere(envMix.db.length, (k) => envMix.db[k] < SILENCE_DBFS && envMix.db[k] < mixRef - DROPOUT_DB)
     .filter((run) => (run.to - run.from) * hopSec >= MIN_SILENCE_SEC);
   out.silences = silent.map((run) => {
     const fromBeat = beatAt(run.from);
@@ -186,15 +189,19 @@ export function measureExcerpt({ mix, buses = {}, sampleRate, bpm, beatsPerBar =
   const handoff = Number.isFinite(marks.handoffBeat) ? marks.handoffBeat : null;
   if (handoff != null) {
     const k = kAt(handoff);
-    // The comparison needs a whole bar of excerpt on each side of the handoff.
-    const covered = k - framesPerBar >= 0 && k + framesPerBar <= envMix.db.length;
+    // The comparison needs a whole bar of excerpt on each side of the handoff,
+    // checked in sample frames (half an envelope frame of rounding allowed).
+    const barSamples = bar * spb * sampleRate;
+    const atSample = frameOf(handoff);
+    const slack = envMix.hop / 2;
+    const covered = atSample - barSamples >= startFrame - slack && atSample + barSamples <= endFrame + slack;
     if (!covered) {
       out.handoff = { beat: r2(handoff), measured: false };
       findings.push({ code: 'HANDOFF_NOT_COVERED', kind: 'note', text: `the excerpt does not hold a bar either side of the handoff at beat ${r2(handoff)}, so it was not measured` });
     } else {
       // Level balance across the transition: one bar either side of the handoff.
-      const before = meanDb(envMix.db, k - framesPerBar, k);
-      const after = meanDb(envMix.db, k, k + framesPerBar);
+      const before = meanDb(envMix.db, Math.max(0, k - framesPerBar), k);
+      const after = meanDb(envMix.db, k, Math.min(envMix.db.length, k + framesPerBar));
       out.handoff = { beat: r2(handoff), measured: true, mixBeforeDb: r1(before), mixAfterDb: r1(after), mixStepDb: r1(after - before) };
       const breakHere = inBreak('drums', handoff - bar, handoff + bar) || inBreak('mix', handoff - bar, handoff + bar);
       if (Math.abs(after - before) > LEVEL_JUMP_DB && !breakHere) {
@@ -211,8 +218,15 @@ export function measureExcerpt({ mix, buses = {}, sampleRate, bpm, beatsPerBar =
         let lowest = Infinity;
         for (let i = a; i < b; i += 1) lowest = Math.min(lowest, drums[i]);
         out.drums = { referenceDb: r1(ref), lowestDb: r1(lowest), lowestBelowReferenceDb: r1(lowest - ref), gapSeconds: 0, gapFromBeat: null, gaps: [] };
-        if (ref <= SILENCE_DBFS) {
-          // Drums are on the lanes but the group gives no usable level at all.
+        let loudest = -Infinity;
+        for (let i = 0; i < drums.length; i += 1) loudest = Math.max(loudest, drums[i]);
+        if (loudest > SILENCE_DBFS && ref <= SILENCE_DBFS) {
+          // Some drums, but under a quarter of the excerpt: there is no steady
+          // level to measure continuity against.
+          out.drums.sparse = true;
+          findings.push({ code: 'DRUMS_SPARSE', kind: 'note', text: 'the drums sound for under a quarter of the excerpt, so their continuity was not measured' });
+        } else if (loudest <= SILENCE_DBFS) {
+          // Drums are on the lanes but the group stays below the floor throughout.
           const chosen = inBreak('drums', window.startBeat, window.endBeat);
           out.drums.silent = true;
           findings.push(chosen
@@ -221,13 +235,19 @@ export function measureExcerpt({ mix, buses = {}, sampleRate, bpm, beatsPerBar =
         } else {
           // Every qualifying gap is classified on its own: a chosen break
           // beside an accidental dropout does not hide the dropout.
-          const gaps = runsWhere(b - a, (i) => drums[a + i] < ref - DROPOUT_DB)
-            .filter((run) => (run.to - run.from) * hopSec >= MIN_GAP_SEC)
-            .map((run) => {
-              const fromBeat = beatAt(a + run.from);
-              const toBeat = beatAt(a + run.to);
-              return { fromBeat: r2(fromBeat), toBeat: r2(toBeat), seconds: r2((run.to - run.from) * hopSec), chosen: Boolean(inBreak('drums', fromBeat, toBeat)) };
-            });
+          // A run is split at declared break edges: the part inside a break
+          // is chosen, the part outside is judged on its own length.
+          const declared = (k2) => breaks.some((br) => (br.bus === 'drums' || br.bus === 'mix') && beatAt(k2) >= br.fromBeat - 0.5 && beatAt(k2) < br.toBeat + 0.5);
+          const gaps = [];
+          for (const run of runsWhere(b - a, (i) => drums[a + i] < ref - DROPOUT_DB)) {
+            let from = a + run.from;
+            for (let i = a + run.from + 1; i <= a + run.to; i += 1) {
+              if (i < a + run.to && declared(i) === declared(from)) continue;
+              const seconds = (i - from) * hopSec;
+              if (seconds >= MIN_GAP_SEC) gaps.push({ fromBeat: r2(beatAt(from)), toBeat: r2(beatAt(i)), seconds: r2(seconds), chosen: declared(from) });
+              from = i;
+            }
+          }
           out.drums.gaps = gaps;
           const accidental = gaps.filter((g) => !g.chosen);
           const longest = (list) => list.reduce((m, g) => (g.seconds > (m?.seconds ?? 0) ? g : m), null);
@@ -238,6 +258,7 @@ export function measureExcerpt({ mix, buses = {}, sampleRate, bpm, beatsPerBar =
             out.drums.chosen = worst.chosen;
           }
           for (const g of gaps) {
+            // a declared gap is only "chosen" if a break of the plan covers it
             findings.push(g.chosen
               ? { code: 'CHOSEN_DRUM_BREAK', kind: 'note', text: `the drums stop for ${g.seconds} s at beat ${g.fromBeat}: the break this plan chose` }
               : { code: 'DRUM_DROPOUT', kind: 'problem', text: `the drums fall more than ${DROPOUT_DB} dB below their level for ${g.seconds} s at the handoff (beat ${g.fromBeat}, lowest ${r1(ref - lowest)} dB down)` });
@@ -275,8 +296,11 @@ export function measureExcerpt({ mix, buses = {}, sampleRate, bpm, beatsPerBar =
     let loudest = -Infinity;
     for (let k = Math.max(0, kAt(entry.beat) - beatFrames); k < Math.max(0, kAt(entry.beat) - 1); k += 1) loudest = Math.max(loudest, env[k]);
     const quietBefore = kAt(entry.beat) - beatFrames < 0 ? loudest < SILENCE_DBFS || loudest === -Infinity : loudest < SILENCE_DBFS;
+    // Search two beats after the mark: a sound that starts later on this bus
+    // is not credited to this entrance.
     let onset = null;
-    for (let k = k0; k < env.length; k += 1) if (env[k] >= SILENCE_DBFS) { onset = k; break; }
+    const searchEnd = Math.min(env.length, kAt(entry.beat) + 2 * beatFrames + 1);
+    for (let k = k0; k < searchEnd; k += 1) if (env[k] >= SILENCE_DBFS) { onset = k; break; }
     // On a bus that is already sounding (the outgoing drums share the drum
     // group), the first sound cannot be told apart from the clip before it.
     if (!quietBefore) {
@@ -286,7 +310,7 @@ export function measureExcerpt({ mix, buses = {}, sampleRate, bpm, beatsPerBar =
     const delaySec = onset == null ? null : r2(((beatAt(onset) - entry.beat) * spb));
     out.entrances.push({ label: entry.label, plannedBeat: r2(entry.beat), firstSoundBeat: onset == null ? null : r2(beatAt(onset)), delaySec, quietBefore, measured: onset != null });
     if (onset == null) {
-      findings.push({ code: 'ENTRANCE_MISSING', kind: 'problem', text: `${entry.label} makes no sound in the excerpt after beat ${r2(entry.beat)}` });
+      findings.push({ code: 'ENTRANCE_NOT_HEARD', kind: 'note', text: `${entry.label} stays below ${SILENCE_DBFS} dBFS for two beats after beat ${r2(entry.beat)}` });
     } else if (Math.abs(delaySec) > ENTRANCE_TOLERANCE_SEC) {
       findings.push({ code: 'ENTRANCE_OFFSET', kind: 'note', text: `${entry.label} is first heard ${delaySec} s ${delaySec > 0 ? 'after' : 'before'} its planned beat` });
     }
@@ -303,26 +327,45 @@ export function measureExcerpt({ mix, buses = {}, sampleRate, bpm, beatsPerBar =
  * repair never replaces a creative choice for nothing. This is a technical
  * comparison, not a taste score.
  */
+function countCodes(codes) {
+  const out = new Map();
+  for (const code of codes) out.set(code, (out.get(code) ?? 0) + 1);
+  return out;
+}
+
+/**
+ * Compare measured candidates, code by code. An alternative wins only when it
+ * has fewer measured problems AND no code occurs more often than in the first
+ * candidate; otherwise the first (the take that was asked for) stays, so a
+ * repair never trades one fault for another. Not a taste score.
+ */
 export function compareCandidates(candidates) {
   const scored = candidates.filter((c) => c && c.measures);
   if (!scored.length) return { choice: null, reason: 'nothing was measured' };
   const first = scored[0];
-  const label = (codes) => codes.map((code) => code.toLowerCase().replace(/_/g, ' ')).join(', ');
+  const name = (code) => code.toLowerCase().replace(/_/g, ' ');
+  const say = (list) => list.map(({ code, n, of }) => (of > 1 || n > 1 ? `${n} of ${of} ${name(code)}s` : name(code))).join(', ');
+  const base = countCodes(first.measures.problems);
   let best = null;
-  let notes = [];
+  const notes = [];
   for (const c of scored.slice(1)) {
-    const removed = first.measures.problems.filter((code) => !c.measures.problems.includes(code));
-    const added = c.measures.problems.filter((code) => !first.measures.problems.includes(code));
+    const mine = countCodes(c.measures.problems);
+    const removed = [];
+    const added = [];
+    for (const code of new Set([...base.keys(), ...mine.keys()])) {
+      const was = base.get(code) ?? 0;
+      const now = mine.get(code) ?? 0;
+      if (now < was) removed.push({ code, n: was - now, of: was });
+      if (now > was) added.push({ code, n: now - was, of: now });
+    }
     if (added.length) {
-      notes.push(`${c.label} removed ${removed.length ? label(removed) : 'nothing'} but added ${label(added)}`);
+      notes.push(`${c.label} removed ${removed.length ? say(removed) : 'nothing'} but added ${say(added)}`);
       continue;
     }
-    if (c.measures.problems.length < (best ?? first).measures.problems.length) best = { c, removed };
+    if (removed.length && c.measures.problems.length < (best ?? { c: first }).c.measures.problems.length) best = { c, removed };
     else notes.push(`${c.label} did not measure fewer problems`);
   }
-  if (best) {
-    return { choice: best.c, removed: best.removed, added: [], reason: `it removed ${label(best.removed)} and added none` };
-  }
+  if (best) return { choice: best.c, removed: best.removed.map((r) => r.code), added: [], reason: `it removed ${say(best.removed)} and added none` };
   return {
     choice: first,
     removed: [],
@@ -334,14 +377,15 @@ export function compareCandidates(candidates) {
 /** One plain sentence of the numbers that matter for a reply. */
 export function describeMeasures(m) {
   const parts = [`peak ${m.peakDbfs} dBFS`, `${m.samplesAtFullScale} samples at full scale`];
-  if (m.drums?.silent) parts.push('no measurable drum level in the excerpt');
+  if (m.drums?.silent) parts.push(`drums below ${SILENCE_DBFS} dBFS throughout the excerpt`);
+  else if (m.drums?.sparse) parts.push('drums too sparse in the excerpt to measure their continuity');
   else if (m.drums) {
     parts.push(m.drums.gapSeconds
       ? `drums ${-m.drums.lowestBelowReferenceDb} dB down for ${m.drums.gapSeconds} s at the handoff${m.drums.chosen ? ' (the chosen break)' : ''}`
       : `drums never more than ${-m.drums.lowestBelowReferenceDb} dB below their level at the handoff`);
   }
   if (m.handoff?.measured) parts.push(`mix ${m.handoff.mixStepDb >= 0 ? '+' : ''}${m.handoff.mixStepDb} dB across the handoff`);
-  else if (m.handoff) parts.push('the handoff was outside the measured span');
+  else if (m.handoff) parts.push('the excerpt did not hold a full bar on both sides of the handoff, so the handoff was not measured');
   if (Number.isFinite(m.vocalOverlapSeconds)) parts.push(`both vocal stems active together ${m.vocalOverlapSeconds} s in all`);
   const late = (m.entrances ?? []).filter((e) => e.delaySec != null);
   if (late.length) parts.push(late.map((e) => `${e.label} first heard ${e.delaySec >= 0 ? '+' : ''}${e.delaySec} s from its beat`).join(', '));

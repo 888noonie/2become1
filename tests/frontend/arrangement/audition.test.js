@@ -160,9 +160,47 @@ test('Codex round 1: a candidate that trades one problem for another does not wi
   assert.equal(v.choice.label, 'as planned');
   assert.match(v.reason, /added level jump/);
   const total = frame(24);
-  const low = tone(total, 0, 24, 0.003); // about -53.5 dBFS RMS: below the threshold, not "nothing"
-  const m = measureExcerpt({ mix: st(low), buses: {}, ...base, marks: {} });
+  // A steady -53.5 dBFS mix is a level reading, not a hole (Codex round 2).
+  const low = tone(total, 0, 24, 0.003);
+  const steady = measureExcerpt({ mix: st(low), buses: {}, ...base, marks: {} });
+  assert.ok(!steady.problems.includes('SILENCE'), JSON.stringify(steady.findings));
+  // A hole in a louder mix is, and it is worded as a threshold.
+  const holed = sum(tone(total, 0, 10, 0.2), tone(total, 12, 24, 0.2));
+  const m = measureExcerpt({ mix: st(holed), buses: {}, ...base, marks: {} });
   const f = m.findings.find((x) => x.code === 'SILENCE');
+  assert.ok(f, JSON.stringify(m.findings));
   assert.match(f.text, /below -50 dBFS/);
   assert.doesNotMatch(f.text, /silent/);
+});
+
+test('Codex round 2: a gap that runs past a declared break is split, and the comparison counts per code', () => {
+  const total = frame(24);
+  // Declared break 14-16; the drums stay out until 17.5, 1.5 beats past it.
+  const d = drums(total, 0, 24, (b) => (b >= 14 && b < 17.5 ? 0 : 1));
+  const m = measureExcerpt({ mix: st(d), buses: { drums: st(d) }, ...base, marks: { handoffBeat: 16, breaks: [{ bus: 'drums', fromBeat: 14, toBeat: 16 }] } });
+  assert.ok(m.findings.some((f) => f.code === 'CHOSEN_DRUM_BREAK'), JSON.stringify(m.findings));
+  assert.ok(m.problems.includes('DRUM_DROPOUT'), 'the overrun past the break is a dropout of its own');
+  const v = compareCandidates([
+    { label: 'as planned', measures: { problems: ['DRUM_DROPOUT', 'DRUM_DROPOUT'] } },
+    { label: 'with a drum crossfade', measures: { problems: ['DRUM_DROPOUT'] } },
+  ]);
+  assert.equal(v.choice.label, 'with a drum crossfade');
+  assert.match(v.reason, /removed 1 of 2 drum dropouts and added none/);
+});
+
+test('Codex round 2: 135 BPM with exactly a bar either side is covered; one loud beat is not silent drums', () => {
+  const sr = SR;
+  const bpm = 135;
+  const spb = 60 / bpm;
+  const total = Math.round(8 * spb * sr);
+  const x = new Float32Array(total).map((_, i) => 0.2 * Math.sin(i / 9));
+  const m = measureExcerpt({ mix: st(x), buses: {}, sampleRate: sr, bpm, beatsPerBar: 4, window: { startBeat: 0, endBeat: 8 }, marks: { handoffBeat: 4 } });
+  assert.equal(m.handoff.measured, true, JSON.stringify(m.handoff));
+  const one = new Float32Array(frame(24));
+  for (let i = frame(4); i < frame(5); i += 1) one[i] = 0.3 * Math.sin(i / 7);
+  const sparse = measureExcerpt({ mix: st(one), buses: { drums: st(one) }, ...base, marks: { handoffBeat: 16 } });
+  // Not "below the floor throughout": the drums did sound. Stopping after one
+  // beat and staying out across the handoff is measured as a dropout.
+  assert.ok(!sparse.problems.includes('DRUMS_SILENT'), JSON.stringify(sparse.findings));
+  assert.ok(sparse.problems.includes('DRUM_DROPOUT'), JSON.stringify(sparse.findings));
 });

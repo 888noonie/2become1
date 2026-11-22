@@ -94,6 +94,10 @@ export class DawSession {
     this.deps = deps;
     this.edit = new EditEngine();
     this.buffers = {}; // ONE object for the whole session: the engine reads it live
+    // Counts project changes (Open, New) from the moment they BEGIN, before
+    // the edit engine is swapped, so a take measured or loaded across one is
+    // retired and a decode that started before one is not cached after it.
+    this.transitions = 0;
     this.decodedBytes = 0;
     this.ctx = null;
     this.monitor = null;
@@ -230,6 +234,7 @@ export class DawSession {
 
   async #decode(url, limits, signal) {
     if (this.buffers[url]) return this.buffers[url];
+    const startedIn = this.transitions;
     const res = await this.deps.fetchImpl(url, { signal });
     if (!res.ok) throw new Error(`${url} answered ${res.status}`);
     const bytes = await res.arrayBuffer();
@@ -239,6 +244,7 @@ export class DawSession {
     // A load cancelled while it decoded (Take over, You play) leaves nothing
     // behind: no cached buffer, no byte accounting, no peaks.
     if (signal?.aborted) throw new DOMException('the load was cancelled', 'AbortError');
+    if (this.transitions !== startedIn) throw new Error('the arrangement changed while this loaded');
     if (audio.sampleRate !== SAMPLE_RATE) throw new Error(`decoded at ${audio.sampleRate} Hz, expected ${SAMPLE_RATE}`);
     if (audio.numberOfChannels > 2) throw new Error('only mono or stereo stems are supported');
     const decoded = audio.length * audio.numberOfChannels * 4;
@@ -525,6 +531,7 @@ export class DawSession {
 
   /** Reopen a saved arrangement: validated restore, then its stems decoded. */
   async open(id) {
+    this.transitions += 1;
     const res = await this.deps.fetchImpl(`/api/arrangements/${encodeURIComponent(id)}`);
     if (!res.ok) throw new Error(`opening answered ${res.status}`);
     const envelope = await res.json();
@@ -550,6 +557,7 @@ export class DawSession {
 
   /** Start a new, empty arrangement (the current one is left as saved). */
   async newProject() {
+    this.transitions += 1;
     await this.#retireEngine();
     this.edit = new EditEngine();
     this.projectId = null;

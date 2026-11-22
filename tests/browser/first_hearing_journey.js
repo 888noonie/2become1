@@ -388,7 +388,8 @@ try {
     return measureExcerpt({ mix, buses: { drums }, sampleRate: 48000, bpm: state.transport.masterBpm, beatsPerBar: 4, window: where, marks: { handoffBeat: where.handoffBeat } });
   }, { startBeat: planned?.measures?.window?.startBeat ?? 0, endBeat: planned?.measures?.window?.endBeat ?? 32, handoffBeat: planned?.measures?.handoff?.beat ?? 16 });
   evidence.landed = landed;
-  check('the handoff that is on the lanes measures no drum dropout', !landed.problems.includes('DRUM_DROPOUT'), JSON.stringify(landed.drums));
+  check('the handoff that is on the lanes was measured and has no drum dropout', landed.handoff?.measured === true && Boolean(landed.drums) && !landed.problems.includes('DRUM_DROPOUT'), JSON.stringify({ handoff: landed.handoff, drums: landed.drums }));
+  check('the take as planned had its handoff measured', planned?.measures?.handoff?.measured === true, JSON.stringify(planned?.measures?.handoff));
 
   // Take over while the next take is being measured: nothing new lands, the input returns.
   const sourceHash = () => page.evaluate(() => {

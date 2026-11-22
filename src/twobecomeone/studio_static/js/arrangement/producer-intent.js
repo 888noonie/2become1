@@ -754,6 +754,9 @@ export function buildIdea(state, spec, { analyses = {}, groups = {}, records = {
   }
   spec.trimmedIds = [];
   const resumed = [];
+  // A bed clip the musician kept or changed is theirs: no trim touches it.
+  const ownBeds = new Set(spec.protect ?? []);
+  const spared = new Set();
   for (const trim of spec.trims ?? []) {
     const lane = laneIndex(trim.song, trim.stem);
     const endBeat = trim.atVocalEnd && vocalEnd != null ? vocalEnd
@@ -764,6 +767,11 @@ export function buildIdea(state, spec, { analyses = {}, groups = {}, records = {
     const overlap = NUMBER(trim.overlapBeats) && trim.overlapBeats > 0 ? trim.overlapBeats : 0;
     for (const clip of state.clips.filter((item) => item.trackIndex === lane && !String(item.id).startsWith('idea-'))) {
       if (clip.timelineStartBeat + clip.durationBeats <= endBeat + 0.05) continue;
+      if (ownBeds.has(clip.id)) {
+        if (!spared.has(clip.id)) notes.push(`your ${state.tracks[lane].name} clip stays as you set it`);
+        spared.add(clip.id);
+        continue;
+      }
       const until = Math.min(endBeat + overlap, clip.timelineStartBeat + clip.durationBeats);
       const duration = rt(until - clip.timelineStartBeat);
       if (clip.timelineStartBeat >= endBeat - 1e-9 || !(duration >= MIN_CLIP_DURATION_BEATS)) {

@@ -61,7 +61,7 @@ project. The measurement lives in `session.lastAudition`, like
 
 ## Measured, in Chromium
 
-`node tests/browser/first_hearing_journey.js`: **20/20 pass**. It uses two
+`node tests/browser/first_hearing_journey.js`: **21/21 pass**. It uses two
 synthetic songs at 100 BPM, every stem the same tone-and-click mix, on a
 temporary Studio, and makes no model call.
 
@@ -97,10 +97,10 @@ to settle: nothing landed, and a hash of every decoded source was unchanged.
 
 | Run | Result |
 | --- | --- |
-| `npm test` | 1,059 pass, 0 fail, 1 skipped (the untracked bounce artifact) |
+| `npm test` | 1,065 pass, 0 fail, 1 skipped (the untracked bounce artifact) |
 | `node tests/browser/maestro_journey.js` | 31/31. Live vs export: 50 ms envelope correlation 0.963 at 115 ms lag, median −0.12 dB |
 | `node tests/browser/chorus_fit_journey.js` | 28/28 |
-| `node tests/browser/first_hearing_journey.js` | 20/20 |
+| `node tests/browser/first_hearing_journey.js` | 21/21 |
 
 Python source is unchanged, so pytest was not re-run.
 
@@ -152,6 +152,62 @@ test in `tests/frontend/first-hearing-panel.test.js` or
 The Chromium journey now gates Take over on a render actually in flight,
 waits for that render to settle, and compares source hashes.
 
+## Codex review, round 2 (`47e223a`): BLOCKED, then repaired
+
+Codex confirmed that both round-1 blockers pass its original reproductions. It
+then reproduced two new blockers. Each repair below has a test that fails on
+`47e223a`.
+
+1. **Blocker: Open during a measurement committed and played the old take.**
+   `open()` retires playback and empties the buffer cache before it swaps the
+   edit engine, so the audition's project stamp had not changed yet.
+   `DawSession.transitions` now counts Open and New from the moment they
+   begin. The audition, `realise`, the write and Play all check it.
+2. **Blocker: a later take trimmed a drum bed the musician kept or
+   lengthened.** This was already true on `06bdae9`. The crossfade made it
+   easy to reach. Bed trims in `buildIdea` now skip every clip in
+   `spec.protect`, and the reply says the clip "stays as you set it". That set
+   holds the kept clips plus any bed clip changed by hand while an idea was
+   heard. The scratch candidate and the real write both go through this rule.
+3. **Cancellation.**
+   - A decode that began before Open or New is not cached after it.
+   - A failed bounce waits for its siblings (`Promise.allSettled`) before the
+     unmeasured fallback writes.
+   - `realise` releases its own snapshot on its refusal paths.
+   - The plan is restored only by the turn that set it.
+4. **Window.**
+   - The 40 s cap is strict.
+   - Coverage is checked in sample frames, so exactly a bar either side at
+     135 BPM counts.
+   - At 10 BPM a bar either side cannot fit in 40 s. The span stays capped,
+     and the handoff is reported as not measured.
+5. **Meters.**
+   - Lane groups muted, or silenced by another lane's solo, are not scored.
+   - `DRUMS_SILENT` needs the whole span below the floor.
+   - An entrance is credited only with sound within two beats of its mark.
+     Otherwise it is reported as not heard (a note).
+   - A steady quiet mix is a level reading. It only counts as `SILENCE` when
+     it is also 12 dB under the excerpt's own level.
+   - A gap is split at declared break edges.
+   - The comparison counts each code ("removed 1 of 2 drum dropouts").
+6. **Crossfade timing.** The overlap is measured from where the incoming drums
+   actually landed, so a kept clip that pushes them later is followed.
+
+Codex's own scripts for round 2 are kept outside the repository, in
+`MISIX-worktrees/fh-review/round2-*.mjs`. On the repaired code, 13 of its 17
+cases pass. The other four expect a different design:
+
+- **10 BPM measured inside 40 s.** A bar is 24 s at that tempo, so this cannot
+  be done. The span is reported as not covered instead, which is what Codex's
+  own fix proposed.
+- **A wholly zero drum signal not called silent.** The meter reads the PCM it
+  is given. The Producer now leaves muted lane groups out, and Codex's solo
+  case passes.
+- **The handoff wording.** Fixed after the run: the reply now says the excerpt
+  "did not hold a full bar on both sides".
+- **The removed-count wording.** The new text, "1 of 2 drum dropouts", is
+  more exact than the pattern it expected.
+
 ## Limits, stated plainly
 
 - **Latency.** A measured take takes 15 to 30 s on this laptop, against about
@@ -163,10 +219,9 @@ waits for that render to settle, and compares source hashes.
 - The measures are signal measures on synthetic songs. They do not show
   whether a crossfade suits the music. Its drums are linear amplitude fades
   that dip about 3 dB at the middle.
-- The crossfade overlap comes from the planned trim point. If a kept clip
-  pushes B's drums later, the overlap can miss them. The measurement then
-  shows the same dropout, the tie keeps the plan, and the reply says so. It is
-  not repaired.
+- A bed clip the musician kept or edited is never trimmed. Under a new
+  vocal it can therefore keep sounding. The reply names it, and nothing
+  repairs it.
 - Bar loudness uses bar-length bins counted from the excerpt start, not the
   project's bar lines.
 - One alternative, one kind of repair (drum handoff). Vocal overlap, clipping,
