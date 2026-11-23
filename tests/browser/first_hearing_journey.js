@@ -391,6 +391,58 @@ try {
   check('the handoff that is on the lanes was measured and has no drum dropout', landed.handoff?.measured === true && Boolean(landed.drums) && !landed.problems.includes('DRUM_DROPOUT'), JSON.stringify({ handoff: landed.handoff, drums: landed.drums }));
   check('the take as planned had its handoff measured', planned?.measures?.handoff?.measured === true, JSON.stringify(planned?.measures?.handoff));
 
+  // OPERATION FIRST ENCORE: Compare by ear, in the real Studio. Record what the
+  // strip hands the AudioContext, so the journey can prove that B is the take
+  // on the lanes, that A and B start together, and that listening writes nothing.
+  await page.evaluate(() => {
+    window.__cmp = { sources: [] };
+    const make = AudioContext.prototype.createBufferSource;
+    AudioContext.prototype.createBufferSource = function patched() {
+      const src = make.call(this);
+      const start = src.start.bind(src);
+      src.start = (when) => { window.__cmp.sources.push({ when, l: src.buffer.getChannelData(0).slice(), ctx: this }); return start(when); };
+      return src;
+    };
+  });
+  const strip = page.locator('.daw__compare');
+  check('Compare by ear appears after a take with two measured candidates', await strip.isVisible());
+  const stripLabels = await strip.locator('.daw__compare-take').allTextContents();
+  check('the strip names both takes and the one that was written', stripLabels[0] === 'A: as planned' && /B: with a drum crossfade \(the one I wrote\)/.test(stripLabels[1] ?? ''), stripLabels.join(' | '));
+  check('the reply points the musician to Compare by ear', /Compare by ear/.test(reply));
+  const revBeforeEar = await page.evaluate(() => window.__arrangement.session.edit.revision);
+  await strip.getByRole('button', { name: 'Play the handoff' }).click();
+  await page.waitForFunction(() => window.__cmp.sources.length === 2, null, { timeout: 5000 });
+  const ear = await page.evaluate(async (where) => {
+    const s = window.__arrangement.session;
+    const [a, b] = window.__cmp.sources;
+    // The committed lanes, rendered as Export renders them, over the same span.
+    const state = s.edit.snapshot();
+    const span = (await import('/assets/js/components/take-compare.js')).compareSpan({
+      handoffBeat: where.handoffBeat, windowStartBeat: where.startBeat, windowEndBeat: where.endBeat,
+      bpm: state.transport.masterBpm, beatsPerBar: 4, sampleRate: 48000, frames: Infinity,
+    });
+    const lanes = await s.renderExcerpt(state, { endBeat: where.endBeat });
+    let bVsLanes = 0;
+    let aVsB = 0;
+    for (let i = 0; i < b.l.length; i += 1) {
+      bVsLanes = Math.max(bVsLanes, Math.abs(b.l[i] - lanes.l[span.startFrame + i]));
+      aVsB = Math.max(aVsB, Math.abs(a.l[i] - b.l[i]));
+    }
+    return { sameStart: a.when === b.when, seconds: b.l.length / 48000, bVsLanes, aVsB, running: a.ctx.state, transportPlaying: s.isPlaying() };
+  }, { startBeat: planned?.measures?.window?.startBeat ?? 0, endBeat: planned?.measures?.window?.endBeat ?? 32, handoffBeat: planned?.measures?.handoff?.beat ?? 16 });
+  evidence.ear = ear;
+  check('A and B start on the same sample, and the transport is stopped', ear.sameStart && !ear.transportPlaying, JSON.stringify(ear));
+  check('what the musician hears as B is the take on the lanes (to within -100 dBFS)', ear.bVsLanes <= 1e-5, `${ear.bVsLanes}`);
+  check('A is a different take from B', ear.aVsB > 1e-3, `${ear.aVsB}`);
+  await strip.locator('.daw__compare-take').first().click();
+  await page.screenshot({ path: process.env.ENCORE_SHOT ?? join(tmpdir(), 'first-encore-compare.png'), fullPage: false, clip: await strip.boundingBox().then((b) => b && { x: Math.max(0, b.x - 8), y: Math.max(0, b.y - 8), width: b.width + 16, height: b.height + 16 }) ?? undefined }).catch(() => {});
+  await strip.getByRole('button', { name: /I prefer A/ }).click();
+  const listening = await page.evaluate(() => ({ verdict: window.__arrangement.session.lastListening, revision: window.__arrangement.session.edit.revision, audition: window.__arrangement.session.lastAudition?.chosen }));
+  evidence.listening = listening;
+  check('a preference by ear is recorded as listening and writes nothing', listening.verdict?.kind === 'listening' && listening.verdict.preferred === 'as planned'
+    && listening.revision === revBeforeEar && listening.audition === 'with a drum crossfade', JSON.stringify(listening));
+  await strip.getByRole('button', { name: 'Stop' }).click();
+
   // Take over while the next take is being measured: nothing new lands, the input returns.
   const sourceHash = () => page.evaluate(() => {
     let h = 0;

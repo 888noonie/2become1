@@ -11,6 +11,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 import { setupDom, teardownDom } from './helpers/dom.js';
+import { FakeContext } from './helpers/fake-audio.js';
 import { mountArrangementPanel } from '../../src/twobecomeone/studio_static/js/components/arrangement-panel.js';
 import { mountArrangementProducer } from '../../src/twobecomeone/studio_static/js/components/arrangement-producer.js';
 import { gainLinearAtBeat } from '../../src/twobecomeone/studio_static/js/arrangement/automation.js';
@@ -535,4 +536,82 @@ test('New aborts a pending Producer passage fetch (Codex round 3)', async () => 
     fetching.release();
     await waitUntil(() => !input().disabled);
   }
+});
+
+// OPERATION FIRST ENCORE: Compare by ear, wired into the measured take.
+test('both measured takes are offered by ear; listening writes nothing and stays apart from the measurement', async () => {
+  const { s, prod, tell } = await mounted();
+  const ctxs = [];
+  s.deps.createContext = () => { const c = new FakeContext(); ctxs.push(c); return c; };
+  const strip = prod.querySelector('.daw__compare');
+  assert.equal(strip.hidden, true, 'nothing to compare before a take');
+  const said = await tell('Take the decks');
+  assert.match(said, /Compare by ear/);
+  assert.equal(strip.hidden, false);
+  const labels = [...strip.querySelectorAll('.daw__compare-take')].map((b) => b.textContent);
+  assert.deepEqual(labels, ['A: as planned', 'B: with a drum crossfade (the one I wrote)']);
+  const audition = structuredClone({ ...s.lastAudition });
+  const revision = s.edit.revision;
+  const clips = JSON.stringify(s.state.clips);
+  let stops = 0;
+  const realStop = s.stop.bind(s);
+  s.isPlaying = () => true;
+  s.stop = () => { stops += 1; s.isPlaying = () => false; return realStop(); };
+  [...strip.querySelectorAll('button')].find((b) => b.textContent === 'Play the handoff').click();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(stops, 1, 'the transport stopped before the comparison sounded');
+  const ctx = ctxs[0];
+  assert.equal(ctx.sources.length, 2);
+  // The excerpts are the two candidates' own renders, and they differ.
+  const [a, b] = ctx.sources.map((src) => src.buffer.data[0]);
+  let diff = 0;
+  for (let i = 0; i < a.length; i += 1) diff = Math.max(diff, Math.abs(a[i] - b[i]));
+  assert.ok(diff > 1e-3, `the two takes differ (${diff})`);
+  strip.querySelectorAll('.daw__compare-take')[0].click();
+  [...strip.querySelectorAll('button')].find((x) => /I prefer A/.test(x.textContent)).click();
+  assert.equal(s.edit.revision, revision, 'listening wrote nothing');
+  assert.equal(JSON.stringify(s.state.clips), clips);
+  assert.equal(s.lastListening.preferred, 'as planned');
+  assert.equal(s.lastListening.kind, 'listening');
+  assert.equal(s.lastListening.requestId, s.lastAudition.requestId);
+  assert.deepEqual(structuredClone({ ...s.lastAudition }), audition, 'the measurement report is unchanged by the ear');
+  // Pressing the transport's Play silences the comparison.
+  s.isPlaying = () => true;
+  await new Promise((r) => setTimeout(r, 600));
+  assert.equal(ctx.closed, true, 'the transport and the comparison never sound together');
+  s.isPlaying = () => false;
+  // The next take retires this comparison.
+  const again = await tell('Try another arrangement');
+  assert.notEqual(s.lastAudition.requestId, audition.requestId, again);
+  const offered = prod.querySelector('.daw__compare').hidden ? null : prod.querySelector('.daw__compare-take.is-on');
+  // Whatever the next take offers, the old verdict is gone with the old takes.
+  assert.equal(prod.querySelector('.daw__compare-result').textContent, '');
+  if (s.lastAudition.candidates?.length !== 2) assert.equal(offered, null, 'a one-candidate take shows no stale comparison');
+});
+
+test('a take with one candidate offers no comparison, and the last one is not left behind', async () => {
+  const { s, prod, tell } = await mounted();
+  await tell('Take the decks');
+  assert.equal(prod.querySelector('.daw__compare').hidden, false);
+  await tell('Try another arrangement');
+  const said = await tell('Try another arrangement');
+  assert.equal(s.lastAudition.plan, 'breakdown', said);
+  assert.equal(s.lastAudition.candidates.length, 1, 'a chosen break builds no alternative');
+  assert.equal(prod.querySelector('.daw__compare').hidden, true);
+  assert.doesNotMatch(said, /Compare by ear/);
+});
+
+test('New retires the comparison: its takes belong to the last arrangement', async () => {
+  const { s, prod, tell } = await mounted();
+  const ctxs = [];
+  s.deps.createContext = () => { const c = new FakeContext(); ctxs.push(c); return c; };
+  await tell('Take the decks');
+  const strip = prod.querySelector('.daw__compare');
+  assert.equal(strip.hidden, false);
+  [...strip.querySelectorAll('button')].find((b) => b.textContent === 'Play the handoff').click();
+  await new Promise((r) => setTimeout(r, 0));
+  await s.newProject();
+  await new Promise((r) => setTimeout(r, 600));
+  assert.equal(strip.hidden, true);
+  assert.equal(ctxs[0].closed, true, 'the comparison stopped sounding');
 });

@@ -20,6 +20,7 @@ import { MIN_CLIP_DURATION_BEATS } from '../arrangement/time-math.js';
 import { applyIntent, buildIdea, clipObject, entranceRequest, fmtPos, keptOnLane, halfBeatOnly, laneIndex, localCommand, mmss, projectSummary, refusalText } from '../arrangement/producer-intent.js';
 import { EditEngine } from '../arrangement/edit-api.js';
 import { compareCandidates, describeMeasures, measureExcerpt } from '../arrangement/audition.js';
+import { compareSpan, mountTakeCompare } from './take-compare.js';
 import { DECK_REVISIONS, arrangementBeatForSource, arrangementPlans, bedDipPoints, chorusUtterance, creativeDirection, deckChoice, descriptorFrom, entrancePoints, explainCandidate, measurePlan, pickPlan, pitchFor, playbackSpeed, scoredRows, stylePlan, targetSection } from '../arrangement/chorus-fit.js';
 
 /**
@@ -273,6 +274,18 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
   const log = h('ol', { class: 'daw__talk-log', 'aria-label': 'Conversation with the Producer' });
   const modelLine = h('p', { class: 'daw__hint daw__talk-model', text: 'Checking the Producer’s model…' });
   const heardBox = h('details', { class: 'daw__heard' }, [h('summary', { text: 'What I heard in the songs' })]);
+  // OPERATION FIRST ENCORE: both measured takes, side by side for the ear.
+  const compare = mountTakeCompare({
+    createContext: () => (session.deps?.createContext ? session.deps.createContext() : new AudioContext({ sampleRate: SAMPLE_RATE })),
+    // Pressing Play here is the musician's gesture: the transport stops.
+    beforePlay: () => { if (session.isPlaying?.()) session.stop(); },
+    onAnnounce: (text) => onAnnounce(text),
+    // Listening is kept apart from the measurement it may disagree with.
+    onPrefer: (verdict) => {
+      session.lastListening = verdict;
+      conv.history.push({ role: 'musician', text: `By ear I prefer the take ${verdict.preferred}${verdict.blind ? ' (blind)' : ''}.` });
+    },
+  });
   container.replaceChildren(h('section', { class: 'daw__producer-card', 'aria-label': 'AI Producer' }, [
     h('h3', { class: 'daw__ins-title', text: 'AI Producer' }),
     h('p', { class: 'daw__ins-sub', text: 'You play, jam together, or hand me the decks. Hear it, compare it with yours, then keep it or go back. Your own moves always win.' }),
@@ -287,6 +300,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     h('div', { class: 'daw__ins-actions' }, [hear, keep, reject]),
     details,
     status,
+    compare.el,
     heardBox,
     h('div', { class: 'daw__ins-actions daw__producer-examples' }, [ask, askClip]),
   ]));
@@ -412,6 +426,10 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
   }
 
   function sync() {
+    // The session transport and the comparison never sound together.
+    if (compare.playing && session.isPlaying?.()) compare.stop();
+    // Another project is open: these takes belong to the last one.
+    if (compare.offered && compare.offered.projectGeneration !== (session.transitions ?? 0)) compare.clear();
     followArrangement();
     noteHumanMoves();
     noteHandBeds();
@@ -1407,6 +1425,8 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     const request = { ...authority, requestId, current: () => authority.current() && session.activeAuditionRequest === requestId };
     session.activeAuditionRequest = requestId;
     session.lastAudition = { ok: false, status: 'pending', requestId, projectGeneration: request.projectGeneration };
+    // A new take retires the last comparison: its takes are no longer the choice.
+    compare.clear();
     try {
       return await placeMeasuredTake(found, style, options, request);
     } finally {
@@ -1612,7 +1632,12 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     const handoff = plan.transition ? 'the handoff is a real edit' : 'this sketch has no later handoff';
     const report = pendingAudition(request);
     if (playing && report?.ok && request.current()) session.lastAudition = { ...report, status: 'completed' };
-    return `${plan.title}. ${reading.count} measurable checks held: both songs are in it, ${handoff}, and no pitch was applied.${audition.line}${keptLine}${sparedLine}${layerLine}${issue}${unsure} ${heardWord}`;
+    // Offer both takes to the ear only for the measurement that described this
+    // write, still in this project, for this request.
+    const compareLine = report?.ok && request.current() && audition.comparePair && compare.offer(audition.comparePair)
+      ? ' You can hear both takes round the handoff under Compare by ear; the lanes stay as they are.'
+      : '';
+    return `${plan.title}. ${reading.count} measurable checks held: both songs are in it, ${handoff}, and no pitch was applied.${audition.line}${keptLine}${sparedLine}${layerLine}${issue}${unsure}${compareLine} ${heardWord}`;
   }
 
   // ------------------------------------------------ OPERATION FIRST HEARING
@@ -1788,7 +1813,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
       mix, buses, sampleRate: mix.sampleRate, bpm: state.transport.masterBpm,
       beatsPerBar: state.transport.timeSignature[0], window: where.window, marks: where.marks,
     });
-    return { ...measures, renderMs: Math.round(wallMs), renders: jobs.length };
+    return { measures: { ...measures, renderMs: Math.round(wallMs), renders: jobs.length }, mix };
   }
 
   /**
@@ -1832,7 +1857,9 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
       if (!state || halt()) return false;
       const where = marksFor(state, c.spec, plan, bpb);
       if (!where) throw new Error('the take did not place its main clip');
-      c.measures = await measureCandidate(state, where, cache);
+      const done = await measureCandidate(state, where, cache);
+      c.measures = done.measures;
+      c.mix = done.mix;
       c.state = state;
       return !halt();
     };
@@ -1886,10 +1913,28 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     const left = remaining.length ? ` Still measured: ${remaining.join('; ')}.` : '';
     const chosenBreak = chosen.measures.findings.find((f) => f.code === 'CHOSEN_DRUM_BREAK' || f.code === 'CHOSEN_SILENCE');
     const breakLine = chosenBreak ? ` ${chosenBreak.text[0].toUpperCase()}${chosenBreak.text.slice(1)}.` : '';
+    // Both rendered mixes, for Compare by ear. Only when there were two takes.
+    let comparePair = null;
+    if (candidates.length === 2 && candidates.every((c) => c.mix && c.measures?.handoff)) {
+      const mix0 = candidates[0].mix;
+      const span = compareSpan({
+        handoffBeat: m.handoff.beat, windowStartBeat: m.window.startBeat, windowEndBeat: m.window.endBeat,
+        bpm: session.state.transport.masterBpm, beatsPerBar: bpb, sampleRate: mix0.sampleRate,
+        frames: Math.min(...candidates.map((c) => c.mix.l.length)),
+      });
+      if (span) {
+        comparePair = {
+          requestId: request.requestId, projectGeneration: transitions, sampleRate: mix0.sampleRate, span,
+          measuredChoice: chosen.label, onLanes: chosen.label, reason: verdict.reason,
+          takes: candidates.map((c) => ({ label: c.label, l: c.mix.l, r: c.mix.r, summary: describeMeasures(c.measures) })),
+        };
+      }
+    }
     return {
       bank,
       load,
       report,
+      comparePair,
       // Still the lanes, ownership and project that were measured? After
       // realise() has offered the idea, the idea itself is the Producer's own
       // change, so only the lanes, the project and what was kept are compared.
@@ -2237,6 +2282,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
   }, 500);
   return {
     dispose: () => {
+      compare.clear();
       conv.epoch += 1;
       container.ownerDocument.defaultView.clearInterval(timer);
     },
@@ -2266,6 +2312,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     },
     converse,
     get idea() { return idea; },
+    get compare() { return compare; },
     get spec() { return conv.spec; },
   };
 }
