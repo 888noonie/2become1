@@ -42,6 +42,8 @@ Synthetic songs prove clip identity, timing, levels, and handoffs. They do not p
 
 ## Procedure
 
+For First Hearing, use the [concurrency review and replay cases](../../docs/first-hearing-codex-review.md) to hold resume, Save and Open at the production boundary and check the resulting engine calls and evidence identity.
+
 1. Write the assertion against the broken behaviour and run it. Keep the failure output.
 2. Make the smallest code change that turns that assertion green.
 3. Run the surrounding frontend file, then the browser journey if timing or export changed.

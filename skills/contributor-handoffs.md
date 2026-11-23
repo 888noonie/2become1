@@ -6,7 +6,7 @@ Repository skills in this directory were written by Grok against the published c
 
 ## Codex
 
-Saved by Codex during this release. Verified file: `~/.codex/skills/2become1-audio-review/SKILL.md`. It points at the three repository skills and does not copy them. The git tree was not changed by that run.
+Codex maintains `~/.codex/skills/2become1-audio-review/SKILL.md`. See the [First Hearing concurrency review](../docs/first-hearing-codex-review.md) for the accepted checkpoint, the races that survived earlier repairs and the controls that exposed them. Use the [Producer skill](autonomous-producer/SKILL.md) for candidate construction and audio measurement.
 
 ## Claude Sonnet
 
