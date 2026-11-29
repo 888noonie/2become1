@@ -40,6 +40,9 @@ ALLOWED_METADATA_FIELDS = {
     "webpage_url",
     "thumbnail",
     "extractor",
+    "genre",
+    "tags",
+    "categories",
 }
 
 # Strict length limits for stored text (characters).
@@ -47,6 +50,9 @@ MAX_TITLE_LEN = 300
 MAX_UPLOADER_LEN = 200
 MAX_URL_LEN = 2048
 MAX_EXTRACTOR_LEN = 64
+MAX_GENRE_LEN = 64
+MAX_METADATA_LIST_ITEMS = 30
+MAX_METADATA_LIST_ITEM_LEN = 64
 
 # Control characters (including NUL) and bidi-control characters to strip.
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u200e\u200f\u202a-\u202e\u2066-\u2069]")
@@ -81,6 +87,29 @@ def sanitize_text(value: str, max_len: int) -> str:
     return value[:max_len]
 
 
+def _sanitize_text_list(value: object) -> list[str]:
+    """Sanitize a small list of short strings, keeping list shape."""
+    if isinstance(value, (list, tuple)):
+        items = list(value)
+    elif isinstance(value, str):
+        items = [value]
+    else:
+        return []
+    clean: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        if not isinstance(item, str):
+            continue
+        text = sanitize_text(item, MAX_METADATA_LIST_ITEM_LEN)
+        if not text or text in seen:
+            continue
+        seen.add(text)
+        clean.append(text)
+        if len(clean) >= MAX_METADATA_LIST_ITEMS:
+            break
+    return clean
+
+
 def sanitize_metadata(raw: dict) -> dict:
     """Whitelist and sanitize yt-dlp metadata into a safe, JSON-serializable dict.
 
@@ -92,6 +121,12 @@ def sanitize_metadata(raw: dict) -> dict:
     ``video_id``. A valid 11-character ``id`` is normalized to ``video_id`` so
     the stored metadata keeps the canonical external identifier. An explicit
     ``video_id`` wins; an invalid ``id`` is dropped.
+
+    ``genre`` is one short text field. ``tags`` and ``categories`` are lists:
+    a real list is kept as a list (never stringified), a bare string becomes
+    a one-item list. Items use the same Unicode/control sanitizing as other
+    text, capped at 30 items of 64 characters, with empty items and exact
+    duplicates removed. Existing tracks are not backfilled.
     """
     clean: dict = {}
     for field in ALLOWED_METADATA_FIELDS:
@@ -110,6 +145,10 @@ def sanitize_metadata(raw: dict) -> dict:
             clean[field] = sanitize_text(str(value), MAX_URL_LEN)
         elif field == "video_id":
             clean[field] = sanitize_text(str(value), 64)
+        elif field == "genre":
+            clean[field] = sanitize_text(str(value), MAX_GENRE_LEN)
+        elif field in {"tags", "categories"}:
+            clean[field] = _sanitize_text_list(value)
         elif field == "duration":
             try:
                 duration = float(value)

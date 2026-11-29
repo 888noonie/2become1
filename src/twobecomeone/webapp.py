@@ -390,15 +390,40 @@ def create_app(data_dir: str | Path | None = None, *, bind_host: str | None = No
         status: Literal["active", "trash", "all"] = "active",
         sort: Literal["name", "created", "bpm", "duration"] = "created",
         source: Literal["upload", "local", "youtube"] | None = Query(default=None),
+        bpm_min: float | None = Query(default=None),
+        bpm_max: float | None = Query(default=None),
+        tempo_family: bool = Query(default=False),
+        key: str | None = Query(default=None),
+        key_match: Literal["exact", "compatible"] = "exact",
+        role: Literal["vocals", "drums", "bass", "other"] | None = Query(default=None),
+        stems: Literal["demucs", "imported", "any"] | None = Query(default=None),
+        genre: str | None = Query(default=None),
     ):
         return service.list_tracks_page(
             limit=limit, offset=offset, query=q, status=status, sort=sort,
-            source=source,
+            source=source, bpm_min=bpm_min, bpm_max=bpm_max,
+            tempo_family=tempo_family, key=key, key_match=key_match,
+            role=role, stems=stems, genre=genre,
+        )
+
+    @app.get("/api/match")
+    def match_tracks(
+        track: str = Query(min_length=1),
+        role: Literal["vocals", "drums", "bass", "other"] | None = Query(default=None),
+        limit: int = Query(default=10, ge=1, le=50),
+        tempo_family: bool = Query(default=True),
+    ):
+        return service.match_tracks(
+            track_id=track, role=role, limit=limit, tempo_family=tempo_family,
         )
 
     @app.get("/api/tracks/{track_id}")
     def get_track(track_id: str):
         return service.get_track(track_id)
+
+    @app.get("/api/tracks/{track_id}/compat/{other_id}")
+    def track_compatibility(track_id: str, other_id: str):
+        return service.track_compatibility(track_id, other_id)
 
     @app.patch("/api/tracks/{track_id}")
     def patch_track(track_id: str, body: TrackPatchBody):
@@ -444,11 +469,21 @@ def create_app(data_dir: str | Path | None = None, *, bind_host: str | None = No
         status: Literal["active", "trash", "all"] = "active",
         sort: Literal["name", "created", "bpm", "duration"] = "created",
         source: Literal["upload", "local", "youtube"] | None = Query(default=None),
+        bpm_min: float | None = Query(default=None),
+        bpm_max: float | None = Query(default=None),
+        tempo_family: bool = Query(default=False),
+        key: str | None = Query(default=None),
+        key_match: Literal["exact", "compatible"] = "exact",
+        role: Literal["vocals", "drums", "bass", "other"] | None = Query(default=None),
+        stems: Literal["demucs", "imported", "any"] | None = Query(default=None),
+        genre: str | None = Query(default=None),
     ):
         """Read-only Library projection for the Crate; no audio or paths."""
         return service.list_crate_page(
             limit=limit, offset=offset, query=q, status=status, sort=sort,
-            source=source,
+            source=source, bpm_min=bpm_min, bpm_max=bpm_max,
+            tempo_family=tempo_family, key=key, key_match=key_match,
+            role=role, stems=stems, genre=genre,
         )
 
     # ------------------------------------------------------------------

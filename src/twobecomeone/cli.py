@@ -112,6 +112,30 @@ def cmd_import(args) -> int:
     return 0
 
 
+def cmd_rekey(args) -> int:
+    """Recompute stored key labels for the whole Studio library."""
+    from .rekey import rekey
+
+    rows = rekey(args.data_dir, dry_run=args.dry_run)
+    if args.json:
+        print(json.dumps(rows, indent=2))
+    else:
+        for row in rows:
+            before, after = row["before"], row["after"]
+            if "error" in row:
+                print(f"error {row['name']}: {row['error']}")
+                continue
+            note = " (override kept)" if row["overridden"] else ""
+            print(f"{row['name']}: {before['tonic']} {before['mode']} -> "
+                  f"{after['tonic']} {after['mode']} "
+                  f"(conf {before['confidence']} -> {after['confidence']}){note}")
+        if args.dry_run:
+            print("dry run — nothing written")
+        else:
+            print(f"updated {sum(1 for row in rows if 'error' not in row)} track(s)")
+    return 1 if any("error" in row for row in rows) else 0
+
+
 def _require_allow_network(host: str, *, allow_network: bool) -> None:
     """Refuse a non-loopback bind unless ``--allow-network`` was passed.
 
@@ -280,6 +304,14 @@ def main(argv=None) -> int:
                    help="media/project storage (default: ~/.local/share/2become1)")
     i.add_argument("--json", action="store_true")
     i.set_defaults(func=cmd_import)
+
+    r = sub.add_parser("rekey", help="recompute stored key labels for the Studio library")
+    r.add_argument("--data-dir", default=None,
+                   help="media/project storage (default: ~/.local/share/2become1)")
+    r.add_argument("--dry-run", action="store_true",
+                   help="report the new keys without writing them")
+    r.add_argument("--json", action="store_true")
+    r.set_defaults(func=cmd_rekey)
 
     w = sub.add_parser("web", help="launch the local 2become1 Studio")
     w.add_argument("--host", default="127.0.0.1",

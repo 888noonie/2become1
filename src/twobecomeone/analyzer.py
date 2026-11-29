@@ -181,6 +181,14 @@ def detect_bpm(x: np.ndarray, sr: int, lo: float = 60.0, hi: float = 200.0) -> f
 
 # ---------------------------------------------------------------------------
 # Key detection via chromagram + Krumhansl-Kessler profile correlation
+#
+# The old implementation reused the 46 ms BPM frames (~21.7 Hz per FFT bin).
+# Below ~400 Hz a bin is wider than a semitone, so every low bin rounded onto a
+# fixed pitch class: 43 Hz -> F, 65 -> C, 87 -> F, 109 -> A, 130 -> C, 152 ->
+# D#, 174 -> F. Kick drums and bass roots therefore always painted an F major
+# triad, and linear magnitudes let loud transients dominate the average. Key
+# detection now runs on its own, much finer spectrogram (about 2 Hz per bin
+# over C2..C7) and each frame's chroma is normalised before averaging.
 # ---------------------------------------------------------------------------
 
 KK_MAJOR = np.array([6.35, 2.23, 3.48, 2.33, 4.38, 4.09,
@@ -190,22 +198,102 @@ KK_MINOR = np.array([6.33, 2.68, 3.52, 5.38, 2.60, 3.53,
 
 _NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
 
+# Dedicated key-analysis resolution. A 0.5 s frame at any of these rates gives
+# 2 Hz per bin, narrower than the 3.9 Hz semitone at C2. 11025 Hz keeps the
+# FFTs small while covering the whole harmony range.
+KEY_ANALYSIS_SR = 11025
+KEY_FMIN_HZ = 65.0        # C2, the lowest bass root worth weighing
+KEY_FMAX_HZ = 2100.0      # ~C7; higher partials add little key information
+KEY_WIN_SECONDS = 0.5
+KEY_HOP_SECONDS = 0.092
+KEY_BLOCK_SAMPLES = 1 << 18   # ~24 s at 11025, bounds memory per block
+KEY_DECIMATE_TAPS = 129
+
+
+def _pitch_class_weights(freqs: np.ndarray, fmin: float, fmax: float) -> np.ndarray:
+    """Return a (bins x 12) matrix spreading each bin over its neighbouring notes.
+
+    A bin is given triangular weight between the two nearest semitone centres:
+    a bin exactly on a note goes wholly to that note, a bin halfway between two
+    notes splits its energy evenly. This keeps total energy and avoids the
+    quantisation error of hard rounding whenever a bin is not centred on a
+    note (which, with any frequency not exactly on the equal-tempered grid, is
+    most of them). The bins here are narrower than a semitone, so the spread is
+    leakage correction rather than aliasing.
+    """
+    weights = np.zeros((len(freqs), 12))
+    valid = (freqs >= fmin) & (freqs <= fmax)
+    idx = np.nonzero(valid)[0]
+    if len(idx) == 0:
+        return weights
+    midi = 69.0 + 12.0 * np.log2(freqs[idx] / 440.0)
+    lower = np.floor(midi).astype(np.int64)
+    frac = midi - lower
+    weights[idx, lower % 12] += 1.0 - frac
+    weights[idx, (lower + 1) % 12] += frac
+    return weights
+
 
 def _chromagram(spec, sr: int, fmin: float = 32.7) -> np.ndarray:
-    """Map an FFT spectrogram to a 12-bin pitch-class chroma (time x 12)."""
+    """Map a coarse FFT spectrogram to a 12-bin chroma (time x 12).
+
+    Kept for the shared framing/resource test and any legacy caller. Key
+    detection deliberately does NOT use it: these frames are 46 ms wide, whose
+    low bins are wider than a semitone and collapse onto fixed pitch classes.
+    """
     n_bins = spec.shape[1]
     win = 2 * (n_bins - 1)
     freqs = np.fft.rfftfreq(win, 1.0 / sr)
-    chroma = np.zeros((spec.shape[0], 12))
-    valid = (freqs >= fmin) & (freqs < sr / 2 - 1)
-    idx = np.nonzero(valid)[0]
-    for fi in idx:
-        if freqs[fi] <= 0:
-            continue
-        midi = 69 + 12 * np.log2(freqs[fi] / 440.0)
-        pc = int(round(midi)) % 12
-        chroma[:, pc] += spec[:, fi]
-    return chroma
+    weights = _pitch_class_weights(freqs, fmin, sr / 2.0 - 1.0)
+    return spec @ weights
+
+
+def _key_blocks(x: np.ndarray, sr: int):
+    """Yield (block, block_sr) decimated toward KEY_ANALYSIS_SR, in blocks.
+
+    The low-pass filter state carries across blocks, so decimation is
+    equivalent to filtering the whole signal once, without a full-length copy.
+    """
+    factor = int(round(sr / KEY_ANALYSIS_SR))
+    if factor < 2:
+        step = KEY_BLOCK_SAMPLES
+        for start in range(0, len(x), step):
+            yield x[start:start + step], sr
+        return
+    from scipy import signal as _signal
+
+    block_sr = sr / factor
+    taps = _signal.firwin(KEY_DECIMATE_TAPS, 0.45 * block_sr, fs=sr)
+    state = np.zeros(len(taps) - 1)
+    step = KEY_BLOCK_SAMPLES * factor
+    for start in range(0, len(x), step):
+        chunk, state = _signal.lfilter(taps, 1.0, x[start:start + step], zi=state)
+        yield chunk[::factor], block_sr
+
+
+def _key_spectra(x: np.ndarray, sr: int):
+    """Yield (magnitude spectra, sample rate) for key analysis.
+
+    Frames are windowed and stepped globally in hop increments, so a frame that
+    spans two decode blocks is still analysed as one frame.
+    """
+    frame_sr = None
+    win = hop = 0
+    buffer = np.zeros(0)
+    window = None
+    for chunk, chunk_sr in _key_blocks(x, sr):
+        if frame_sr is None:
+            frame_sr = chunk_sr
+            win = max(2, int(round(frame_sr * KEY_WIN_SECONDS)))
+            hop = max(1, int(round(frame_sr * KEY_HOP_SECONDS)))
+            window = np.hanning(win)
+        buffer = np.concatenate((buffer, chunk))
+        starts = np.arange(0, len(buffer) - win + 1, hop)
+        if len(starts):
+            segments = buffer[starts[:, None] + np.arange(win)[None, :]] * window
+            yield np.abs(np.fft.rfft(segments, axis=1)), frame_sr
+            # Drop everything before the next frame start; buffer stays small.
+            buffer = buffer[int(starts[-1]) + hop:]
 
 
 def _correlate_kk(chroma_mean: np.ndarray) -> list[tuple[int, bool, float]]:
@@ -215,26 +303,42 @@ def _correlate_kk(chroma_mean: np.ndarray) -> list[tuple[int, bool, float]]:
             prof = KK_MAJOR if is_major else KK_MINOR
             rotated = np.roll(prof, pc_root)
             corr = np.corrcoef(chroma_mean, rotated)[0, 1]
-            scores.append((pc_root, is_major, corr))
+            scores.append((pc_root, is_major, float(corr) if np.isfinite(corr) else 0.0))
     return sorted(scores, key=lambda s: -s[2])
 
 
 def detect_key(x: np.ndarray, sr: int) -> dict:
+    """Detect tonic + mode from harmonic content, robust to kick/bass energy."""
+    x = np.asarray(x, dtype=np.float64)
+    if x.ndim > 1:
+        x = x.mean(axis=1)
     chroma_sum = np.zeros(12)
     frame_count = 0
-    for spec, _ in _spectral_blocks(x, sr):
-        chroma_sum += _chromagram(spec, sr).sum(axis=0)
-        frame_count += len(spec)
-    chroma_mean = chroma_sum / frame_count
-    denom = chroma_mean.sum() + 1e-8
-    if denom <= 1e-8:
+    for spec, frame_sr in _key_spectra(x, sr):
+        weights = _pitch_class_weights(
+            np.fft.rfftfreq(2 * (spec.shape[1] - 1), 1.0 / frame_sr),
+            KEY_FMIN_HZ, KEY_FMAX_HZ,
+        )
+        chroma = np.log1p(spec) @ weights          # compress loud peaks
+        norms = chroma.sum(axis=1)
+        keep = norms > 1e-12
+        if not np.any(keep):
+            continue
+        # Normalise every frame before averaging: a loud kick or hit contributes
+        # one frame's worth, never a magnitude-weighted majority.
+        chroma_sum += (chroma[keep] / norms[keep, None]).sum(axis=0)
+        frame_count += int(keep.sum())
+    if frame_count == 0 or chroma_sum.sum() <= 1e-12:
         raise UserError("audio is too quiet or lacks harmonic content to detect key")
-    chroma_mean = chroma_mean / denom
+    chroma_mean = chroma_sum / frame_count
+    chroma_mean = chroma_mean / chroma_mean.sum()
     ranked = _correlate_kk(chroma_mean)
     pc, is_major, corr = ranked[0]
+    margin = ranked[0][2] - ranked[1][2]
     tonic = _NOTE_NAMES[pc]
     return {"tonic": tonic, "mode": "major" if is_major else "minor",
-            "confidence": round(float(corr), 3), "all": ranked[:3]}
+            "confidence": round(float(corr), 3), "margin": round(float(margin), 3),
+            "all": ranked[:3]}
 
 
 @dataclass

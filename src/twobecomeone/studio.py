@@ -27,7 +27,7 @@ from dataclasses import asdict, dataclass, field, fields as dataclass_fields
 from pathlib import Path
 from typing import Any, BinaryIO
 
-from . import __version__, analyzer, assembler, beatgrid, ghost_assets, media, migrations, projects, separator, sources, stem_crate, stem_crate_truth, stem_stack
+from . import __version__, analyzer, assembler, beatgrid, ghost_assets, matching, media, migrations, projects, separator, sources, stem_crate, stem_crate_truth, stem_stack
 from .action_store import ActionStore
 from .common import (
     MAX_MEDIA_BYTES,
@@ -899,6 +899,221 @@ class StudioService:
             ))
         return matches
 
+    # ------------------------------------------------------------------
+    # Stem-aware library filters (BPM, key, role, stems, genre)
+    #
+    # Every filter is answered from stored facts and re-validated files. A
+    # role filter only accepts a *complete* demucs or imported four-role set;
+    # an ffmpeg center/sides set is never described as vocals. Genre reads the
+    # sanitized metadata fields written by future imports; there is no
+    # backfill. The resulting id set is applied before pagination so ``total``
+    # counts filtered tracks.
+    # ------------------------------------------------------------------
+
+    _FILTER_ROLES = frozenset(projects.DEMUCS_VARIANTS)
+    _FILTER_STEM_METHODS = frozenset({"demucs", "imported"})
+
+    @staticmethod
+    def _metadata_dict(value: Any) -> dict[str, Any]:
+        """Parse a stored metadata blob; anything malformed is empty."""
+        if not value:
+            return {}
+        try:
+            parsed = json.loads(value) if isinstance(value, str) else value
+        except (TypeError, ValueError):
+            return {}
+        return parsed if isinstance(parsed, dict) else {}
+
+    def _validated_quad_sets(
+        self, conn: sqlite3.Connection
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Map track id to complete, file-validated four-role stem sets.
+
+        Only ``demucs`` and ``imported`` sets can be a complete quad; an
+        ffmpeg center/sides set never appears. Entries are ordered
+        imported-first then newest-first, matching ``list_stems``. A set with
+        a missing, malformed or escaping path is not complete.
+        """
+        rows = conn.execute(
+            "SELECT id, track_id, method, paths_json, created_at FROM stem_sets"
+            " WHERE status = 'complete' AND method IN ('demucs', 'imported')"
+            " ORDER BY CASE method WHEN 'imported' THEN 0 ELSE 1 END,"
+            " created_at DESC, id DESC"
+        ).fetchall()
+        result: dict[str, list[dict[str, Any]]] = {}
+        for row in rows:
+            paths = self._read_stem_paths(row)
+            roles: dict[str, str] = {}
+            for role in projects.DEMUCS_VARIANTS:
+                rel = paths.get(role)
+                if not isinstance(rel, str):
+                    roles = {}
+                    break
+                if self._validated_stem_path(rel, role) is None:
+                    roles = {}
+                    break
+                roles[role] = row["id"]
+            if not roles:
+                continue
+            result.setdefault(row["track_id"], []).append({
+                "stem_set_id": row["id"],
+                "method": row["method"],
+                "roles": roles,
+            })
+        return result
+
+    @staticmethod
+    def _genre_text(metadata: dict[str, Any]) -> list[str]:
+        """The searchable genre vocabulary of one metadata blob."""
+        values: list[str] = []
+        genre = metadata.get("genre")
+        if isinstance(genre, str):
+            values.append(genre)
+        for field in ("tags", "categories"):
+            items = metadata.get(field)
+            if isinstance(items, list):
+                values.extend(item for item in items if isinstance(item, str))
+            elif isinstance(items, str):
+                values.append(items)
+        return values
+
+    def _matching_filter_ids(
+        self,
+        *,
+        bpm_min: float | None,
+        bpm_max: float | None,
+        tempo_family: bool,
+        key: str | None,
+        key_match: str,
+        role: str | None,
+        stems: str | None,
+        genre: str | None,
+    ) -> set[str] | None:
+        """Return the ids allowed by the new filters, or None when unused.
+
+        Validation uses the Library's existing ``UserError`` style. The
+        effective BPM/key are the override columns when set, otherwise the
+        detected values, exactly like ``_track_dict``.
+        """
+        for name, value in (("bpm_min", bpm_min), ("bpm_max", bpm_max)):
+            if value is None:
+                continue
+            try:
+                number = float(value)
+            except (TypeError, ValueError):
+                raise UserError(f"{name} must be a number")
+            if not math.isfinite(number) or not 20 <= number <= 300:
+                raise UserError(f"{name} must be between 20 and 300")
+            if name == "bpm_min":
+                bpm_min = number
+            else:
+                bpm_max = number
+        if key_match not in {"exact", "compatible"}:
+            raise UserError(f"unknown key_match: {key_match}")
+        if role is not None and role not in self._FILTER_ROLES:
+            raise UserError(f"unknown role: {role}")
+        if stems is not None and stems not in self._FILTER_STEM_METHODS | {"any"}:
+            raise UserError(f"unknown stems filter: {stems}")
+
+        wanted_key: tuple[str, str] | None = None
+        if key is not None and key.strip():
+            try:
+                wanted_key = matching.parse_key(key)
+            except ValueError:
+                raise UserError(f"invalid key: {key}")
+
+        needle = (genre or "").strip().casefold()
+        active = any((
+            bpm_min is not None,
+            bpm_max is not None,
+            bool(tempo_family),
+            wanted_key is not None,
+            role is not None,
+            stems is not None,
+            bool(needle),
+        ))
+        if not active:
+            return None
+
+        with self._connect() as conn:
+            quads = (
+                self._validated_quad_sets(conn)
+                if role is not None or stems is not None
+                else {}
+            )
+            rows = conn.execute(
+                "SELECT id,"
+                " COALESCE(bpm_override, bpm) AS effective_bpm,"
+                " COALESCE(tonic_override, tonic) AS effective_tonic,"
+                " COALESCE(mode_override, mode) AS effective_mode,"
+                " metadata_json"
+                " FROM tracks"
+            ).fetchall()
+
+        allowed: set[str] = set()
+        families = (1.0, 2.0, 0.5) if tempo_family else (1.0,)
+        for row in rows:
+            if bpm_min is not None or bpm_max is not None:
+                bpm_ok = False
+                for family in families:
+                    value = float(row["effective_bpm"]) * family
+                    if bpm_min is not None and value < bpm_min:
+                        continue
+                    if bpm_max is not None and value > bpm_max:
+                        continue
+                    bpm_ok = True
+                    break
+                if not bpm_ok:
+                    continue
+
+            if wanted_key is not None:
+                try:
+                    stored_key = matching.parse_key(
+                        f"{row['effective_tonic']} {row['effective_mode']}"
+                    )
+                    key_ok = matching.keys_match(stored_key, wanted_key, key_match)
+                except ValueError:
+                    key_ok = False
+                if not key_ok:
+                    continue
+
+            if role is not None or stems is not None:
+                sets = quads.get(row["id"], [])
+                if stems in self._FILTER_STEM_METHODS:
+                    sets = [item for item in sets if item["method"] == stems]
+                if not sets:
+                    continue
+                # Every retained entry is a complete four-role set, so the
+                # requested role is present by construction.
+                if role is not None and not any(role in item["roles"] for item in sets):
+                    continue
+
+            if needle:
+                metadata = self._metadata_dict(row["metadata_json"])
+                if not any(
+                    needle in value.casefold()
+                    for value in self._genre_text(metadata)
+                ):
+                    continue
+
+            allowed.add(row["id"])
+        return allowed
+
+    def _ids_predicate(self, ids: set[str] | None) -> tuple[list[str], list[Any]]:
+        """SQL ``id IN (...)`` predicate for an allowed-id set, batched."""
+        if ids is None:
+            return [], []
+        if not ids:
+            return ["0"], []
+        clauses: list[str] = []
+        params: list[Any] = []
+        for batch in self._id_batches(sorted(ids)):
+            clauses.append(
+                f"id IN ({', '.join('?' for _ in batch)})"
+            )
+            params.extend(batch)
+        return ["(" + " OR ".join(clauses) + ")"], params
+
     def list_tracks_page(
         self,
         *,
@@ -908,6 +1123,14 @@ class StudioService:
         status: str = "active",
         sort: str = "created",
         source: str | None = None,
+        bpm_min: float | None = None,
+        bpm_max: float | None = None,
+        tempo_family: bool = False,
+        key: str | None = None,
+        key_match: str = "exact",
+        role: str | None = None,
+        stems: str | None = None,
+        genre: str | None = None,
     ) -> dict:
         """Paginated, searchable, filterable library listing.
 
@@ -927,6 +1150,14 @@ class StudioService:
         ``total`` and pagination count **tracks**, so a track with several
         matching stems is one result and cannot inflate the count. A query
         with no stem matches keeps the original response shape exactly.
+
+        Optional analysis filters (all applied before pagination):
+        ``bpm_min``/``bpm_max`` bound the effective BPM, ``tempo_family``
+        also accepts half/double time, ``key``/``key_match`` filter the
+        effective key (exact or Camelot-compatible), ``role`` requires a
+        complete demucs/imported four-role set containing that role,
+        ``stems`` requires a complete set of that method, and ``genre`` is a
+        case-insensitive substring over metadata genre/tags/categories.
         """
         limit = max(1, min(100, limit))
         offset = max(0, offset)
@@ -937,7 +1168,20 @@ class StudioService:
         if source is not None and source not in {"upload", "local", "youtube"}:
             raise UserError(f"unknown source: {source}")
 
+        allowed_ids = self._matching_filter_ids(
+            bpm_min=bpm_min,
+            bpm_max=bpm_max,
+            tempo_family=tempo_family,
+            key=key,
+            key_match=key_match,
+            role=role,
+            stems=stems,
+            genre=genre,
+        )
         where, params = self._library_filters(status, source)
+        filter_where, filter_params = self._ids_predicate(allowed_ids)
+        where.extend(filter_where)
+        params.extend(filter_params)
         order_col = self._SORT_COLUMNS[sort]
 
         stem_matches: dict[str, list[dict[str, Any]]] = {}
@@ -946,6 +1190,12 @@ class StudioService:
                 stem_matches = self._stem_search_matches(
                     conn, query, status=status, source=source,
                 )
+            if allowed_ids is not None:
+                stem_matches = {
+                    track_id: entries
+                    for track_id, entries in stem_matches.items()
+                    if track_id in allowed_ids
+                }
 
         if not stem_matches:
             # No validated stem matches: keep the original one-query path.
@@ -1042,6 +1292,104 @@ class StudioService:
             "limit": limit,
             "offset": offset,
         }
+
+    # ------------------------------------------------------------------
+    # Compatibility matching for the AI DJ / Producer.
+    #
+    # The score and its reasons come from ``matching.compatibility``; this
+    # layer only chooses the candidate pool, applies the role rule, and ranks.
+    # Nothing plays and nothing is written.
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _matching_payload(track: dict[str, Any]) -> dict[str, Any]:
+        """The flat facts ``matching.compatibility`` needs from a track."""
+        key = track.get("key") or {}
+        return {
+            "bpm": track.get("bpm"),
+            "tonic": key.get("tonic"),
+            "mode": key.get("mode"),
+            "confidence": key.get("confidence"),
+        }
+
+    def match_tracks(
+        self,
+        *,
+        track_id: str,
+        role: str | None = None,
+        limit: int = 10,
+        tempo_family: bool = True,
+    ) -> dict[str, Any]:
+        """Rank active tracks against one target for a DJ/Producer hand-off.
+
+        Candidates are every active track except the target. When ``role`` is
+        given, only tracks with a complete demucs/imported four-role set
+        appear. ``tempo_family=False`` drops candidates whose least-stretch
+        family is half or double time. Items are ordered by score descending,
+        then by track id, and cut to ``limit`` (1..50).
+        """
+        limit = max(1, min(50, limit))
+        if role is not None and role not in self._FILTER_ROLES:
+            raise UserError(f"unknown role: {role}")
+        target = self.get_track(track_id)  # 404 for an unknown track
+
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM tracks WHERE deleted_at IS NULL AND id != ?",
+                (track_id,),
+            ).fetchall()
+            quads = self._validated_quad_sets(conn)
+
+        target_payload = self._matching_payload(target)
+        target_key = dict(target.get("key") or {})
+        try:
+            target_camelot = matching.camelot(
+                str(target_key.get("tonic")), str(target_key.get("mode"))
+            )
+        except ValueError:
+            target_camelot = None
+
+        items: list[dict[str, Any]] = []
+        for row in rows:
+            candidate = self._track_dict(row)
+            sets = quads.get(candidate["id"], [])
+            if role is not None and not any(
+                role in entry["roles"] for entry in sets
+            ):
+                continue
+            stems = dict(sets[0]["roles"]) if sets else {}
+            result = matching.compatibility(
+                target_payload, self._matching_payload(candidate),
+            )
+            if not tempo_family and result["tempo"]["family"] != 1.0:
+                continue
+            items.append({
+                "track_id": candidate["id"],
+                "name": candidate["name"],
+                "bpm": candidate["bpm"],
+                "key": dict(candidate.get("key") or {}),
+                "compatibility": result,
+                "stems": stems,
+            })
+
+        items.sort(key=lambda item: (-item["compatibility"]["score"], item["track_id"]))
+        return {
+            "target": {
+                "track_id": target["id"],
+                "name": target["name"],
+                "bpm": target["bpm"],
+                "key": target_key,
+                "camelot": target_camelot,
+            },
+            "items": items[:limit],
+        }
+
+    def track_compatibility(self, track_id: str, other_id: str) -> dict[str, Any]:
+        """The compatibility dict for two existing tracks (404 if unknown)."""
+        return matching.compatibility(
+            self._matching_payload(self.get_track(track_id)),
+            self._matching_payload(self.get_track(other_id)),
+        )
 
     # ------------------------------------------------------------------
     # Crate catalogue: a read-only projection of the existing Library.
@@ -1465,6 +1813,14 @@ class StudioService:
         status: str = "active",
         sort: str = "created",
         source: str | None = None,
+        bpm_min: float | None = None,
+        bpm_max: float | None = None,
+        tempo_family: bool = False,
+        key: str | None = None,
+        key_match: str = "exact",
+        role: str | None = None,
+        stems: str | None = None,
+        genre: str | None = None,
     ) -> dict:
         """Return one bounded Crate page over the existing Library.
 
@@ -1494,7 +1850,9 @@ class StudioService:
         """
         page = self.list_tracks_page(
             limit=limit, offset=offset, query=query, status=status,
-            sort=sort, source=source,
+            sort=sort, source=source, bpm_min=bpm_min, bpm_max=bpm_max,
+            tempo_family=tempo_family, key=key, key_match=key_match,
+            role=role, stems=stems, genre=genre,
         )
         tracks = page["items"]
         if not tracks:
