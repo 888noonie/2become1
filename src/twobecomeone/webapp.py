@@ -27,7 +27,7 @@ from .common import NotFoundError, UserError
 from .contracts import TERMINAL_JOB_STATES
 from .http_safety import RequestSafetyMiddleware
 from .arrangements import ArrangementStore
-from . import listening, producer_brain
+from . import listening, producer_agent, producer_brain
 from .chorus_fit import rank_fit
 from .studio import RenderOptions, StudioService
 
@@ -743,6 +743,22 @@ def create_app(data_dir: str | Path | None = None, *, bind_host: str | None = No
         except producer_brain.ProducerUnavailable as exc:
             err = UserError(str(exc), code=exc.code)
             err.status = 503 if exc.code == "PRODUCER_MODEL_UNAVAILABLE" else 422
+            raise err from exc
+
+    @app.post("/api/producer/agent")
+    def producer_agent_run(body: ConverseBody):
+        """The Selector: read-only tools, then at most three kinds of action.
+
+        The server never edits a project. Actions are validated here and the
+        browser carries them out through the musician's own paths.
+        """
+        try:
+            return producer_agent.run(body.message, body.project, body.history, service=service)
+        except producer_brain.ProducerUnavailable as exc:
+            err = UserError(str(exc), code=exc.code)
+            err.status = 503 if exc.code == "PRODUCER_MODEL_UNAVAILABLE" else (
+                400 if exc.code == "PRODUCER_EMPTY" else 422
+            )
             raise err from exc
 
     @app.get("/api/projects")

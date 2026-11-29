@@ -1936,45 +1936,68 @@ export function mountArrangementPanel(opts) {
     row.go.addEventListener('click', () => { void bringIn(group); });
   }
 
-  async function bringIn(group) {
+  /**
+   * The one Bring in path. The buttons and the Producer's Selector both come
+   * here: one undoable importGroup. Returns {ok, reason?, title?}; it also
+   * announces, so a caller need not repeat the words.
+   * @param {'A'|'B'} group
+   * @param {{trackId: string, startSec?: number, seconds?: 30|60|90|'full'}} args
+   */
+  async function importTrack(group, { trackId, startSec = 0, seconds = 60 } = {}) {
+    const fail = (code, reason, kind = 'notice') => { session.say(kind, code, reason); return { ok: false, reason }; };
+    let track = ui.tracks.find((t) => t.id === trackId);
+    if (!track && trackId) {
+      try { track = await fetchJson(`/api/tracks/${encodeURIComponent(trackId)}`); } catch { track = null; }
+      if (track && !track.id) track = { ...track, id: trackId };
+    }
+    if (!track) return fail('CHOOSE_TRACK', `Choose a track for ${group} first.`);
     const row = importRows[group];
-    const track = ui.tracks.find((t) => t.id === row.select.value);
-    if (!track) { session.say('notice', 'CHOOSE_TRACK', `Choose a track for ${group} first.`); return; }
     row.go.disabled = true;
     row.go.textContent = 'Decoding…';
+    const name = track.name || track.display_name || track.id;
     try {
       const stems = await opts.listStems(track.id);
       const quad = completeQuad(stems?.variants);
       if (!quad) {
-        session.say('notice', 'NO_STEMS', `${track.name} has no complete vocals/drums/bass/other set yet. Separate it on the Performance desk (Add / Process Track), then bring it in.`);
-        return;
+        return fail('NO_STEMS', `${name} has no complete vocals/drums/bass/other set yet. Separate it on the Performance desk (Add / Process Track), then bring it in.`);
       }
-      const choice = row.section.value;
-      const startSec = Math.max(0, Math.min(3600, Number(row.start.value) || 0));
-      const section = choice === 'full' ? 'full' : { startSec, seconds: Number(choice) };
+      const choice = seconds === 'full' ? 'full' : String(seconds);
+      const start = Math.max(0, Math.min(3600, Number(startSec) || 0));
+      const section = choice === 'full' ? 'full' : { startSec: start, seconds: Number(choice) };
       await session.importGroup(group, {
         trackId: track.id,
-        title: track.name || track.id,
+        title: name,
         bpm: Number(track.bpm) || null,
         section,
         stems: quad.map((v) => ({
           role: v.name,
-          url: choice === 'full' ? v.audio_url : withSection(v.audio_url, startSec, choice),
+          url: choice === 'full' ? v.audio_url : withSection(v.audio_url, start, choice),
           method: v.method, modelName: v.model_name, stemSetId: v.stem_set_id,
         })),
       });
       ui.selectedTrack = GROUP_BASE[group];
       ui.selectedClipId = null;
+      row.select.value = track.id;
       // Both banks are on the lanes: fold the import away so the lanes lead.
       const used = new Set(session.state.clips.map((c) => (c.trackIndex < 4 ? 'A' : 'B')));
       if (used.has('A') && used.has('B')) importBox.open = false;
       render();
+      return { ok: true, title: name };
     } catch (err) {
-      session.say('error', 'IMPORT_FAILED', `${group}: ${err.message}`);
+      return fail('IMPORT_FAILED', `${group}: ${err.message}`, 'error');
     } finally {
       row.go.disabled = false;
       row.go.textContent = `Bring in ${group}`;
     }
+  }
+
+  async function bringIn(group) {
+    const row = importRows[group];
+    await importTrack(group, {
+      trackId: row.select.value,
+      startSec: row.start.value,
+      seconds: row.section.value === 'full' ? 'full' : Number(row.section.value),
+    });
   }
 
   // ------------------------------------------------------------- place a stem
@@ -2279,7 +2302,7 @@ export function mountArrangementPanel(opts) {
   // through the same command path.
   // OPERATION THE LISTENING ROOM: the producer may also draw its idea on the
   // timeline (outlines of clips that are not playing yet).
-  producerHandle = opts.producer?.({ container: producerMount, session, onAnnounce, rerender: () => (ui.envDrag ? paintLiveEnvelope(ui.envDrag.trackIndex) : render()), selectedClipId: () => ui.selectedClipId }) ?? null;
+  producerHandle = opts.producer?.({ container: producerMount, session, onAnnounce, rerender: () => (ui.envDrag ? paintLiveEnvelope(ui.envDrag.trackIndex) : render()), selectedClipId: () => ui.selectedClipId, bringIn: (group, args) => importTrack(group, args) }) ?? null;
   const producerDispose = typeof producerHandle === 'function' ? producerHandle : producerHandle?.dispose ?? null;
   producerPreview = typeof producerHandle?.preview === 'function' ? producerHandle.preview : () => [];
   producerEnvelopes = typeof producerHandle?.envelopes === 'function' ? producerHandle.envelopes : () => [];

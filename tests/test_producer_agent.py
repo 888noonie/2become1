@@ -1,0 +1,526 @@
+"""OPERATION THE SELECTOR: the server half of the Producer that finds material.
+
+The library is real: WAVs under ``stems/``, a complete demucs quad, a complete
+imported quad, and one track with no stems at all, built the way
+``tests/test_matching.py`` builds its fixtures. The model is scripted round by
+round (the ``_Daemon`` pattern from ``tests/test_listening_room.py``), so the
+tool loop, the validations and the limits are tested without a network.
+
+One live test at the bottom talks to the real daemon and is skipped unless
+``TWOBECOMEONE_LIVE_AGENT=1``.
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import math
+import os
+import re
+import struct
+import uuid
+import wave
+from pathlib import Path
+
+import pytest
+
+from twobecomeone import listening, producer_agent, producer_brain
+from twobecomeone.studio import StudioService
+
+QUAD = ("vocals", "drums", "bass", "other")
+AGENT_ENV = {"TWOBECOMEONE_PRODUCER_AGENT": "1"}
+PROJECT = {"bpm": 128, "beatsPerBar": 4, "bars": 16, "mine": None,
+           "groups": {}, "lanes": [], "idea": None}
+
+
+@pytest.fixture(autouse=True)
+def no_demucs(monkeypatch):
+    # Constructing the service (and closing it) must not reach a Demucs model.
+    monkeypatch.setattr("twobecomeone.separator.demucs_available", lambda: False)
+
+
+# ---------------------------------------------------------------------------
+# fixtures (mirrors tests/test_matching.py)
+# ---------------------------------------------------------------------------
+
+def synth_track(path: Path, *, bpm: float, root: float, duration: float = 40.0) -> Path:
+    """A long enough recording for the section analysis (at least eight bars)."""
+    sr = 22050
+    beat = 60.0 / bpm
+    samples = bytearray()
+    for index in range(int(sr * duration)):
+        t = index / sr
+        chord = (
+            math.sin(2 * math.pi * root * t)
+            + 0.7 * math.sin(2 * math.pi * root * 1.25 * t)
+            + 0.6 * math.sin(2 * math.pi * root * 1.5 * t)
+        ) / 3
+        click = 0.45 * math.sin(2 * math.pi * 90 * t) if (t % beat) < 0.04 else 0
+        value = int(max(-1, min(1, chord + click)) * 22000)
+        samples += struct.pack("<hh", value, value)
+    with wave.open(str(path), "wb") as output:
+        output.setnchannels(2)
+        output.setsampwidth(2)
+        output.setframerate(sr)
+        output.writeframes(samples)
+    return path
+
+
+def _ingest(service: StudioService, path: Path, *, metadata: dict | None = None) -> dict:
+    with path.open("rb") as handle:
+        return service.ingest(handle, path.name, source_kind="local", metadata=metadata)
+
+
+def _write_stem(path: Path) -> Path:
+    frames = 2205
+    data = bytearray()
+    for index in range(frames):
+        value = int(0.1 * 32767 * math.sin(2 * math.pi * 440 * index / 22050))
+        data += struct.pack("<hh", value, value)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with wave.open(str(path), "wb") as output:
+        output.setnchannels(2)
+        output.setsampwidth(2)
+        output.setframerate(22050)
+        output.writeframes(data)
+    return path
+
+
+def _add_stem_set(service: StudioService, track: dict, method: str, names) -> str:
+    stem_set_id = uuid.uuid4().hex
+    base = service.stem_dir / stem_set_id
+    base.mkdir(parents=True, exist_ok=True)
+    paths = {}
+    for name in names:
+        _write_stem(base / f"{name}.wav")
+        paths[name] = f"stems/{stem_set_id}/{name}.wav"
+    model = {"demucs": "htdemucs@4.1.0", "imported": "owner-supplied"}.get(method, method)
+    device = {"demucs": "cuda", "imported": "user"}.get(method)
+    with service._connect() as conn:
+        conn.execute(
+            "INSERT INTO stem_sets (id, track_id, method, model, device, status,"
+            " paths_json, track_sha256, model_name, provenance_json, created_at)"
+            " VALUES (?, ?, ?, ?, ?, 'complete', ?, ?, ?, NULL, ?)",
+            (
+                stem_set_id, track["id"], method, model, device,
+                json.dumps(paths), service._track_content_hash(track["id"]),
+                model, 1_700_000_000.0,
+            ),
+        )
+    return stem_set_id
+
+
+def _slug(name: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", str(name).lower()).strip("-")
+
+
+@pytest.fixture(scope="module")
+def library(tmp_path_factory):
+    """alpha (128 A minor, demucs quad), beta (124 C major, imported quad),
+    delta (90 F# major, no stems). The two quads are analysed once, with no
+    transcription model, so a later request reuses the cache."""
+    root = tmp_path_factory.mktemp("selector")
+    service = StudioService(root / "data")
+    specs = (
+        ("alpha", 128.0, "A", "minor", 261.63, "Techno"),
+        ("beta", 124.0, "C", "major", 220.0, "House"),
+        ("delta", 90.0, "F#", "major", 174.61, None),
+    )
+    ids: dict[str, str] = {}
+    tracks: dict[str, dict] = {}
+    for name, bpm, tonic, mode, note, genre in specs:
+        metadata = {"genre": genre} if genre else None
+        track = _ingest(
+            service,
+            synth_track(service.temp_dir / f"{name}.wav", bpm=bpm, root=note),
+            metadata=metadata,
+        )
+        service.update_track(
+            track["id"], display_name=name.title(), bpm=bpm, tonic=tonic, mode=mode,
+        )
+        ids[name] = track["id"]
+        tracks[name] = track
+    _add_stem_set(service, tracks["alpha"], "demucs", QUAD)
+    _add_stem_set(service, tracks["beta"], "imported", QUAD)
+    with service._connect() as conn:
+        conn.execute("UPDATE tracks SET confidence = 0.9")
+
+    analysed = {
+        name: listening.for_track(service, ids[name], compute=True, env={})
+        for name in ("alpha", "beta")
+    }
+    alpha_first = analysed["alpha"]["sections"][0]
+    beta_first = analysed["beta"]["sections"][0]
+    assert alpha_first.get("name") and beta_first.get("name")
+    try:
+        yield {
+            "service": service,
+            "ids": ids,
+            "titles": {name: service.get_track(ids[name])["name"] for name in ids},
+            "analyses": analysed,
+            "alpha_slug": _slug(alpha_first["name"]),
+            "beta_slug": _slug(beta_first["name"]),
+            "alpha_section": f"B:{alpha_first['id']}",
+            "beta_section": f"B:{beta_first['id']}",
+        }
+    finally:
+        service.close()
+
+
+# ---------------------------------------------------------------------------
+# a scripted daemon
+# ---------------------------------------------------------------------------
+
+class FakeDaemon:
+    """An Ollama /api/chat that records requests and answers from a queue."""
+
+    def __init__(self, *answers: dict):
+        self.answers = list(answers)
+        self.requests: list[dict] = []
+
+    def __call__(self, request, timeout=None):
+        self.requests.append(json.loads(request.data.decode()))
+        answer = self.answers.pop(0) if self.answers else {"content": "Done."}
+        return io.BytesIO(json.dumps({"message": answer}).encode())
+
+
+def tool(name: str, **arguments) -> dict:
+    return {"function": {"name": name, "arguments": arguments}}
+
+
+def calls(*items: dict) -> dict:
+    return {"tool_calls": list(items)}
+
+
+def says(content: str) -> dict:
+    return {"content": content}
+
+
+def _run(library, daemon, message="bring something in", project=None, env=None):
+    return producer_agent.run(
+        message, dict(project or PROJECT), [], service=library["service"],
+        opener=daemon, env=dict(env if env is not None else AGENT_ENV),
+    )
+
+
+# ---------------------------------------------------------------------------
+# the loop
+# ---------------------------------------------------------------------------
+
+def test_search_then_bring_in_then_propose_then_reply(library):
+    alpha = library["ids"]["alpha"]
+    daemon = FakeDaemon(
+        calls(tool("search_library", role="vocals", bpm_min=120, bpm_max=130)),
+        calls(tool("bring_in", group="B", track_id=alpha, why="128 against 128, same key")),
+        calls(tool("track_sections", track_id=alpha)),
+        calls(tool("propose", action="propose", asks=["choose_part", "place_or_move"],
+                   song="B", stem="vocals",
+                   section=f"B:{library['alpha_slug']}", bar=9)),
+        says("I brought Alpha in as B and put its opening vocal at bar 9."),
+    )
+    out = _run(library, daemon, "find me vocals around 128 and bring them in as B")
+
+    assert [step["tool"] for step in out["steps"]] == [
+        "search_library", "bring_in", "track_sections", "propose",
+    ]
+    assert all(step["ok"] for step in out["steps"]), out["steps"]
+    assert out["steps"][0]["summary"] == "2 tracks with vocals, 120-130 BPM"
+    assert [action["type"] for action in out["actions"]] == ["bring_in", "propose"]
+    brought = out["actions"][0]
+    assert brought["group"] == "B" and brought["track_id"] == alpha
+    assert brought["title"] == library["titles"]["alpha"] == "Alpha"
+    assert brought["bpm"] == 128.0
+    assert brought["seconds"] == 60 and brought["start_sec"] == 30.0
+    assert brought["replace"] is False
+    intent = out["actions"][1]["intent"]
+    assert intent["action"] == "propose" and intent["song"] == "B"
+    assert intent["section"] == library["alpha_section"]
+    assert intent["bar"] == 9.0
+    assert out["reply"].startswith("I brought Alpha")
+    assert out["model"]["local"] is True
+
+    first = daemon.requests[0]
+    assert [item["function"]["name"] for item in first["tools"]] == [
+        "search_library", "match_tracks", "compatibility", "track_sections",
+        "bring_in", "propose", "play", "stop",
+    ]
+    assert first["model"] == producer_brain.DEFAULT_MODEL
+    assert first["options"]["temperature"] == 0
+    assert first["keep_alive"] == "10m"
+    assert "format" not in first
+    assert first["messages"][0]["role"] == "system"
+    assert "PROJECT: 128 BPM" in first["messages"][1]["content"]
+
+    # The tool results carry facts, never paths, hashes, provenance or URLs.
+    sections_result = daemon.requests[3]["messages"][-1]
+    assert sections_result["role"] == "tool" and sections_result["tool_name"] == "track_sections"
+    payload = json.loads(sections_result["content"])
+    assert payload["sections"][0]["id_by_group"]["B"] == f"B:{library['alpha_slug']}"
+    text = json.dumps(payload)
+    assert "/api/" not in text and "sha256" not in text and "provenance" not in text
+    assert str(library["service"].data_dir) not in text
+
+
+def test_an_unknown_id_a_track_without_stems_and_a_bad_start_are_tool_errors(library):
+    alpha = library["ids"]["alpha"]
+    delta = library["ids"]["delta"]
+    daemon = FakeDaemon(
+        calls(tool("bring_in", group="B", track_id="not-a-track", why="sounds good")),
+        calls(tool("bring_in", group="B", track_id=delta, why="sounds good")),
+        calls(tool("bring_in", group="B", track_id=alpha, start_sec=9999, why="sounds good")),
+        calls(tool("bring_in", group="B", track_id=alpha,
+                   why="128 against 128, same key")),
+        says("Delta has no stems yet, so I brought Alpha in instead."),
+    )
+    out = _run(library, daemon, "find me something and bring it in as B")
+
+    steps = out["steps"]
+    assert [step["tool"] for step in steps] == ["bring_in"] * 4
+    assert [step["ok"] for step in steps] == [False, False, False, True]
+    assert "there is no track with that id" in steps[0]["error"]
+    assert "has no separated stems yet" in steps[1]["error"]
+    assert "less than the recording length" in steps[2]["error"]
+    assert len(out["actions"]) == 1 and out["actions"][0]["track_id"] == alpha
+    # The refusals went back to the model as tool errors, in order.
+    second = json.loads(daemon.requests[1]["messages"][-1]["content"])
+    assert "there is no track with that id" in second["error"]
+
+
+def test_propose_is_validated_against_the_vocabulary_after_bring_in(library):
+    alpha = library["ids"]["alpha"]
+    daemon = FakeDaemon(
+        calls(tool("bring_in", group="B", track_id=alpha, why="same tempo and key")),
+        calls(tool("propose", action="propose", asks=["choose_part"],
+                   song="B", stem="vocals", section="B:does-not-exist")),
+        calls(tool("propose", action="propose", asks=["choose_part"],
+                   song="B", stem="vocals", section=f"B:{library['alpha_slug']}")),
+        says("It opens on that part."),
+    )
+    out = _run(library, daemon, "bring it in as B and use its opening vocal")
+
+    assert out["steps"][1]["ok"] is False
+    assert "not in this session" in out["steps"][1]["error"]
+    assert out["steps"][2]["ok"] is True
+    assert [action["type"] for action in out["actions"]] == ["bring_in", "propose"]
+    intent = out["actions"][1]["intent"]
+    assert intent["section"] == library["alpha_section"]
+    assert intent["section"].startswith("B:") and intent["section"] != "B:does-not-exist"
+
+
+def test_the_action_limits_and_order_are_enforced(library):
+    alpha = library["ids"]["alpha"]
+    beta = library["ids"]["beta"]
+    daemon = FakeDaemon(
+        calls(tool("bring_in", group="A", track_id=alpha, why="128, same key"),
+              tool("bring_in", group="B", track_id=beta, why="124, a 3% stretch")),
+        calls(tool("bring_in", group="A", track_id=beta, why="swap it"),
+              tool("propose", action="propose", asks=["choose_part"],
+                   song="B", stem="vocals", section=f"B:{library['beta_slug']}")),
+        calls(tool("propose", action="propose", asks=["choose_part"],
+                   song="A", stem="vocals", section=f"A:{library['alpha_slug']}"),
+              tool("play"),
+              tool("bring_in", group="A", track_id=beta, why="after the transport")),
+        says("Two songs in, one idea, and playing."),
+    )
+    out = _run(library, daemon, "put both of these in, give me one idea and play")
+
+    tools = [step["tool"] for step in out["steps"]]
+    assert tools == [
+        "bring_in", "bring_in", "bring_in", "propose", "propose", "play", "bring_in",
+    ]
+    assert [step["ok"] for step in out["steps"]] == [
+        True, True, False, True, False, True, False,
+    ]
+    assert "already has a song coming in" in out["steps"][2]["error"]
+    assert "only one idea" in out["steps"][4]["error"]
+    assert "before play or stop" in out["steps"][6]["error"]
+    assert [action["type"] for action in out["actions"]] == [
+        "bring_in", "bring_in", "propose", "transport",
+    ]
+    assert out["actions"][3] == {"type": "transport", "op": "play"}
+
+
+def test_only_one_transport_is_accepted(library):
+    daemon = FakeDaemon(
+        calls(tool("stop"), tool("play")),
+        says("Stopped."),
+    )
+    out = _run(library, daemon, "stop")
+    assert [step["ok"] for step in out["steps"]] == [True, False]
+    assert "at most one play or stop" in out["steps"][1]["error"]
+    assert out["actions"] == [{"type": "transport", "op": "stop"}]
+
+
+def test_a_cloud_model_gets_no_heard_words_from_track_sections(library, monkeypatch):
+    analysis = {**library["analyses"]["alpha"]}
+    analysis["words"] = [{"w": "paper", "start": 24.1, "end": 24.5, "p": 0.9}]
+    analysis["lyrics"] = {"available": True, "note": "test", "instrumental": False}
+    analysis["sections"] = [
+        {**section, "lyrics": {"text": "paper lanterns in the rain"}}
+        for section in analysis["sections"]
+    ]
+    monkeypatch.setattr(producer_agent.listening, "for_track", lambda *a, **k: analysis)
+    alpha = library["ids"]["alpha"]
+
+    cloud = FakeDaemon(calls(tool("track_sections", track_id=alpha)), says("ok"))
+    _run(library, cloud, "what parts does alpha have",
+         env={"TWOBECOMEONE_PRODUCER_MODEL": "gpt-oss:20b-cloud"})
+    sent = json.dumps(cloud.requests[1]["messages"][-1])
+    assert "paper lanterns" not in sent
+    assert "heard_words" not in sent and '"lyrics"' not in sent and '"words"' not in sent
+
+    local = FakeDaemon(calls(tool("track_sections", track_id=alpha)), says("ok"))
+    _run(library, local, "what parts does alpha have",
+         env={**AGENT_ENV, "TWOBECOMEONE_PRODUCER_HEARD_WORDS": "1"})
+    opted_in = json.loads(local.requests[1]["messages"][-1]["content"])
+    assert opted_in["sections"][0]["heard_words"] == "paper lanterns in the rain"
+
+
+def test_the_agent_flag_follows_the_enabling_rule():
+    assert producer_brain.config({})["agent"] is False
+    assert producer_brain.config({"TWOBECOMEONE_PRODUCER_AGENT": "1"})["agent"] is True
+    assert producer_brain.config({"TWOBECOMEONE_PRODUCER_MODEL": "gpt-oss:20b-cloud"})["agent"] is True
+    assert producer_brain.config({
+        "TWOBECOMEONE_PRODUCER_MODEL": "gpt-oss:20b-cloud",
+        "TWOBECOMEONE_PRODUCER_AGENT": "0",
+    })["agent"] is False
+
+    class Tags:
+        def __init__(self, names):
+            self.names = names
+
+        def __call__(self, request, timeout=None):
+            return io.BytesIO(json.dumps({"models": [{"name": n} for n in self.names]}).encode())
+
+    model = producer_brain.DEFAULT_MODEL
+    ready = producer_brain.status(opener=Tags([model]), env={"TWOBECOMEONE_PRODUCER_AGENT": "1"})
+    assert ready["available"] is True and ready["agent"] is True
+    off = producer_brain.status(opener=Tags([model]), env={})
+    assert off["available"] is True and off["agent"] is False
+    missing = producer_brain.status(opener=Tags([]), env={"TWOBECOMEONE_PRODUCER_AGENT": "1"})
+    assert missing["available"] is False and missing["agent"] is False
+
+
+def test_the_route_is_503_when_the_selector_is_off(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from twobecomeone.webapp import create_app
+
+    application = create_app(tmp_path / "web-data")
+    body = {"message": "bring something in", "project": {"groups": {}, "lanes": []}}
+    with TestClient(application, base_url="http://127.0.0.1") as client:
+        monkeypatch.delenv("TWOBECOMEONE_PRODUCER_MODEL", raising=False)
+        monkeypatch.setenv("TWOBECOMEONE_PRODUCER_AGENT", "0")
+        assert client.get("/api/producer/model").json()["agent"] is False
+        res = client.post("/api/producer/agent", json=body)
+        assert res.status_code == 503
+        assert res.json()["error"]["code"] == "PRODUCER_MODEL_UNAVAILABLE"
+
+        monkeypatch.setenv("TWOBECOMEONE_PRODUCER_AGENT", "1")
+        monkeypatch.setenv("TWOBECOMEONE_PRODUCER_URL", "http://127.0.0.1:9")  # nothing listens
+        res = client.post("/api/producer/agent", json=body)
+        assert res.status_code == 503
+        assert res.json()["error"]["code"] == "PRODUCER_MODEL_UNAVAILABLE"
+
+
+def test_a_non_loopback_daemon_is_refused(library):
+    def must_not_run(*args, **kwargs):
+        pytest.fail("no request may be sent to a non-loopback daemon")
+
+    with pytest.raises(producer_brain.ProducerUnavailable) as caught:
+        producer_agent.run(
+            "hi", dict(PROJECT), [], service=library["service"], opener=must_not_run,
+            env={**AGENT_ENV, "TWOBECOMEONE_PRODUCER_URL": "https://example.com"},
+        )
+    assert caught.value.code == "PRODUCER_MODEL_UNAVAILABLE"
+
+
+def test_six_rounds_then_an_honest_stop_keeping_valid_actions(library):
+    alpha = library["ids"]["alpha"]
+    script = [calls(tool("bring_in", group="B", track_id=alpha, why="128, same key"))]
+    script += [calls(tool("search_library", role="vocals")) for _ in range(8)]
+    daemon = FakeDaemon(*script)
+    out = _run(library, daemon, "keep looking")
+    assert len(daemon.requests) == producer_agent.MAX_ROUNDS == 6
+    assert "stopped searching" in out["reply"]
+    assert len(out["steps"]) == 6
+    assert out["steps"][0]["tool"] == "bring_in" and out["steps"][0]["ok"] is True
+    assert [action["type"] for action in out["actions"]] == ["bring_in"]
+
+
+def test_an_empty_message_is_refused_before_any_request(library):
+    class MustNotRun:
+        def __call__(self, *args, **kwargs):
+            pytest.fail("no request may be sent for an empty message")
+
+    with pytest.raises(producer_brain.ProducerUnavailable) as caught:
+        producer_agent.run("   ", dict(PROJECT), [], service=library["service"],
+                           opener=MustNotRun(), env=dict(AGENT_ENV))
+    assert caught.value.code == "PRODUCER_EMPTY"
+
+
+def test_the_tool_schemas_are_the_documented_ones():
+    by_name = {item["function"]["name"]: item["function"] for item in producer_agent.tool_schemas()}
+    assert list(by_name) == [
+        "search_library", "match_tracks", "compatibility", "track_sections",
+        "bring_in", "propose", "play", "stop",
+    ]
+    assert by_name["bring_in"]["parameters"]["required"] == ["group", "track_id", "why"]
+    seconds = by_name["bring_in"]["parameters"]["properties"]["seconds"]["anyOf"]
+    assert seconds[0]["enum"] == [30, 60, 90] and seconds[1]["enum"] == ["full"]
+    assert set(by_name["propose"]["parameters"]["properties"]) >= {
+        "action", "asks", "reply", "song", "stem", "section", "bar", "pitch",
+        "fade_in", "gain_db", "speed", "lane", "mute", "solo",
+    }
+    assert by_name["propose"]["parameters"]["required"] == ["action"]
+    assert by_name["play"]["parameters"]["properties"] == {}
+
+
+# ---------------------------------------------------------------------------
+# the real model (skipped unless asked)
+# ---------------------------------------------------------------------------
+
+live = pytest.mark.skipif(
+    os.environ.get("TWOBECOMEONE_LIVE_AGENT") != "1",
+    reason="set TWOBECOMEONE_LIVE_AGENT=1 to run the Selector against the real daemon",
+)
+
+
+@live
+def test_live_the_selector_searches_and_brings_one_in(library):
+    env = dict(os.environ)
+    env.pop("TWOBECOMEONE_WHISPER_MODEL", None)  # keep the cached analysis key
+    out = producer_agent.run(
+        "Find me something around 128 BPM that has vocals, and bring it in as B.",
+        dict(PROJECT), [], service=library["service"], env=env, timeout_s=240,
+    )
+    for step in out["steps"]:
+        print("STEP", json.dumps(step, ensure_ascii=False))
+    print("REPLY", out["reply"])
+    print("ACTIONS", json.dumps(out["actions"], ensure_ascii=False, indent=2))
+
+    assert out["steps"], "the model used no tools"
+    assert any(step["tool"] == "search_library" and step["ok"] for step in out["steps"]), out["steps"]
+    brought = [action for action in out["actions"] if action["type"] == "bring_in"]
+    assert brought, out["actions"]
+    assert brought[0]["group"] in ("A", "B")
+    assert brought[0]["track_id"] in library["ids"].values()
+
+
+def test_a_half_time_passage_keeps_its_own_speed_and_empty_lanes_take_the_first_tempo():
+    """Fit would play a 68.8 BPM vocal at 2x in a 137.6 BPM project."""
+    from twobecomeone import producer_agent
+
+    keep = producer_agent._Loop._keep_tempo_family if hasattr(producer_agent, "_Loop") else None
+    if keep is None:
+        keep = next(v for v in vars(producer_agent).values()
+                    if isinstance(v, type) and hasattr(v, "_keep_tempo_family"))._keep_tempo_family
+    project = {"bpm": 137.6, "groups": {"A": {"bpm": 137.6}, "B": {"bpm": 68.8}}}
+    half = {"action": "propose", "song": "B", "stem": "vocals"}
+    keep(half, project)
+    assert half["speed"] == "natural"
+    chosen = {"action": "propose", "song": "B", "speed": "fit"}
+    keep(chosen, project)
+    assert chosen["speed"] == "fit", "the model's own choice stands"
+    near = {"action": "propose", "song": "B"}
+    keep(near, {"bpm": 137.6, "groups": {"B": {"bpm": 120.0}}})
+    assert "speed" not in near, "a same-family tempo still fits as before"

@@ -203,7 +203,7 @@ const MOVE_WORDS = {
   'previous-vocal': 'the previous vocal', 'take-over': 'you taking over', surprise: 'a surprise',
 };
 
-export function mountArrangementProducer({ container, session, onAnnounce = () => {}, rerender = () => {}, selectedClipId = () => null, fetchImpl = null }) {
+export function mountArrangementProducer({ container, session, onAnnounce = () => {}, rerender = () => {}, selectedClipId = () => null, fetchImpl = null, bringIn = null }) {
   /** idea: { fields, before: Map, last: Map, touched: Set, hearing: 'idea'|'mine'|'kept', spec? } */
   let idea = null;
   const fetcher = fetchImpl ?? session.deps?.fetchImpl ?? ((...a) => fetch(...a));
@@ -925,8 +925,9 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
       if (outcome.spec.fresh) { idea = null; delete outcome.spec.fresh; }
       reply = (await realise(outcome.spec)).text;
     }
-    const spoken = reply || via?.reply || 'OK.';
+    const spoken = reply || via?.reply || (via?.quiet ? '' : 'OK.');
     if (conv.turn !== turn) return;
+    if (!spoken) return; // the Selector already said its words; the idea card is enough
     line('producer', spoken, via ? `is-${via.action}` : 'is-local');
     if (via?.model) {
       log.lastElementChild.title = `${via.model.name} (${via.model.local ? 'on this machine' : 'external'}) chose “${via.action}” in ${via.model.elapsedMs} ms`;
@@ -1542,6 +1543,91 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     return offerHarmony(found, { index: choice?.index ?? 0, commit: conv.mode === 'decks' });
   }
 
+  /**
+   * The Selector: the server researches the library with read-only tools and
+   * returns at most bring_in / propose / transport. Every action is carried
+   * out here, through the paths the musician's own buttons use. Returns true
+   * when the turn is finished (answered, refused or abandoned), false when the
+   * agent is unavailable and the plain converse call should run instead.
+   */
+  async function selectorTurn({ message, project, intentCtx, live, spec }) {
+    const epoch = conv.epoch;
+    const still = () => live() && !conv.cancelled && conv.epoch === epoch;
+    let answer;
+    try {
+      answer = await json('/api/producer/agent', {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ message, project, history: conv.history.slice(-8) }),
+      });
+    } catch (err) {
+      if (err.status === undefined || err.status === 503) return false; // fall back to converse
+      throw err;
+    }
+    if (!still()) return true;
+    const actions = Array.isArray(answer?.actions) ? answer.actions : [];
+    const steps = Array.isArray(answer?.steps) ? answer.steps : [];
+    const model = answer?.model;
+    let reply = String(answer?.reply || '').trim() || (actions.length ? '' : 'I looked, and have nothing to change.');
+    const youPlayOn = conv.mode === 'you-play' && actions.length > 0;
+    if (youPlayOn) reply = `${reply} You play is on, so I have not placed or changed anything.`.trim();
+    const show = (text, kind) => {
+      if (!text) return;
+      line('producer', text, kind);
+      const li = log.lastElementChild;
+      if (kind === 'is-agent' && model?.name) li.title = `${model.name} (${model.local ? 'on this machine' : 'external'}) answered in ${model.elapsedMs ?? '?'} ms`;
+      if (steps.length) {
+        li.append(h('details', { class: 'daw__checked' }, [
+          h('summary', { text: 'What I checked' }),
+          h('ul', {}, steps.map((st) => h('li', { text: String(st?.summary || st?.tool || '') }))),
+        ]));
+      }
+      say(text);
+    };
+    if (youPlayOn) { show(reply, 'is-agent'); return true; }
+    // Imports come first: the agent's words are shown only when every one of
+    // them happened, so the card never claims a song that is not on the lanes.
+    for (const action of actions) {
+      if (action?.type !== 'bring_in') continue;
+      const group = action.group === 'A' || action.group === 'B' ? action.group : null;
+      if (!group) continue;
+      const name = action.title ? `“${action.title}”` : 'it';
+      if (typeof bringIn !== 'function') { show('Bringing a song in from here is not available, so I have not placed anything.', 'is-error'); return true; }
+      const held = session.groups()[group];
+      const lanes = session.state.clips.some((c) => (c.trackIndex < 4 ? 'A' : 'B') === group);
+      if ((held || lanes) && !(action.replace === true && /\b(replace|swap|instead|change)\b/i.test(message))) {
+        const who = held?.title ? `“${held.title}”` : 'another song';
+        show(`Song ${group} already holds ${who}, so I have not brought ${name} in. Say “replace ${group} with it” and I will swap it; Undo brings the old one back.`, 'is-local');
+        return true;
+      }
+      const done = await bringIn(group, { trackId: action.track_id, startSec: action.start_sec ?? 0, seconds: action.seconds ?? 60 });
+      if (!still()) return true;
+      if (!done?.ok) {
+        show(`I could not bring ${name} in${done?.reason ? `: ${done.reason}` : '.'} I have not placed anything else. Pick another song, or bring one in by hand.`, 'is-error');
+        return true;
+      }
+    }
+    show(reply, 'is-agent');
+    const say2 = (text, kind = 'is-local') => { if (still()) { line('producer', text, kind); say(text); } };
+    for (const action of actions) {
+      if (!still()) return true;
+      if (action?.type === 'bring_in') continue;
+      if (action?.type === 'propose' && action.intent) {
+        const groups = session.groups();
+        await analysesFor(groups);
+        if (!still()) return true;
+        const intent = action.intent;
+        const outcome = applyIntent(structuredClone(spec ?? null), intent, { ...intentCtx(), groups, analyses: conv.analyses, resolved: {} });
+        await settle(outcome, { action: intent.action, reply: '', quiet: true, model });
+      } else if (action?.type === 'transport' && typeof session[action.op] === 'function' && (action.op === 'play' || action.op === 'stop')) {
+        let text;
+        if (action.op === 'play') text = (await session.play()) ? 'Playing.' : 'Play did not start.';
+        else { session.stop(); text = 'Stopped.'; }
+        say2(text);
+      }
+    }
+    return true;
+  }
+
   async function converse(text) {
     followArrangement();
     const urgent = chorusUtterance(text);
@@ -1601,11 +1687,17 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
         answer(reply);
         return;
       }
-      if (!Object.keys(groups).length) { answer('Bring a song onto the lanes first, then tell me what to do with it.'); return; }
       const intentCtx = () => ({
         state: session.state, analyses: conv.analyses, groups, selectedClipId: selectedClipId(), pending: conv.pending,
         sentence: message, mine: project.mine,
       });
+      if (!Object.keys(groups).length) {
+        // Empty lanes are exactly when the Selector is useful: it can find a
+        // song and bring it in. Without it, the old guidance stands.
+        if (conv.model?.agent && conv.mode !== 'decks' && await selectorTurn({ message, project, intentCtx, live, spec })) return;
+        answer('Bring a song onto the lanes first, then tell me what to do with it.');
+        return;
+      }
       // A curve, a refused effect on that curve, or a half-beat nudge we can
       // already name must not wait on the model. The matcher says the effect
       // is unavailable and does not offer Hear it.
@@ -1675,6 +1767,8 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
       if (!live()) return;
       say('Thinking…');
       conv.askedModel = true;
+      if (conv.model?.agent && await selectorTurn({ message, project, intentCtx, live, spec })) return;
+      if (!live()) return;
       const modelAnswer = await json('/api/producer/converse', {
         method: 'POST', headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ message, project, history: conv.history.slice(-8) }),
@@ -1712,8 +1806,8 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     modelLine.textContent = !m.available
       ? `Producer model unavailable: ${m.note}. The buttons and clear words still work without it.`
       : m.answered
-        ? `Producer model: ${m.model} via Ollama, ${where}.`
-        : `Producer model: ${m.model} is installed in Ollama, ${where}; it has not answered yet in this session.`;
+        ? `Producer model: ${m.model} via Ollama, ${where}${m.agent ? '; it can search your library and bring songs in' : ''}.`
+        : `Producer model: ${m.model} is installed in Ollama, ${where}${m.agent ? '; it can search your library and bring songs in' : ''}; it has not answered yet in this session.`;
   }).catch(() => { modelLine.textContent = 'The Producer’s model could not be reached. Every edit still works by hand.'; });
   void refreshModel();
 

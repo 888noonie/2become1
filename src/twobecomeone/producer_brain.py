@@ -62,12 +62,18 @@ def config(env: Mapping[str, str] | None = None) -> dict:
     model = (source.get("TWOBECOMEONE_PRODUCER_MODEL") or DEFAULT_MODEL).strip()
     url = (source.get("TWOBECOMEONE_PRODUCER_URL") or DEFAULT_URL).strip().rstrip("/")
     host = urllib.request.urlparse(url).hostname
+    agent_env = source.get("TWOBECOMEONE_PRODUCER_AGENT")
+    # The Selector's tool loop is enabled with TWOBECOMEONE_PRODUCER_AGENT=1 or
+    # by a cloud model name (the local daemon relays it; the Studio holds no
+    # key). "0" always switches it off, whatever the model is called.
+    agent = False if agent_env == "0" else (agent_env == "1" or model.lower().endswith("cloud"))
     return {
         "provider": "ollama",
         "model": model,
         "url": url,
         "urlAllowed": host in _LOOPBACK,
         "local": not model.lower().endswith("cloud"),
+        "agent": agent,
         # Rough transcripts confuse a small model and are recording-derived
         # text: by default the model gets none (a quoted lyric is searched by
         # the Studio itself). A larger LOCAL model may opt in.
@@ -77,7 +83,7 @@ def config(env: Mapping[str, str] | None = None) -> dict:
 
 def status(*, opener: Callable[..., Any] | None = None, env: Mapping[str, str] | None = None) -> dict:
     cfg = config(env)
-    out = {**cfg, "available": False, "note": ""}
+    out = {**cfg, "available": False, "agent": False, "note": ""}
     if not cfg["urlAllowed"]:
         out["note"] = "the Producer only talks to a model daemon on this machine (loopback)"
         return out
@@ -98,6 +104,7 @@ def status(*, opener: Callable[..., Any] | None = None, env: Mapping[str, str] |
         out["note"] = f"{cfg['model']} is installed, but its last call failed: {last.get('note')}"
         return out
     out["available"] = True
+    out["agent"] = bool(cfg["agent"])
     out["note"] = ("runs on this machine" if cfg["local"]
                    else "relayed to an external service by the local daemon; heard lyrics are not sent")
     return out
