@@ -38,11 +38,26 @@ Response contract (``POST /api/producer/agent``, 200)::
       "reply": str,
       "steps": [{"tool": str, "args": {...}, "ok": bool,
                  "summary": str, "error"?: str}],
-      "actions": [bring_in | propose | transport],
+      "actions": [bring_in | propose | control],
       "notes": [str],        # "the idea was refused: <fixed reason>" or []
       "refused": [{"tool": str, "error": str}],  # refused ACTION tools only
-      "model": {"provider", "name", "local", "elapsedMs"}
+      "think": str,          # the thinking level the model ran at, "off" for none
+      "seconds": float,      # wall time in the model's calls, rounded to 0.1
+      "model": {"provider", "name", "local", "elapsedMs",
+                "model", "think", "seconds"}
     }
+
+A control action is one line from the shared descriptor
+(``studio_static/js/arrangement/actions.json``) that the browser carries out
+through the same registered action as the musician's own button::
+
+    {"type": "control", "name": "<descriptor action>", "args": {...}, "why": str}
+
+The old ``{"type": "transport", "op": ...}`` action is gone: play, stop and
+pause are ordinary descriptor controls. The descriptor's arguments are
+validated here against the small JSON-Schema subset it uses, so an unknown
+action, a wrong type, an out-of-range number, an extra field or a clip id that
+is not in the project the browser sent is a tool error the model can correct.
 
 ``propose`` carries ``resolved``, the Studio's own lyric search, and it is
 bound to the recording it was computed for::
@@ -69,6 +84,7 @@ import re
 import time
 import urllib.request
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any, Callable
 
 from . import listening, matching, producer_brain
@@ -82,7 +98,9 @@ GROUPS = ("A", "B")
 GROUP_BASE = {"A": 0, "B": 4}
 LANE_ROLES = ("Vocals", "Drums", "Bass", "Other")
 # Tools the browser carries out. Only these appear in the ``refused`` list.
-ACTION_TOOLS = ("bring_in", "propose", "play", "stop")
+# The descriptor's controls are action tools too; their names are read from
+# actions.json, so nothing here duplicates that list.
+BASE_ACTION_TOOLS = ("bring_in", "propose")
 STEM_METHODS = ("demucs", "imported")
 SECONDS_CHOICES = (30, 60, 90)
 DEFAULT_SECONDS = 60
@@ -90,6 +108,30 @@ DEFAULT_START = 30.0
 MAX_ROUNDS = 6
 MAX_RESULTS = 10
 MAX_REPLY = 700
+# One turn carries at most twelve actions (songs, an idea and controls).
+MAX_ACTIONS = 12
+# Conversation: the last eight valid items, 6,000 characters of raw text in
+# all (oldest dropped first), each cleaned to 600 characters.
+MAX_HISTORY_ITEMS = 8
+HISTORY_ITEM_LIMIT = 600
+HISTORY_TOTAL_LIMIT = 6000
+# The session text is bounded: at most this many characters in all and this
+# many clips passed to ``describe``. Beyond that the text says how many clips
+# were left out, because a model cannot use a list it never finishes reading.
+MAX_SESSION_CHARS = 12000
+MAX_SESSION_CLIPS = 48
+MAX_WHY = 200
+# Said once when a cloud model's turn drops earlier Producer turns: a producer
+# reply is unchecked free text, and it can echo words heard in a recording or a
+# name a tool wrote. A cloud turn never receives any producer history, whatever
+# the transcript opt-in says (item 2, sweep 1 #4).
+CLOUD_HISTORY_NOTE = (
+    "Earlier Producer replies were not sent to a cloud model."
+)
+
+_ACTIONS_FILE = (Path(__file__).parent / "studio_static" / "js" / "arrangement"
+                 / "actions.json")
+_ACTIONS_DOC: dict | None = None
 
 # Fixed tool errors. A cloud model reads these, so they never carry exception
 # text, a filesystem path, a hash or a URL: the raw detail goes to the log.
@@ -152,6 +194,19 @@ def _number(value: Any) -> float | None:
         except ValueError:
             return None
     if not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    return number if math.isfinite(number) else None
+
+
+def _strict_number(value: Any) -> float | None:
+    """A JSON number, or None. No string parsing: a present value is checked.
+
+    ``bring_in``'s legacy defaults apply only when a field is OMITTED, so a
+    value that is present but not a finite JSON number (a boolean, a string,
+    NaN) is refused rather than quietly replaced.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     number = float(value)
     return number if math.isfinite(number) else None
@@ -254,6 +309,228 @@ def _key_facts(track: dict) -> tuple[str | None, str | None]:
         return None, None
 
 
+# ------------------------------------------------------------------ the controls
+
+
+def _actions_document() -> dict:
+    """The shared control descriptor, read once from the packaged static files.
+
+    ``actions.json`` is owned by the Studio's frontend: the browser builds the
+    same registry from it. Python only reads it, expands its one local ``$ref``
+    and adds the ``why`` argument the Producer must state.
+    """
+    global _ACTIONS_DOC
+    if _ACTIONS_DOC is not None:
+        return _ACTIONS_DOC
+    doc: Any = {}
+    try:
+        with _ACTIONS_FILE.open("r", encoding="utf-8") as handle:
+            doc = json.load(handle)
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        # The descriptor ships with the package. If it cannot be read the
+        # request still answers in words instead of crashing the Studio.
+        _LOG.error("the control descriptor could not be read: %s", exc)
+        doc = {}
+    lanes = [lane for lane in (doc.get("lanes") or []) if isinstance(lane, str)]
+    actions: list[dict] = []
+    by_name: dict[str, dict] = {}
+    for action in doc.get("actions") or []:
+        if not isinstance(action, dict):
+            continue
+        name = action.get("name")
+        if not isinstance(name, str) or not name or name in by_name:
+            continue
+        actions.append(action)
+        by_name[name] = action
+    _ACTIONS_DOC = {"lanes": lanes, "actions": actions, "byName": by_name}
+    return _ACTIONS_DOC
+
+
+def _expand_schema(node: Any, lanes: list[str]) -> Any:
+    """A deep copy of a descriptor schema with ``{"$ref": "#/lanes"}`` expanded."""
+    if isinstance(node, dict):
+        if node.get("$ref") == "#/lanes":
+            return {"enum": list(lanes)}
+        return {key: _expand_schema(value, lanes) for key, value in node.items()}
+    if isinstance(node, list):
+        return [_expand_schema(item, lanes) for item in node]
+    return node
+
+
+def _control_args_schema(action: dict, lanes: list[str]) -> dict:
+    """The descriptor's own arguments, without the Producer's ``why``."""
+    args = action.get("args")
+    if not isinstance(args, dict):
+        return {"type": "object", "properties": {}, "additionalProperties": False}
+    return _expand_schema(args, lanes)
+
+
+def _control_parameters(action: dict, lanes: list[str]) -> dict:
+    """The tool schema: the descriptor's arguments plus a required ``why``."""
+    parameters = _control_args_schema(action, lanes)
+    properties = parameters.get("properties")
+    if not isinstance(properties, dict):
+        properties = {}
+        parameters["properties"] = properties
+    properties["why"] = {
+        "type": "string",
+        "maxLength": MAX_WHY,
+        "description": "One short phrase: the musical reason for this control.",
+    }
+    required = [item for item in (parameters.get("required") or []) if isinstance(item, str)]
+    if "why" not in required:
+        required.append("why")
+    parameters["required"] = required
+    return parameters
+
+
+def _control_tool_schemas() -> list[dict]:
+    lanes = _actions_document()["lanes"]
+    return [
+        {"type": "function", "function": {
+            "name": action["name"],
+            "description": action.get("description") or action["name"],
+            "parameters": _control_parameters(action, lanes),
+        }}
+        for action in _actions_document()["actions"]
+    ]
+
+
+def _json_type(value: Any, kind: str) -> bool:
+    if kind == "object":
+        return isinstance(value, dict)
+    if kind == "array":
+        return isinstance(value, list)
+    if kind == "string":
+        return isinstance(value, str)
+    if kind == "boolean":
+        return isinstance(value, bool)
+    if kind == "integer":
+        # A boolean is not a number, here or in JSON Schema.
+        return isinstance(value, int) and not isinstance(value, bool)
+    if kind == "number":
+        return (isinstance(value, (int, float)) and not isinstance(value, bool)
+                and math.isfinite(float(value)))
+    if kind == "null":
+        return value is None
+    return True
+
+
+def _enum_match(value: Any, options: list) -> bool:
+    if isinstance(value, bool):
+        return any(isinstance(option, bool) and option is value for option in options)
+    if isinstance(value, (int, float)):
+        return any(
+            isinstance(option, (int, float)) and not isinstance(option, bool)
+            and float(option) == float(value)
+            for option in options
+        )
+    if isinstance(value, str):
+        return any(isinstance(option, str) and option == value for option in options)
+    return any(option is value for option in options)
+
+
+def _schema_problem(schema: Any, value: Any, path: str = "") -> str | None:
+    """Check one value against the small JSON-Schema subset the descriptor uses.
+
+    Returns a short, fixed description of the first problem, or ``None``. The
+    text names a field and a rule, never an exception or the model's raw value.
+    Supported: type (object/number/integer/string/boolean/array), enum,
+    minimum, maximum, exclusiveMinimum, minLength, maxLength, minItems,
+    maxItems, items, required, additionalProperties false and oneOf.
+    """
+    if not isinstance(schema, dict):
+        return None
+    if "oneOf" in schema:
+        options = schema["oneOf"] if isinstance(schema["oneOf"], list) else []
+        matches = [option for option in options if _schema_problem(option, value, path) is None]
+        if len(matches) != 1:
+            return f"{path or 'the argument'} is not one of the allowed forms"
+        return None
+    kind = schema.get("type")
+    if isinstance(kind, str) and not _json_type(value, kind):
+        names = {"object": "an object", "array": "a list", "number": "a number",
+                 "integer": "a whole number", "string": "text",
+                 "boolean": "true or false", "null": "nothing"}
+        return f"{path or 'the argument'} must be {names.get(kind, kind)}"
+    if "enum" in schema and isinstance(schema["enum"], list):
+        if not _enum_match(value, schema["enum"]):
+            return f"{path or 'the argument'} is not one of the allowed values"
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        minimum = schema.get("minimum")
+        maximum = schema.get("maximum")
+        exclusive = schema.get("exclusiveMinimum")
+        if isinstance(exclusive, (int, float)) and not isinstance(exclusive, bool):
+            if float(value) <= float(exclusive):
+                return f"{path or 'the argument'} must be greater than {float(exclusive):g}"
+        if isinstance(minimum, (int, float)) and not isinstance(minimum, bool):
+            if float(value) < float(minimum):
+                return f"{path or 'the argument'} must be at least {float(minimum):g}"
+        if isinstance(maximum, (int, float)) and not isinstance(maximum, bool):
+            if float(value) > float(maximum):
+                return f"{path or 'the argument'} must be at most {float(maximum):g}"
+    if isinstance(value, str):
+        minimum_length = schema.get("minLength")
+        maximum_length = schema.get("maxLength")
+        if isinstance(minimum_length, int) and len(value) < minimum_length:
+            return f"{path or 'the argument'} is too short"
+        if isinstance(maximum_length, int) and len(value) > maximum_length:
+            return (f"{path or 'the argument'} is too long "
+                    f"(at most {maximum_length} characters)")
+    if isinstance(value, list):
+        maximum_items = schema.get("maxItems")
+        minimum_items = schema.get("minItems")
+        if isinstance(maximum_items, int) and len(value) > maximum_items:
+            return f"{path or 'the argument'} has too many items (at most {maximum_items})"
+        if isinstance(minimum_items, int) and len(value) < minimum_items:
+            return f"{path or 'the argument'} has too few items (at least {minimum_items})"
+        items = schema.get("items")
+        if isinstance(items, dict):
+            for index, item in enumerate(value):
+                problem = _schema_problem(items, item, f"{path}[{index}]")
+                if problem:
+                    return problem
+    if isinstance(value, dict):
+        properties = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
+        required = schema.get("required") if isinstance(schema.get("required"), list) else []
+        for key in required:
+            if isinstance(key, str) and key not in value:
+                return f"{path + '.' if path else ''}{key} is required"
+        if schema.get("additionalProperties") is False:
+            for key in value:
+                if key not in properties:
+                    return f"{key} is not a field of this action"
+        for key, item_schema in properties.items():
+            if key in value:
+                problem = _schema_problem(item_schema, value[key],
+                                          f"{path + '.' if path else ''}{key}")
+                if problem:
+                    return problem
+    return None
+
+
+def _lane_id(index: int) -> str:
+    """The control name of a lane position: 0-3 are A1-A4, 4-7 are B1-B4."""
+    if 0 <= index < 8:
+        return f"{'A' if index < GROUP_BASE['B'] else 'B'}{index % 4 + 1}"
+    return f"L{index + 1}"
+
+
+def _clip_span(clip: dict, beats_per_bar: float) -> tuple[float | None, float | None]:
+    """A clip's 1-based start bar and end bar, from what the browser sent."""
+    start = _number(clip.get("startBar"))
+    end = _number(clip.get("endBar"))
+    if (start is None or end is None) and beats_per_bar > 0:
+        beat = _number(clip.get("timelineStartBeat"))
+        length = _number(clip.get("durationBeats"))
+        if beat is not None and length is not None:
+            if start is None:
+                start = 1 + beat / beats_per_bar
+            if end is None:
+                end = 1 + (beat + length) / beats_per_bar
+    return start, end
+
+
 # ------------------------------------------------------------------ tool schemas
 
 _PROPOSE_PROPERTIES: dict[str, Any] = {
@@ -283,7 +560,13 @@ _PROPOSE_PROPERTIES: dict[str, Any] = {
 
 
 def tool_schemas() -> list[dict]:
-    """The tools exactly as they are sent to the model (OpenAI-style functions)."""
+    """The tools exactly as they are sent to the model (OpenAI-style functions).
+
+    The first six are the Selector's own reading and idea tools. Every other
+    tool is one action in ``actions.json``: play, stop, pause, transport,
+    mixer, clip, lane and tempo controls and the confirm/owner entries. The
+    descriptor is the single source; nothing here duplicates those names.
+    """
     return [
         {"type": "function", "function": {
             "name": "search_library",
@@ -357,9 +640,9 @@ def tool_schemas() -> list[dict]:
                 "track_id": {"type": "string"},
                 "start_sec": {"type": "number",
                               "description": "Where the section starts in the recording (default 30)."},
-                "seconds": {"anyOf": [{"type": "integer", "enum": list(SECONDS_CHOICES)},
-                                      {"type": "string", "enum": ["full"]}],
-                            "description": "Section length: 30, 60, 90 or 'full' (default 60)."},
+                "seconds": {"type": "integer", "enum": list(SECONDS_CHOICES),
+                            "description": "Section length: 30, 60 or 90 (default 60). "
+                                           "Full length is never a Producer choice."},
                 "replace": {"type": "boolean",
                             "description": "True only when the musician asked to replace the group."},
                 "why": {"type": "string",
@@ -379,24 +662,24 @@ def tool_schemas() -> list[dict]:
                         "description": "One short phrase: the musical reason for this idea."},
             }, "required": ["action", "why"]}},
         },
-        {"type": "function", "function": {
-            "name": "play", "description": "Start playback after the songs and idea are in place.",
-            "parameters": {"type": "object", "properties": {}, "required": []}}},
-        {"type": "function", "function": {
-            "name": "stop", "description": "Stop playback.",
-            "parameters": {"type": "object", "properties": {}, "required": []}}},
-    ]
+    ] + _control_tool_schemas()
 
 
 # ------------------------------------------------------------------ the prompt
 
-SYSTEM = """You are the Selector: the musician's DJ and production bandmate inside their own private music studio, a two-song, eight-lane arrangement room. You find material in their library with read-only tools, and you can ask the browser to bring a song in, suggest one idea, and start or stop playback. You never edit anything yourself.
+SYSTEM = """You are the Selector: the musician's DJ and production bandmate inside their own private music studio, a two-song, eight-lane arrangement room. You find material in their library with read-only tools, and you use the control tools to carry out the musician's instructions on the arrangement and the transport. You never edit anything yourself.
 
 HOW YOU WORK
 - Look before you choose. Search, match and read sections with the tools, then act. Never invent a track id, section id, clip or lane: a track id is real only when a tool returned it in this conversation, and a section id only when track_sections returned it.
-- The read tools change nothing. bring_in, propose, play and stop are carried out by the browser afterwards, in that order, at most one song per group, one idea and one transport per request.
+- The read tools change nothing. Every other tool is an action the browser carries out afterwards, through the same code as the musician's own buttons: at most one song per group, one idea, and twelve actions in a request.
 - If a tool returns an error, read it and choose differently. Do not repeat the call that failed.
 - Call track_sections when you need a song's parts. Each section lists an id for group A and an id for group B; use the id for the group that song is in (for example B:chorus-1).
+
+CONTROLS
+- A control tool does exactly what its description says. It is the same action as the musician's own button, so one request may combine several controls.
+- Name a lane A1, A2, A3 or A4 in song A and B1, B2, B3 or B4 in song B. Name a clip by an id in the SESSION. Bars count from 1, and lengths are in bars.
+- Put the musical reason in every control's why. When the actions changed something, the Studio reports it and shows your whys; do not describe the mix yourself.
+- A confirm action and an owner action only get a button ready: the musician's own press finishes it. Say it is ready, never that it is done.
 
 HOW YOU CHOOSE
 - A song can only be brought in when it has a complete separated set: vocals, drums, bass and other. If a tool says it has none, do not try it again; say the musician can separate it on the Performance desk.
@@ -433,19 +716,40 @@ class _Loop:
                  opener: Callable[..., Any]) -> None:
         self.service = service
         self.project = project if isinstance(project, dict) else {}
-        self.cfg = cfg
+        # The tool-capable route NEVER sends heard words, whatever
+        # TWOBECOMEONE_PRODUCER_HEARD_WORDS says and whatever the model is: a
+        # tool can copy a lyric into a lane or arrangement name, and that name
+        # is later shown to a cloud model. Heard words stay possible only on
+        # the read-only Listening Room route (item 1, new blocker 1).
+        self.cfg = {**cfg, "heardWords": False}
         self.env = env
         self.opener = opener
         self.started = time.monotonic()
         self.steps: list[dict] = []
         self.brought: list[dict] = []
         self.proposed: dict | None = None
+        # A transport control (play/stop/pause) was accepted. It is not kept
+        # apart from the other controls in ``actions``; this only keeps the
+        # Phase 1 ordering rule "the idea comes before transport".
         self.transport: dict | None = None
+        # Every accepted descriptor control, in call order.
+        self.controls: list[dict] = []
+        # The bpm a ``project_tempo`` control asked for, if any. It is applied
+        # to the projected project exactly where the code already tracks tempo
+        # for a later propose.
+        self.tempo_bpm: float | None = None
+        # Wall time inside the model daemon's calls, in seconds. This is the
+        # duration the panel reports for the model's turn, never the library
+        # analysis or a tool's own work.
+        self.model_seconds = 0.0
         # Every ACTION tool call in order, accepted or refused. The outcome
         # (``refused`` and ``notes``) is derived from this list at result time,
         # never at call time, so a later accepted retry recovers an earlier
         # refusal and a later refused retry is not hidden by an earlier success.
         self.action_calls: list[dict] = []
+        # Notes that are true of this turn before any tool ran, such as
+        # "earlier Producer replies were not sent" on a cloud call.
+        self.early_notes: list[str] = []
         self._analyses: dict[str, dict] = {}
         self._unreadable: set[str] = set()
         self._quads: dict[str, dict | None] = {}
@@ -484,14 +788,110 @@ class _Loop:
             out[key] = self._analyses[track_id]
         return out
 
+    def _listed_project(self) -> tuple[dict, int]:
+        """The project ``describe`` sees, with at most ``MAX_SESSION_CLIPS`` clips.
+
+        ``describe`` lists every clip it is given. A session with hundreds of
+        clips would push the session text past its budget, so the copy given to
+        it carries the first clips and the text says how many were left out.
+        """
+        project = dict(self.project)
+        lanes: list[dict] = []
+        listed = 0
+        omitted = 0
+        for lane in self.project.get("lanes") or []:
+            if not isinstance(lane, dict):
+                continue
+            clips: list[dict] = []
+            for clip in lane.get("clips") or []:
+                if not isinstance(clip, dict):
+                    continue
+                if listed < MAX_SESSION_CLIPS:
+                    clips.append(dict(clip))
+                    listed += 1
+                else:
+                    omitted += 1
+            lanes.append({**lane, "clips": clips})
+        if lanes:
+            project["lanes"] = lanes
+        return project, omitted
+
+    def _positions(self, project: dict, room: int) -> tuple[str, int]:
+        """Lane ids, levels, mutes, solos and each clip's start and length.
+
+        ``room`` is the number of characters left in the session budget. Clip
+        lines are dropped from the end when they do not fit; the caller adds
+        the count to the "left out" sentence.
+        """
+        lanes = [lane for lane in (project.get("lanes") or []) if isinstance(lane, dict)]
+        if not lanes:
+            return "", 0
+        beats_per_bar = _number(project.get("beatsPerBar")) or 4.0
+        entries: list[tuple[str, str]] = []
+        for index, lane in enumerate(lanes):
+            name = producer_brain._clean(lane.get("name"), 30) or "unnamed"
+            lane_id = _lane_id(index)
+            level = _number(lane.get("volumeDb"))
+            level_text = f"{level:g} dB" if level is not None else "0 dB"
+            flags = ("muted" if lane.get("mute") else "not muted",
+                     "soloed" if lane.get("solo") else "not soloed")
+            entries.append(("lane", f'- {lane_id} "{name}": level {level_text}, '
+                                    f'{flags[0]}, {flags[1]}'))
+            for clip in lane.get("clips") or []:
+                if not isinstance(clip, dict):
+                    continue
+                clip_id = producer_brain._clean(clip.get("id"), 24) or "unnamed clip"
+                start, end = _clip_span(clip, beats_per_bar)
+                if start is None or end is None:
+                    where = "bars unknown"
+                else:
+                    length = max(0.0, end - start)
+                    where = f"starts bar {start:g}, {length:g} bars long"
+                entries.append(("clip", f"    {lane_id} {clip_id}: {where}"))
+        header = "LANE POSITIONS AND CLIPS (control lane ids; bars count from 1):"
+        kept = list(entries)
+        dropped = 0
+        while kept and len(header) + 1 + sum(len(text) + 1 for _kind, text in kept) > room:
+            for index in range(len(kept) - 1, -1, -1):
+                if kept[index][0] == "clip":
+                    kept.pop(index)
+                    dropped += 1
+                    break
+            else:
+                break
+        if not kept:
+            return "", dropped
+        return "\n".join([header] + [text for _kind, text in kept]), dropped
+
     def session_text(self) -> str:
+        listed, omitted = self._listed_project()
         try:
             session, _vocab = producer_brain.describe(
-                self.project, self.analyses_for(self.project),
-                include_words=bool(self.cfg["heardWords"]),
+                listed, self.analyses_for(self.project),
+                include_words=bool(self.cfg.get("heardWords")),
             )
         except (KeyError, TypeError, ValueError):
             session = "PROJECT: the session could not be described."
+        room = MAX_SESSION_CHARS - len(session) - 60
+        header = "LANE POSITIONS AND CLIPS (control lane ids; bars count from 1):"
+        listed_clips = sum(
+            1 for lane in (listed.get("lanes") or []) if isinstance(lane, dict)
+            for clip in (lane.get("clips") or []) if isinstance(clip, dict)
+        )
+        if room > len(header) + 40:
+            block, dropped = self._positions(listed, room)
+            if block:
+                session = f"{session}\n{block}"
+                omitted += dropped
+            else:
+                omitted += listed_clips
+        else:
+            omitted += listed_clips
+        if omitted:
+            noun = "clip is" if omitted == 1 else "clips are"
+            note = f"\n({omitted} more {noun} not listed here.)"
+            if len(session) + len(note) <= MAX_SESSION_CHARS:
+                session += note
         return session
 
     def project_after_bring_ins(self) -> dict:
@@ -532,6 +932,11 @@ class _Loop:
         )
         if self.brought and not incoming_has_clips and self.brought[0].get("bpm"):
             project["bpm"] = self.brought[0]["bpm"]
+        # A ``project_tempo`` control is the turn's own tempo claim. It lands
+        # after the imports in the returned action list, so the projection a
+        # later propose validates against must show that tempo too.
+        if self.tempo_bpm is not None:
+            project["bpm"] = self.tempo_bpm
         return project
 
     def quad(self, track_id: str) -> dict | None:
@@ -601,9 +1006,9 @@ class _Loop:
             "track_sections": self._track_sections,
             "bring_in": self._bring_in,
             "propose": self._propose,
-            "play": lambda a: self._transport(a, "play"),
-            "stop": lambda a: self._transport(a, "stop"),
         }.get(name)
+        if handler is None and name in _actions_document()["byName"]:
+            handler = lambda given, tool=name: self._control(tool, given)  # noqa: E731
         if handler is None:
             error = f"there is no tool called {producer_brain._clean(name, 60)}"
             return self._refuse(name, args, error)
@@ -620,10 +1025,28 @@ class _Loop:
         except Exception:  # noqa: BLE001 - never let one tool crash the request
             _LOG.exception("tool %s failed unexpectedly", name)
             return self._refuse(name, args, TOOL_FAILED)
-        if name in ACTION_TOOLS:
+        if self._is_action_tool(name):
             self._record_action(name, args, ok=True)
         self._step(name, args, ok=True, summary=summary)
         return json.dumps(payload, ensure_ascii=False)
+
+    @staticmethod
+    def _is_action_tool(name: str) -> bool:
+        return name in BASE_ACTION_TOOLS or name in _actions_document()["byName"]
+
+    def _action_count(self) -> int:
+        return len(self.brought) + (1 if self.proposed is not None else 0) + len(self.controls)
+
+    def _clip_ids(self) -> set[str]:
+        """Every clip id in the project the browser sent."""
+        ids: set[str] = set()
+        for lane in self.project.get("lanes") or []:
+            if not isinstance(lane, dict):
+                continue
+            for clip in lane.get("clips") or []:
+                if isinstance(clip, dict) and isinstance(clip.get("id"), str):
+                    ids.add(clip["id"])
+        return ids
 
     @staticmethod
     def _action_group(tool: str, args: Any) -> str | None:
@@ -650,7 +1073,7 @@ class _Loop:
         reported is decided later from the calls that follow it, not now.
         """
         self._step(tool, args, ok=False, error=error, summary=summary)
-        if tool in ACTION_TOOLS:
+        if self._is_action_tool(tool):
             self._record_action(tool, args, ok=False, error=error)
         return json.dumps({"error": error})
 
@@ -870,6 +1293,8 @@ class _Loop:
         group = _choice(args.get("group"), GROUPS)
         if group not in GROUPS:
             raise _ToolError("group must be A or B")
+        if self._action_count() >= MAX_ACTIONS:
+            raise _ToolError("at most 12 actions can happen in one request; answer in words instead")
         track_id = _text(args.get("track_id"), 64)
         if not track_id:
             raise _ToolError("bring_in needs a track_id from search_library or match_tracks")
@@ -894,9 +1319,14 @@ class _Loop:
                 f"“{producer_brain._clean(track.get('name'), 80)}” has no separated stems yet; "
                 "the musician can separate it on the Performance desk"
             )
-        seconds = self._seconds(args.get("seconds"))
-        start = _number(args.get("start_sec"))
-        start = DEFAULT_START if start is None else start
+        seconds = (self._seconds(args["seconds"]) if "seconds" in args
+                   else DEFAULT_SECONDS)
+        if "start_sec" in args:
+            start = _strict_number(args["start_sec"])
+            if start is None:
+                raise _ToolError("start_sec must be a number of seconds, 0 or more")
+        else:
+            start = DEFAULT_START
         if start < 0:
             raise _ToolError("start_sec must be 0 or more")
         duration = _number(track.get("duration"))
@@ -926,20 +1356,22 @@ class _Loop:
             "why": why,
         }
         self.brought.append(action)
-        length = "the full length" if seconds == "full" else f"{seconds} s"
         summary = (f"Bring “{action['title']}” into group {group} "
-                   f"from {_mmss(start)} for {length}")
+                   f"from {_mmss(start)} for {seconds} s")
         return {"accepted": True, "action": action}, summary
 
-    def _seconds(self, value: Any) -> int | str:
-        if isinstance(value, str) and value.strip().lower() == "full":
-            return "full"
-        number = _number(value)
-        if number is None:
-            return DEFAULT_SECONDS
-        if int(number) != number or int(number) not in SECONDS_CHOICES:
-            # A value the browser would refuse is never silently rounded.
-            raise _ToolError("seconds must be 30, 60, 90 or 'full'")
+    def _seconds(self, value: Any) -> int:
+        """A section length the browser can actually fetch: 30, 60 or 90.
+
+        Full length is the musician's own choice through the ``full_length``
+        owner action, never something the Producer asks for. A present but
+        invalid value is refused here, so the model can correct it.
+        """
+        number = _strict_number(value)
+        if number is None or int(number) != number or int(number) not in SECONDS_CHOICES:
+            raise _ToolError(
+                "seconds must be 30, 60 or 90; Full length is the musician's own choice"
+            )
         return int(number)
 
     @staticmethod
@@ -1068,6 +1500,8 @@ class _Loop:
             raise _ToolError("actions run in order: the idea comes before play or stop")
         if self.proposed is not None:
             raise _ToolError("only one idea can be proposed per request")
+        if self._action_count() >= MAX_ACTIONS:
+            raise _ToolError("at most 12 actions can happen in one request; answer in words instead")
         action = args.get("action")
         if not isinstance(action, str) or action not in ("propose", "adjust"):
             raise _ToolError("the propose tool needs action 'propose' or 'adjust'")
@@ -1139,21 +1573,72 @@ class _Loop:
             return latest["error"]
         return None
 
-    def _transport(self, _args: dict, op: str) -> tuple[dict, str]:
-        if self.transport is not None:
-            raise _ToolError("at most one play or stop per request")
-        if op == "play" and self.proposed is None and self._latest_propose_refused():
-            # A refused idea leaves nothing to play. Play is not returned as an
-            # action. If the model proposes successfully and retries, this skip
-            # is recovered by the later accepted play (see _standing_refusals).
+    @staticmethod
+    def _cross_field_problem(name: str, args: dict) -> str | None:
+        """Rules the individual fields cannot state, matching the browser.
+
+        The descriptor validates each argument's own type and range. These
+        are the pairs it cannot: a loop that ends before it starts, and an EQ
+        with no band to set. The browser refuses both; so must the server.
+        """
+        if name == "set_loop":
+            start = _strict_number(args.get("from_bar"))
+            end = _strict_number(args.get("to_bar"))
+            if start is not None and end is not None and end < start:
+                return ("set_loop needs to_bar at or after from_bar; "
+                        "equal bars clear the loop")
+        if name == "lane_eq":
+            if not any(band in args for band in ("low_db", "mid_db", "high_db")):
+                return "lane_eq needs at least one band: low_db, mid_db or high_db"
+        return None
+
+    def _control(self, name: str, args: dict) -> tuple[dict, str]:
+        """Validate and record one descriptor control.
+
+        The descriptor is the single source for the action's name, meaning and
+        arguments. The Producer's ``why`` travels as data, exactly like
+        ``propose``: it is stripped before validation and never becomes part of
+        the action's arguments.
+        """
+        doc = _actions_document()
+        spec = doc["byName"].get(name)
+        if spec is None:
+            raise _ToolError(f"there is no control called {producer_brain._clean(name, 60)}")
+        why = _text(args.get("why"), MAX_WHY)
+        rest = {key: value for key, value in args.items() if key != "why"}
+        problem = _schema_problem(_control_args_schema(spec, doc["lanes"]), rest)
+        if problem:
+            raise _ToolError(f"the arguments for {name} are not valid: {problem}")
+        problem = self._cross_field_problem(name, rest)
+        if problem:
+            raise _ToolError(problem)
+        if not why:
+            raise _ToolError("say why in one short phrase: the musical reason for this control")
+        clip_id = rest.get("clip")
+        if isinstance(clip_id, str) and clip_id not in self._clip_ids():
+            raise _ToolError("there is no clip with that id in this session; "
+                             "use a clip id from the SESSION")
+        if self._action_count() >= MAX_ACTIONS:
+            raise _ToolError("at most 12 actions can happen in one request; answer in words instead")
+        if name == "play" and self.proposed is None and self._latest_propose_refused():
+            # A refused idea leaves nothing to play. The action is not returned.
+            # A later accepted play after a successful propose recovers this.
             raise _ToolError(
                 "the idea was refused, so playback was not started",
                 summary="Play skipped: the idea was refused",
             )
-        action = {"type": "transport", "op": op}
-        self.transport = action
-        return ({"accepted": True, "action": action},
-                "play after the changes" if op == "play" else "stop playback")
+        action = {"type": "control", "name": name, "args": rest, "why": why}
+        self.controls.append(action)
+        if name in ("play", "stop", "pause"):
+            # Keep the Phase 1 ordering rule: an idea is placed before
+            # transport starts. Controls keep their own call order.
+            self.transport = action
+        if name == "project_tempo":
+            # The turn claims the tempo; a later propose in the same request
+            # validates against this bpm (see project_after_bring_ins).
+            self.tempo_bpm = _number(rest.get("bpm"))
+        summary = f"{name}: {why}"
+        return {"accepted": True, "action": action}, summary
 
     # ------------------------------------------------------------ result
 
@@ -1200,20 +1685,28 @@ class _Loop:
         actions = list(self.brought)
         if self.proposed is not None:
             actions.append(self.proposed)
-        if self.transport is not None:
-            actions.append(self.transport)
+        actions.extend(self.controls)
         standing = self._standing_refusals()
+        think_label = self.cfg.get("thinkLabel") or (
+            "off" if self.cfg.get("think") in (None, "off") else str(self.cfg.get("think"))
+        )
+        seconds = round(self.model_seconds, 1)
         return {
             "reply": _reply_text(reply),
             "steps": self.steps,
             "actions": actions,
-            "notes": self._notes(standing),
+            "notes": list(self.early_notes) + self._notes(standing),
             "refused": standing,
+            "think": think_label,
+            "seconds": seconds,
             "model": {
                 "provider": self.cfg["provider"],
                 "name": self.cfg["model"],
                 "local": self.cfg["local"],
                 "elapsedMs": int((time.monotonic() - self.started) * 1000),
+                "model": self.cfg["model"],
+                "think": think_label,
+                "seconds": seconds,
             },
         }
 
@@ -1224,10 +1717,10 @@ _UNREADABLE_ARGS = object()
 def _call_parts(call: Any) -> tuple[str | None, Any]:
     """Name and arguments of one tool call.
 
-    An OMITTED ``arguments`` key means "no arguments" and stays ``{}``: play
-    and stop need none. An explicit ``null``, a list, a number, or a JSON
-    string that decodes to anything but an object is ``_UNREADABLE_ARGS``: a
-    model that wrote garbage must be told, not run with defaults.
+    An OMITTED ``arguments`` key means "no arguments" and stays ``{}``. An
+    explicit ``null``, a list, a number, or a JSON string that decodes to
+    anything but an object is ``_UNREADABLE_ARGS``: a model that wrote garbage
+    must be told, not run with defaults.
     """
     function = call.get("function") if isinstance(call, dict) else None
     if not isinstance(function, dict):
@@ -1247,6 +1740,57 @@ def _call_parts(call: Any) -> tuple[str | None, Any]:
     return safe_name, args
 
 
+def _history_messages(history: Any) -> list[dict[str, str]]:
+    """Earlier turns as a real conversation.
+
+    Only ``{"role": "musician"|"producer", "text": str}`` items are used; the
+    last eight are kept, the raw text is capped at 6,000 characters in all
+    (oldest dropped first), and each surviving text is cleaned to 600
+    characters. A musician turn becomes ``user`` and a producer turn
+    ``assistant``. Anything malformed is ignored.
+    """
+    valid: list[tuple[str, str]] = []
+    for item in history if isinstance(history, list) else []:
+        if not isinstance(item, dict):
+            continue
+        role = item.get("role")
+        text = item.get("text")
+        if role not in ("musician", "producer") or not isinstance(text, str):
+            continue
+        if not producer_brain._clean(text, 4000):
+            continue
+        valid.append((role, text))
+    valid = valid[-MAX_HISTORY_ITEMS:]
+    while valid and sum(len(text) for _role, text in valid) > HISTORY_TOTAL_LIMIT:
+        valid.pop(0)
+    return [
+        {"role": "user" if role == "musician" else "assistant",
+         "content": producer_brain._clean(text, HISTORY_ITEM_LIMIT)}
+        for role, text in valid
+    ]
+
+
+def _resolve_cfg(model: str | None, think: str, env: Mapping[str, str] | None,
+                 opener: Callable[..., Any] | None) -> dict:
+    """The model configuration, from the merged ``resolve_model`` when present.
+
+    Worker #1 owns ``producer_brain.resolve_model``; until that merge lands this
+    fallback keeps the Selector working with the Phase 1 configuration and no
+    thinking level. The selected ``model`` and ``think`` are the resolved
+    layer's job then; the timeout falls back to the contract's 120 s.
+    """
+    base = producer_brain.config(env)
+    resolve = getattr(producer_brain, "resolve_model", None)
+    if callable(resolve):
+        chosen = resolve(model, think, env=env, opener=opener)
+        if not isinstance(chosen, dict):
+            raise producer_brain.ProducerUnavailable(
+                "the Producer could not choose that model", "PRODUCER_MODEL_REFUSED",
+            )
+        return {**base, **chosen}
+    return {**base, "think": None, "thinkLabel": "off", "timeout": 120.0}
+
+
 # ------------------------------------------------------------------ entry point
 
 
@@ -1256,9 +1800,11 @@ def run(
     history: list[dict] | None = None,
     *,
     service,
+    model: str | None = None,
+    think: str = "off",
     opener: Callable[..., Any] | None = None,
     env: Mapping[str, str] | None = None,
-    timeout_s: float = 120.0,
+    timeout_s: float | None = None,
 ) -> dict:
     """Answer one request with at most six model rounds and validated actions.
 
@@ -1266,12 +1812,15 @@ def run(
     the HTTP routes and nothing is fetched over the network except the model
     daemon on loopback.
     """
-    cfg = producer_brain.config(env)
-    if not cfg["urlAllowed"]:
+    cfg = _resolve_cfg(model, think, env, opener)
+    # The deny check on the EFFECTIVE name, before any /api/chat request, on
+    # this route as on converse and creative. The exact 675b ban is absolute.
+    producer_brain._refuse_denied(cfg.get("model"), env)
+    if not cfg.get("urlAllowed"):
         raise producer_brain.ProducerUnavailable(
             "the Producer only talks to a model daemon on this machine (loopback)"
         )
-    if not cfg["agent"]:
+    if not cfg.get("agent"):
         raise producer_brain.ProducerUnavailable(
             "the Selector is switched off for this model; set TWOBECOMEONE_PRODUCER_AGENT=1 "
             "or use a cloud model"
@@ -1281,34 +1830,62 @@ def run(
         raise producer_brain.ProducerUnavailable(
             "say something to the Producer first", "PRODUCER_EMPTY",
         )
+    timeout = (float(timeout_s) if timeout_s is not None
+               else float(cfg.get("timeout") or 120.0))
+
+    # A cloud model never receives a Producer reply, whatever the transcript
+    # opt-in says: a producer turn is unchecked free text and can echo heard
+    # words or a name a tool wrote. The musician's own words stay: they are the
+    # conversation. A local model keeps the turns.
+    items = history if isinstance(history, list) else []
+    dropped_producer_history = False
+    if producer_brain._is_cloud(str(cfg.get("model") or "")):
+        # Count only a producer turn that would actually have been sent.
+        dropped_producer_history = any(
+            isinstance(item, dict) and item.get("role") == "producer"
+            and isinstance(item.get("text"), str)
+            and bool(producer_brain._clean(item["text"], 4000))
+            for item in items
+        )
+        items = [item for item in items
+                 if not (isinstance(item, dict) and item.get("role") == "producer")]
 
     loop = _Loop(
         service=service, project=project, cfg=cfg, env=env,
         opener=opener or urllib.request.urlopen,
     )
+    if dropped_producer_history:
+        loop.early_notes.append(CLOUD_HISTORY_NOTE)
     session = loop.session_text()
-    earlier = [
-        producer_brain._clean(item.get("text"), 160)
-        for item in (history or [])[-producer_brain.MAX_HISTORY:]
-        if isinstance(item, dict) and item.get("role") != "producer"
-    ]
-    recap = f"\nEARLIER REQUESTS: {' | '.join(earlier[-4:])}" if earlier else ""
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": SYSTEM},
+        *_history_messages(items),
         {"role": "user",
-         "content": f"SESSION:\n{session}{recap}\n\nMUSICIAN'S REQUEST: {text}"},
+         "content": f"SESSION:\n{session}\n\nMUSICIAN'S REQUEST: {text}"},
     ]
     tools = tool_schemas()
 
     for _round in range(MAX_ROUNDS):
-        payload = producer_brain._post(loop.opener, cfg["url"], {
+        payload: dict[str, Any] = {
             "model": cfg["model"],
             "stream": False,
             "messages": messages,
             "tools": tools,
             "options": {"temperature": 0, "num_ctx": 8192},
             "keep_alive": "10m",
-        }, timeout_s)
+        }
+        # Thinking: a chosen level is sent as itself. "Off" is sent as an
+        # explicit false only when the model's own listing (already read or
+        # cached) said it takes thinking; otherwise the field is omitted, so a
+        # model that has no thinking capability never receives one.
+        wire = cfg.get("think")
+        if wire not in (None, "off"):
+            payload["think"] = wire
+        elif cfg.get("thinkCapable"):
+            payload["think"] = False
+        model_started = time.monotonic()
+        payload = producer_brain._post(loop.opener, cfg["url"], payload, timeout)
+        loop.model_seconds += time.monotonic() - model_started
         reply_message = payload.get("message") if isinstance(payload, dict) else None
         if not isinstance(reply_message, dict):
             producer_brain._bad_answer(cfg, "no message in the reply")

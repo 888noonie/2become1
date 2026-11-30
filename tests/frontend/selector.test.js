@@ -606,10 +606,11 @@ for (const [name, expire] of [
     await m.tell('replace B please');
     const buttons = cardButtons(m.prod);
     assert.equal(buttons.length, 2);
+    const card = m.prod.querySelector('.daw__confirm'); // New clears the transcript, so keep the card itself
     await expire(m);
     for (let i = 0; i < 20 && !buttons[0].disabled; i += 1) await wait(50);
     assert.deepEqual(buttons.map((b) => b.disabled), [true, true]);
-    assert.match(m.prod.querySelector('.daw__confirm').textContent, /This request has expired/);
+    assert.match(card.textContent, /This request has expired/);
     const before = m.s.edit.serialize();
     buttons[0].click();
     await wait(60);
@@ -925,6 +926,7 @@ test('B.3 an agent 503 that arrives after New does not fall back to Converse', a
   m.submit('find a vocal');
   for (let i = 0; i < 40 && agentCalls(m.calls).length === 0; i += 1) await wait();
   await m.s.newProject();
+  await wait(600); // New starts a new conversation: the transcript is cleared at the next poll
   const texts = logTexts(m.prod).length;
   release();
   await wait(100);

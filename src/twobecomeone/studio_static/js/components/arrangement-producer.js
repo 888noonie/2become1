@@ -18,6 +18,7 @@ import { GROUP_BASE, ROLES, SAMPLE_RATE, peaksFor } from '../arrangement/daw-ses
 import { beatsToSourceSeconds, sourceAdvanceRate } from '../arrangement/time-math.js';
 import { MIN_CLIP_DURATION_BEATS } from '../arrangement/time-math.js';
 import { applyIntent, buildIdea, clipObject, entranceRequest, fmtPos, keptOnLane, halfBeatOnly, laneIndex, localCommand, mmss, projectSummary, refusalText } from '../arrangement/producer-intent.js';
+import { mountProducerChat } from './producer-chat.js';
 import { DECK_REVISIONS, arrangementBeatForSource, arrangementPlans, bedDipPoints, chorusUtterance, creativeDirection, deckChoice, descriptorFrom, entrancePoints, explainCandidate, measurePlan, pickPlan, pitchFor, playbackSpeed, scoredRows, stylePlan, targetSection } from '../arrangement/chorus-fit.js';
 
 /**
@@ -59,6 +60,203 @@ function trackField(f) {
       : { name: 'setTrackVolume', args: { trackIndex: f.trackIndex, volumeDb: value } }),
     show: (value) => (f.field === 'mute' ? (value ? 'muted' : 'playing') : `${value} dB`),
   };
+}
+
+const rt9 = (v) => Math.round(v * 1e9) / 1e9;
+
+/** The ordinary commands that take an existing clip from what it is to `want` (no loading). */
+function clipDiffCommands(state, clipId, want) {
+  const have = clipObject(state, clipId);
+  if (!want.exists) return have.exists ? [{ name: 'deleteClip', args: { clipId } }] : [];
+  if (!have.exists) return [];
+  const cmds = [];
+  if (want.speed !== have.speed) {
+    const ratioOrAuto = want.speed === 'fit' ? 'auto' : want.speed === 'natural' ? 1 : Number(String(want.speed).slice(1));
+    cmds.push({ name: want.durationBeats === have.durationBeats ? 'setClipStretch' : 'stretchClipKeepingSource', args: { clipId, ratioOrAuto } });
+  }
+  if (want.trackIndex !== have.trackIndex || want.startBeat !== have.startBeat) {
+    cmds.push({ name: 'moveClip', args: { clipId, newTrackIndex: want.trackIndex, newStartBeat: want.startBeat } });
+  }
+  if (want.sourceOffsetSec !== have.sourceOffsetSec || want.durationBeats !== have.durationBeats) {
+    const shortest = Math.min(have.durationBeats, want.durationBeats);
+    if (shortest !== have.durationBeats) cmds.push({ name: 'trimClip', args: { clipId, edge: 'end', deltaBeats: rt9(shortest - have.durationBeats) } });
+    if (want.sourceOffsetSec !== have.sourceOffsetSec) cmds.push({ name: 'slipClip', args: { clipId, sourceOffsetSec: want.sourceOffsetSec } });
+    if (want.durationBeats !== shortest) cmds.push({ name: 'trimClip', args: { clipId, edge: 'end', deltaBeats: rt9(want.durationBeats - shortest) } });
+  }
+  if (want.pitch !== have.pitch) cmds.push({ name: 'setClipPitch', args: { clipId, semitones: want.pitch, preserveFormants: clipOf(state, clipId)?.preserveFormants === true } });
+  if (want.gainDb !== have.gainDb) cmds.push({ name: 'setClipGain', args: { clipId, gainDb: want.gainDb } });
+  if (want.fadeIn !== have.fadeIn || want.fadeOut !== have.fadeOut) cmds.push({ name: 'setClipFades', args: { clipId, fadeInBeats: want.fadeIn, fadeOutBeats: want.fadeOut } });
+  return cmds;
+}
+
+const TRACK_PROPS = {
+  volumeDb: (i, v) => ({ name: 'setTrackVolume', args: { trackIndex: i, volumeDb: v } }),
+  pan: (i, v) => ({ name: 'setTrackPan', args: { trackIndex: i, pan: v } }),
+  mute: (i, v) => ({ name: 'setTrackMute', args: { trackIndex: i, mute: v } }),
+  solo: (i, v) => ({ name: 'setTrackSolo', args: { trackIndex: i, solo: v } }),
+  eq: (i, v) => ({ name: 'setTrackEq', args: { trackIndex: i, eq: v } }),
+  name: (i, v) => ({ name: 'setTrackName', args: { trackIndex: i, name: v } }),
+  gainPoints: (i, v) => ({ name: 'setTrackGainEnvelope', args: { trackIndex: i, points: v ?? [] } }),
+  panPoints: (i, v) => ({ name: 'setTrackPanEnvelope', args: { trackIndex: i, points: v ?? [] } }),
+};
+const PROP_WORDS = { volumeDb: 'level', pan: 'pan', mute: 'mute', solo: 'solo', eq: 'EQ', name: 'name', gainPoints: 'level curve', panPoints: 'pan curve' };
+
+/**
+ * The independent controls of one existing clip, as idea FIELDS: position and
+ * lane, source in-point (slip), length (trim), gain, fades, pitch. Each is its
+ * own field, so a hand edit of one (a gain move) leaves the others (the move)
+ * the idea's, and Hear mine restores them. Only what must change together is
+ * grouped: a speed change carries the length and in-point that stretching
+ * implies. A field's command reads the clip as it is NOW and diffs only its
+ * own keys, so the forward and backward replays are the same code.
+ */
+function clipControlFields(live, before, id, a, bpb) {
+  const b = clipObject(before, id);
+  const lane = before.clips.find((c) => c.id === id).trackIndex;
+  const pick = (obj, keys) => Object.fromEntries(keys.map((k) => [k, obj[k]]));
+  const make = (suffix, word, keys, show) => ({
+    key: `${id}:${suffix}`, value: pick(a, keys), clip: true, keptClip: id,
+    label: (st) => `${st.tracks[lane].name} clip ${word}`,
+    read: (st) => pick(clipObject(st, id), keys),
+    command: (st, v) => clipDiffCommands(st, id, { ...clipObject(st, id), ...v }),
+    show,
+  });
+  const out = [];
+  const diff = (keys) => keys.some((k) => !same(a[k], b[k]));
+  const sec = (v) => fmtSec(v.sourceOffsetSec);
+  const bars = (v) => `${(v.durationBeats / bpb).toFixed(2)} bars`;
+  if (a.speed !== b.speed) {
+    // Stretching moves the length and the in-point with it: one field.
+    out.push(make('speed', 'speed', ['speed', 'durationBeats', 'sourceOffsetSec'], (v) => `${v.speed}, ${bars(v)}, in-point ${sec(v)}`));
+  }
+  if (diff(['trackIndex', 'startBeat'])) out.push(make('position', 'position', ['trackIndex', 'startBeat'], (v) => fmtPos(v.startBeat, bpb)));
+  if (a.speed === b.speed) {
+    const slip = diff(['sourceOffsetSec']) ? make('slip', 'in-point', ['sourceOffsetSec'], sec) : null;
+    const length = diff(['durationBeats']) ? make('length', 'length', ['durationBeats'], bars) : null;
+    // A shorter clip is trimmed before it slips later; a longer one after it has slipped.
+    if (length && slip && a.durationBeats < b.durationBeats) out.push(length, slip);
+    else out.push(...[slip, length].filter(Boolean));
+  }
+  if (diff(['pitch'])) out.push(make('pitch', 'pitch', ['pitch'], (v) => `${v.pitch > 0 ? '+' : ''}${v.pitch} semitones`));
+  if (diff(['gainDb'])) out.push(make('gain', 'gain', ['gainDb'], (v) => `${v.gainDb > 0 ? '+' : ''}${v.gainDb} dB`));
+  if (diff(['fadeIn', 'fadeOut'])) out.push(make('fades', 'fades', ['fadeIn', 'fadeOut'], (v) => `in ${v.fadeIn} · out ${v.fadeOut} beats`));
+  return out;
+}
+
+/**
+ * Turn the registry's idea commands into the Producer's idea FIELDS, so a
+ * control idea is heard, compared, kept and undone by the same code as any
+ * other idea. The commands are run on a scratch engine to learn the result;
+ * each lane value, clip and the tempo that differ become one field with its own
+ * forward and backward commands. The set is accepted only when replaying the
+ * fields forward reproduces the scratch result and replaying them back
+ * reproduces the arrangement as it is: otherwise nothing is offered.
+ */
+export function controlIdeaFields(session, commands) {
+  const live = session.edit;
+  const before = live.snapshot();
+  const creators = new Map();
+  let n = 0;
+  const prepared = commands.map((c) => {
+    if (c?.name !== 'splitClipAtBeat' && c?.name !== 'duplicateClip') return c;
+    const id = c.args?.newClipId || `ctl-${Date.now().toString(36)}-${(n += 1)}`;
+    const out = { name: c.name, args: { ...c.args, newClipId: id } };
+    creators.set(id, out);
+    return out;
+  });
+  const sorted = (st) => [...st.clips].sort((a, b) => (a.id < b.id ? -1 : 1));
+  const digest = (st) => JSON.stringify({
+    tracks: st.tracks, clips: sorted(st), master: st.master?.volumeDb ?? 0,
+    bpm: st.transport.masterBpm, loop: st.transport.loopRange ?? null,
+  });
+  const scratch = live.scratch();
+  try { scratch.run({ name: 'batch', args: { commands: prepared } }); } catch (err) { return { refusal: refusalText(err), fields: [] }; }
+  const after = scratch.snapshot();
+  const bpb = after.transport.timeSignature[0];
+  const fields = [];
+  const ids = new Set([...before.clips.map((c) => c.id), ...after.clips.map((c) => c.id)]);
+  const showClip = (v) => (v?.exists ? `${fmtPos(v.startBeat, bpb)}, ${rt9(v.durationBeats)} beats, ${v.gainDb} dB` : 'not on the lanes');
+  for (const id of [...ids].filter((x) => !before.clips.some((c) => c.id === x))) {
+    const creator = creators.get(id);
+    if (!creator) return { refusal: 'a clip would appear that I cannot make again', fields: [] };
+    const lane = after.clips.find((c) => c.id === id).trackIndex;
+    fields.push({
+      key: `${id}:clip`, value: clipObject(after, id), clip: true,
+      label: (st) => `${st.tracks[lane].name} clip (new)`,
+      read: (st) => clipObject(st, id),
+      command: (st, v) => {
+        if (!v.exists) return clipDiffCommands(st, id, v);
+        if (clipObject(st, id).exists) return clipDiffCommands(st, id, v);
+        const sc = live.scratch();
+        sc.run(creator);
+        return [creator, ...clipDiffCommands(sc.snapshot(), id, v)];
+      },
+      show: showClip,
+    });
+  }
+  for (const id of before.clips.map((c) => c.id)) {
+    const a = clipObject(after, id);
+    if (!a.exists) return { refusal: 'that would remove a clip, which needs your confirmation', fields: [] };
+    if (same(clipObject(before, id), a)) continue;
+    fields.push(...clipControlFields(live, before, id, a, bpb));
+  }
+  after.tracks.forEach((t, i) => {
+    for (const prop of Object.keys(TRACK_PROPS)) {
+      if (same(t[prop], before.tracks[i][prop])) continue;
+      fields.push({
+        key: `${i}:${prop}`, value: t[prop],
+        label: (st) => `${st.tracks[i].name} ${PROP_WORDS[prop]}`,
+        read: (st) => st.tracks[i][prop],
+        command: (_st, v) => TRACK_PROPS[prop](i, v),
+        show: (v) => (v === undefined || v === null ? 'none' : typeof v === 'object' ? 'changed' : String(v)),
+      });
+    }
+  });
+  if (after.transport.masterBpm !== before.transport.masterBpm) {
+    fields.push({
+      key: 'tempo:masterBpm', value: after.transport.masterBpm,
+      label: () => 'Project tempo', read: (st) => st.transport.masterBpm,
+      command: (_st, v) => ({ name: 'setMasterBpm', args: { masterBpm: v } }),
+      show: (v) => `${v} BPM`,
+    });
+  }
+  if (!same(after.transport.loopRange ?? null, before.transport.loopRange ?? null)) {
+    fields.push({
+      key: 'transport:loop', value: after.transport.loopRange ?? null,
+      label: () => 'Loop', read: (st) => st.transport.loopRange ?? null,
+      command: (_st, v) => ({ name: 'setLoopRange', args: { startBeat: v ? v[0] : null, endBeat: v ? v[1] : null } }),
+      show: (v) => (v ? `${fmtPos(v[0], bpb)} to ${fmtPos(v[1], bpb)}` : 'none'),
+    });
+  }
+  // The master level is a real idea field beside the clip and lane moves: it is
+  // heard, compared, kept and undone with them, and a hand move on it wins.
+  const masterDb = (st) => st.master?.volumeDb ?? 0;
+  if (masterDb(after) !== masterDb(before)) {
+    fields.push({
+      key: 'master:volumeDb', value: masterDb(after),
+      label: () => 'Master level', read: masterDb,
+      command: (_st, v) => ({ name: 'setMasterVolume', args: { volumeDb: v } }),
+      show: (v) => `${v > 0 ? '+' : ''}${v} dB`,
+    });
+  }
+  if (!fields.length) return { refusal: 'that would not change anything', fields: [] };
+  // Proof by replay, both ways, before anything is offered.
+  const replay = (engine, values) => {
+    for (const f of values) {
+      for (const cmd of flat(f.command(engine.snapshot(), f.v))) engine.run(cmd);
+    }
+  };
+  try {
+    const forward = live.scratch();
+    replay(forward, fields.map((f) => ({ command: f.command, v: f.value })));
+    const back = live.scratch();
+    back.run({ name: 'batch', args: { commands: prepared } });
+    replay(back, restoreOrder(fields).map((f) => ({ command: f.command, v: f.read(before) })));
+    if (digest(forward.snapshot()) !== digest(after) || digest(back.snapshot()) !== digest(before)) throw new Error('replay differs');
+  } catch {
+    return { refusal: 'I could not set that up as an idea you can compare with your own version', fields: [] };
+  }
+  return { fields, rationale: fields.map((f) => f.label(after)).join(', ') };
 }
 
 const fmtSec = (v) => `${Number(v).toFixed(3)} s`;
@@ -191,6 +389,46 @@ const SECTION_LABELS = ['intro', 'verse', 'pre-chorus', 'chorus', 'bridge', 'ins
 const flat = (cmd) => [].concat(cmd ?? []);
 
 /**
+ * The order fields are put back in when an idea is undone. A clip's source
+ * in-point and length must be restored before its fades (a long fade does not
+ * fit a still-short clip), and its in-point before a longer length (the
+ * original offset must be back before the original length is asked for).
+ * Everything else keeps the order it was offered in.
+ */
+const RESTORE_RANK = { speed: 0, slip: 1, length: 2, pitch: 3, gain: 4, fades: 5, position: 6 };
+function restoreOrder(fields) {
+  return fields.map((f, i) => [f, i]).sort((a, b) => {
+    const ra = RESTORE_RANK[String(a[0].key).split(':')[1]] ?? 0;
+    const rb = RESTORE_RANK[String(b[0].key).split(':')[1]] ?? 0;
+    return ra - rb || a[1] - b[1];
+  }).map(([f]) => f);
+}
+
+/**
+ * The ordered commands that carry `fields` to `values(f)`, each command built
+ * from the state the batch will have when it actually runs: an earlier split
+ * or trim is visible to a later field. `engine` is any EditEngine (the live
+ * one or a scratch); its scratch copy is only read, never committed.
+ * Returns {ok:true, commands} or {ok:false, error}.
+ */
+function buildCommands(engine, fields, values) {
+  const scratch = engine.scratch();
+  const commands = [];
+  for (const f of fields) {
+    if (typeof f?.command !== 'function') continue;
+    const v = values(f);
+    if (typeof f.read === 'function' && same(f.read(scratch.state), v)) continue;
+    let produced;
+    try { produced = flat(f.command(scratch.state, v)); } catch (err) { return { ok: false, error: err }; }
+    for (const cmd of produced) {
+      try { scratch.run(cmd); } catch (err) { return { ok: false, error: err }; }
+      commands.push(cmd);
+    }
+  }
+  return { ok: true, commands };
+}
+
+/**
  * The AI Producer card: the accepted Hear it / Hear mine / Keep / Undo
  * interaction, the typed examples, and (OPERATION THE LISTENING ROOM) a
  * conversation with a language model about the songs on the lanes.
@@ -203,13 +441,25 @@ const MOVE_WORDS = {
   'previous-vocal': 'the previous vocal', 'take-over': 'you taking over', surprise: 'a surprise',
 };
 
-export function mountArrangementProducer({ container, session, onAnnounce = () => {}, rerender = () => {}, selectedClipId = () => null, fetchImpl = null, bringIn = null, play = null }) {
-  // The panel's own Play (it fires exclusive-play first); a bare session is the fallback.
+export function mountArrangementProducer({ container, session, onAnnounce = () => {}, rerender = () => {}, selectedClipId = () => null, fetchImpl = null, bringIn = null, play = null, registry = null, panel: panelHooks = null, producerHooks = null }) {
+  // The Arrangement panel hands its Export and Full length hooks over as producerHooks.
+  const panel = panelHooks ?? producerHooks;
+  // The Studio's control registry (js/arrangement/action-registry.js). Loaded on
+  // first use so a Producer without controls still mounts; a caller (the panel,
+  // a test) may hand one in. `panel` is the panel's own owner-only hooks.
+  let registryPromise = registry ? Promise.resolve(registry) : null;
+  const getRegistry = () => {
+    registryPromise ??= import('../arrangement/action-registry.js').then((m) => m, () => null);
+    return registryPromise;
+  };
+  // The panel's own Play (it fires exclusive-play first); a bare session is the
+  // fallback. A guard may carry {token, alive}; `alive` is the turn's own
+  // retirement, checked again after engine preparation and before it starts.
   const startPlay = (guard) => (typeof play === 'function' ? play(guard) : session.play(guard));
   /** idea: { fields, before: Map, last: Map, touched: Set, hearing: 'idea'|'mine'|'kept', spec? } */
   let idea = null;
   const fetcher = fetchImpl ?? session.deps?.fetchImpl ?? ((...a) => fetch(...a));
-  const conv = { spec: null, history: [], analyses: {}, busy: false, model: null, absorbed: null, pending: null, mode: 'jam', harmony: null, decks: null, epoch: 0, turn: 0, loadAbort: null, confirm: null, statusOwner: null };
+  const conv = { spec: null, analyses: {}, busy: false, model: null, absorbed: null, pending: null, mode: 'jam', harmony: null, decks: null, epoch: 0, turn: 0, loadAbort: null, confirm: null, cards: new Set(), statusOwner: null, turnAbort: null, turnMeta: null, thinkingModel: '', writeError: null };
 
   const status = h('p', { class: 'daw__producer-status', role: 'status', 'aria-live': 'polite' });
   const youPlay = h('button', { type: 'button', class: 'button', text: 'You play', 'aria-pressed': 'false' });
@@ -234,13 +484,11 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
   const keep = h('button', { type: 'button', class: 'button button--primary', text: 'Keep it' });
   const reject = h('button', { type: 'button', class: 'button', text: 'Reject' });
   const details = h('ul', { class: 'daw__producer-list' });
-  const input = h('input', {
-    type: 'text', class: 'daw__talk-input', maxlength: '400', autocomplete: 'off', spellcheck: 'true',
-    'aria-label': 'Tell the Producer', placeholder: 'e.g. find the second chorus in the other song and put its vocals at bar 17',
-  });
-  const send = h('button', { type: 'submit', class: 'button button--primary', text: 'Send' });
-  const talk = h('form', { class: 'daw__talk', 'aria-label': 'Talk to the Producer' }, [input, send]);
-  const log = h('ol', { class: 'daw__talk-log', 'aria-label': 'Conversation with the Producer' });
+  // The chat panel (producer-chat.js) is the one conversation view: transcript,
+  // model and thinking choices, input, Thinking / Stop. The Producer below owns
+  // the turn; the panel owns only what is drawn and remembered per project.
+  const chat = mountProducerChat({ fetchJson: (url) => json(url), onStop: () => stopTurn(), onAnnounce });
+  const { input, send, form: talk, log } = chat;
   const modelLine = h('p', { class: 'daw__hint daw__talk-model', text: 'Checking the Producer’s model…' });
   const heardBox = h('details', { class: 'daw__heard' }, [h('summary', { text: 'What I heard in the songs' })]);
   container.replaceChildren(h('section', { class: 'daw__producer-card', 'aria-label': 'AI Producer' }, [
@@ -251,9 +499,8 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     nowKept,
     direct,
     restore,
-    talk,
     modelLine,
-    log,
+    chat.root,
     h('div', { class: 'daw__ins-actions' }, [hear, keep, reject]),
     details,
     status,
@@ -264,13 +511,8 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
   /** `owner` (an operation's guard) is remembered so only it may clear its own words. */
   function say(text, owner = null) { status.textContent = text; conv.statusOwner = owner; onAnnounce(text); }
 
-  function line(role, text, extra = '') {
-    log.append(h('li', { class: `daw__talk-${role}${extra ? ` ${extra}` : ''}`, text }));
-    log.dataset.lines = String(Number(log.dataset.lines || 0) + 1); // the log shows only the last 8
-    while (log.children.length > 8) log.firstElementChild.remove();
-    conv.history.push({ role: role === 'you' ? 'musician' : 'producer', text });
-    if (conv.history.length > 16) conv.history.splice(0, conv.history.length - 16);
-  }
+  // A line written after New or Open first starts that project's conversation.
+  function line(role, text, extra = '') { followArrangement(); return chat.line(role, text, extra); }
 
   /** Fields the musician changed since we last wrote them become theirs. */
   function noteHumanMoves() {
@@ -308,41 +550,48 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     rerender(); // the lane stops marking that curve as an idea
   }
 
-  /** The commands that put `target`'s untouched fields back to what they were before it, in reverse order. */
-  function restoreCommands(state, target) {
-    const commands = [];
-    for (const f of [...target.fields].reverse()) {
-      if (target.touched.has(f.key)) continue;
-      const v = target.before.get(f.key);
-      if (!same(f.read(state), v)) commands.push(...flat(f.command(state, v)));
-    }
-    return commands;
+  /** The commands that put `target`'s untouched fields back to what they were before it, in restore order. */
+  function restoreCommands(engine, target) {
+    const fields = restoreOrder([...target.fields].filter((f) => !target.touched.has(f.key)));
+    const built = buildCommands(engine, fields, (f) => target.before.get(f.key));
+    if (!built.ok) throw built.error;
+    return built.commands;
   }
 
   /**
    * Write `values(f)` to every field the musician has not touched, as ONE
-   * edit (or one step of a gesture). Going back runs the commands in reverse
-   * so a lengthened clip is restored only after its in-point has moved back.
+   * edit (or one step of a gesture). Going back uses the restore order (a
+   * clip's in-point and length before its fades) so a lengthened clip is
+   * restored only after its in-point has moved back. The batch is built
+   * against an evolving scratch state, so a split made by an earlier field is
+   * visible to a later one. A failed build or apply writes nothing and records
+   * the reason in conv.writeError.
    */
   function writeAll(values, reverse = false, gestureKey = null) {
-    const commands = [];
-    const wrote = [];
-    const ordered = reverse ? [...idea.fields].reverse() : idea.fields;
-    let state = session.state;
-    for (const f of ordered) {
-      if (idea.touched.has(f.key)) continue;
-      const v = values(f);
-      if (!same(f.read(state), v)) commands.push(...flat(f.command(state, v)));
-      wrote.push(f);
+    const untouched = idea.fields.filter((f) => !idea.touched.has(f.key));
+    const ordered = reverse ? restoreOrder(untouched) : untouched;
+    const built = buildCommands(session.edit, ordered, values);
+    if (!built.ok) {
+      conv.writeError = built.error;
+      return false;
     }
-    const ok = commands.length ? session.apply({ name: 'batch', args: { commands } }, gestureKey).ok : true;
+    const applied = built.commands.length
+      ? session.apply({ name: 'batch', args: { commands: built.commands } }, gestureKey)
+      : { ok: true };
+    if (!applied.ok) { conv.writeError = applied.error; return false; }
+    conv.writeError = null;
     // A Producer write (Hear it, Hear mine, Undo) during a load is not a hand edit.
-    if (ok && conv.loadBase) for (const f of wrote) conv.loadOwn.set(f.key, f.read(session.state));
+    if (conv.loadBase) for (const f of ordered) conv.loadOwn.set(f.key, f.read(session.state));
     // Remember what the project now holds (the edit API may round or clamp),
     // so only a real human move counts as one.
-    state = session.state;
-    if (ok) for (const f of wrote) idea.last.set(f.key, f.read(state));
-    return ok;
+    for (const f of ordered) idea.last.set(f.key, f.read(session.state));
+    return true;
+  }
+
+  /** The musician's words when a restore was refused: what could not be put back, and why. */
+  function restoreFailureText() {
+    const why = refusalText(conv.writeError).replace(/[.\s]+$/, '');
+    return `I could not put your version back: ${why}. The idea is still here and your own changes were kept.`;
   }
 
   /**
@@ -353,6 +602,8 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
    */
   function followArrangement() {
     if (conv.engine === session.edit) return;
+    // New or Open: a different project, a new conversation (history is per project).
+    if (conv.engine) chat.clear();
     conv.engine = session.edit;
     idea = null;
     conv.spec = null;
@@ -368,8 +619,10 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
 
   function sync() {
     followArrangement();
+    if (idea && ideaBankExpired()) dropBankExpiredIdea();
     noteHumanMoves();
     if (conv.confirm && !confirmStands(conv.confirm)) expireConfirm();
+    for (const c of [...conv.cards]) if (!cardStands(c)) closeCard(c);
     const ready = session.state.clips.length > 0;
     ask.disabled = !ready;
     askClip.disabled = !ready;
@@ -377,8 +630,9 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
       button.classList.toggle('is-on', on);
       button.setAttribute('aria-pressed', on ? 'true' : 'false');
     }
-    send.disabled = conv.busy;
-    input.disabled = conv.busy;
+    chat.setBusy(conv.busy, { model: conv.thinkingModel ?? '' });
+    // The model list is fetched the first time the panel is on screen.
+    if (container.isConnected && !container.closest('[hidden]')) void chat.ensureModels();
     showNow();
     hear.disabled = !idea || idea.hearing === 'kept';
     keep.disabled = !idea;
@@ -466,11 +720,13 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
       }
     }
     if (!proposal.fields.length) { say(proposal.refusal ?? empty); return false; }
-    const commands = proposal.fields.flatMap((f) => flat(f.command(session.state, f.value)));
+    const built = buildCommands(session.edit, proposal.fields, (f) => f.value);
+    if (!built.ok) { say(`The idea did not validate: ${refusalText(built.error)}`); return false; }
+    const commands = built.commands;
     const dry = commands.length ? session.edit.propose({ name: 'batch', args: { commands } }) : { status: 'pending' };
     if (dry.status !== 'pending') { say(`The idea did not validate: ${dry.errors?.[0]?.message ?? 'refused'}.`); return false; }
     const state = session.state;
-    for (const f of proposal.fields) f.clip = proposal.clipId !== undefined || f.key.endsWith(':clip');
+    for (const f of proposal.fields) f.clip = f.clip === true || proposal.clipId !== undefined || f.key.endsWith(':clip');
     idea = {
       fields: proposal.fields,
       before: new Map(proposal.fields.map((f) => [f.key, f.read(state)])),
@@ -479,6 +735,9 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
       hearing: 'mine',
       spec,
       rationale: proposal.rationale,
+      // The recordings (and stem sets) this idea's clips and lanes belong to.
+      // A replacement of any of them makes the idea stale, never a write.
+      identity: new Map([...ideaLanes(proposal.fields)].map((lane) => [lane, identityForLane(lane)])),
     };
     say(`Idea: ${proposal.rationale} Nothing changes until you press Hear it.`);
     sync();
@@ -495,14 +754,39 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     return true;
   }
 
+  /**
+   * A control idea carries the project generation of the claim it was made
+   * under. While an Open or New is pending the generation has moved, though
+   * the engine is the old one still: Hear it, Keep, Reject and Undo then
+   * refuse and say so, rather than write into a project that is being replaced.
+   */
+  function ideaGenerationMoved() {
+    if (!idea || idea.generation === undefined || idea.generation === session.generation) return false;
+    say('The arrangement is being opened or replaced, so I did nothing to that idea and set it aside. Ask me again.');
+    idea = null;
+    conv.spec = null;
+    sync();
+    rerender();
+    return true;
+  }
+
   function hearToggle() {
     if (ideaIsStale()) return false;
+    if (ideaGenerationMoved()) return false;
+    if (dropBankExpiredIdea()) { sync(); rerender(); return false; }
     if (!idea || idea.hearing === 'kept') return false;
     noteHumanMoves();
     if (!idea || idea.hearing === 'kept') return false;
     if (idea.hearing === 'idea') {
-      if (writeAll((f) => idea.before.get(f.key), true)) idea.hearing = 'mine';
-      say('Hearing your version.');
+      if (writeAll((f) => idea.before.get(f.key), true)) {
+        idea.hearing = 'mine';
+        say('Hearing your version.');
+      } else {
+        say(restoreFailureText());
+        sync();
+        rerender();
+        return false;
+      }
     } else {
       if (writeAll((f) => f.value)) idea.hearing = 'idea';
       else { say('The idea could not be applied as it stands; nothing changed.'); }
@@ -517,14 +801,24 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     return true;
   }
 
+  /** The clips an idea's fields belong to: a whole-clip field, or a control of an existing clip. */
+  const ownedClipIds = (fields) => [...new Set(fields.map((f) => (f.key.endsWith(':clip') ? f.key.slice(0, -5) : f.keptClip)).filter(Boolean))];
+
   function keepOrUndo() {
     if (ideaIsStale()) return false;
+    if (ideaGenerationMoved()) return false;
+    if (dropBankExpiredIdea()) { sync(); rerender(); return false; }
     if (!idea) return false;
     noteHumanMoves();
     if (!idea) return false;
     if (idea.hearing === 'kept') {
-      writeAll((f) => idea.before.get(f.key), true);
-      const owned = idea.fields.filter((f) => f.key.endsWith(':clip')).map((f) => f.key.slice(0, -5));
+      if (!writeAll((f) => idea.before.get(f.key), true)) {
+        say(restoreFailureText());
+        sync();
+        rerender();
+        return false;
+      }
+      const owned = ownedClipIds(idea.fields);
       if (conv.musicianClips) for (const id of owned) conv.musicianClips.delete(id);
       idea = null;
       conv.spec = null;
@@ -534,7 +828,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
       conv.spec = null;
       say('Kept your version. The idea was set aside.');
     } else {
-      const owned = idea.fields.filter((f) => f.key.endsWith(':clip')).map((f) => f.key.slice(0, -5));
+      const owned = ownedClipIds(idea.fields);
       conv.musicianClips = new Set([...(conv.musicianClips ?? []), ...owned]);
       conv.partIds = (conv.partIds ?? []).filter((id) => !conv.musicianClips.has(id));
       // What the musician keeps is theirs: Restore and Take back stop here.
@@ -554,16 +848,24 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
   }
 
   function rejectIdea() {
-    if (ideaIsStale()) return;
-    if (!idea) return;
+    if (ideaIsStale()) return false;
+    if (ideaGenerationMoved()) return false;
+    if (dropBankExpiredIdea()) { sync(); rerender(); return false; }
+    if (!idea) return false;
     noteHumanMoves();
-    if (!idea) return;
-    if (idea.hearing === 'idea') writeAll((f) => idea.before.get(f.key), true);
+    if (!idea) return false;
+    if (idea.hearing === 'idea' && !writeAll((f) => idea.before.get(f.key), true)) {
+      say(restoreFailureText());
+      sync();
+      rerender();
+      return false;
+    }
     idea = null;
     conv.spec = null;
     say('Idea rejected. Your arrangement is as it was.');
     sync();
     rerender();
+    return true;
   }
 
   youPlay.addEventListener('click', () => {
@@ -754,7 +1056,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     const viewOf = () => {
       if (!prior) return { engine: session.edit, state: session.state };
       const engine = session.edit.scratch();
-      const commands = restoreCommands(engine.state, prior);
+      const commands = restoreCommands(engine, prior);
       if (commands.length) engine.run({ name: 'batch', args: { commands } });
       return { engine, state: engine.state };
     };
@@ -865,7 +1167,9 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
       built = buildIdea(view.state, spec, ctx);
       if (handKeys.size && built.fields) built = { ...built, fields: built.fields.filter((f) => !handKeys.has(f.key)), rationale: built.rationale };
       if (built.refusal || built.needsSource) return { ok: false, text: built.refusal ?? 'Try that again.' };
-      const next = built.fields.flatMap((f) => flat(f.command(view.state, f.value)));
+      const builtNext = buildCommands(view.engine, built.fields, (f) => f.value);
+      if (!builtNext.ok) return { ok: false, text: refusalText(builtNext.error) };
+      const next = builtNext.commands;
       const check = next.length ? view.engine.propose({ name: 'batch', args: { commands: next } }) : { status: 'pending' };
       if (check.status !== 'pending') return { ok: false, text: refusalText(check.errors?.[0] ?? check.error) };
       if (!next.length) return { ok: true, text: 'That is already how it sounds.' };
@@ -898,7 +1202,12 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
       if (handKeys.size && built.fields) built = { ...built, fields: built.fields.filter((f) => !handKeys.has(f.key)), rationale };
       if (built.refusal || built.needsSource) { idea = old; writeAll((f) => f.value, false, key); session.endGesture(); return { ok: false, text: built.refusal ?? 'Try that again.' }; }
     }
-    const commands = built.fields.flatMap((f) => flat(f.command(session.state, f.value)));
+    const builtBatch = buildCommands(session.edit, built.fields, (f) => f.value);
+    if (!builtBatch.ok) {
+      if (wasHearing) { idea = old; writeAll((f) => f.value, false, key); session.endGesture(); }
+      return { ok: false, text: refusalText(builtBatch.error) };
+    }
+    const commands = builtBatch.commands;
     const dry = commands.length ? session.edit.propose({ name: 'batch', args: { commands } }) : { status: 'pending' };
     if (dry.status !== 'pending') {
       if (wasHearing) { idea = old; writeAll((f) => f.value, false, key); session.endGesture(); }
@@ -941,13 +1250,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
   async function commitIdea() {
     if (ideaIsStale()) return false;
     if (conv.mode === 'you-play') { say('You play is on, so I have not placed it.'); return false; }
-    if (conv.bank && bankStamp() !== conv.bank) {
-      idea = null;
-      conv.spec = null;
-      rerender();
-      say('The songs on the lanes changed, so I have not placed it.');
-      return false;
-    }
+    if (dropBankExpiredIdea()) { sync(); rerender(); return false; }
     if (idea && idea.hearing !== 'idea' && idea.hearing !== 'kept') {
       const next = followTempo(conv.spec);
       if (next && (next !== conv.spec || previewHitsKept())) {
@@ -960,14 +1263,9 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
 
   async function control(kind) {
     if (!idea) return 'There is no idea to do that with yet.';
+    if (dropBankExpiredIdea()) { sync(); rerender(); return 'The songs on the lanes changed, so I have set that idea aside. Nothing was applied.'; }
     if (kind === 'hear_idea') {
       if (conv.mode === 'you-play') return 'You play is on, so I have not placed it.';
-      if (conv.bank && bankStamp() !== conv.bank) {
-        idea = null;
-        conv.spec = null;
-        rerender();
-        return 'The songs on the lanes changed, so I have not placed it.';
-      }
       if (idea.hearing !== 'idea' && idea.hearing !== 'kept') {
         return (await commitIdea()) ? 'Hearing the idea.' : 'The idea could not be applied as it stands; nothing changed.';
       }
@@ -975,10 +1273,10 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     }
     if (kind === 'hear_mine') {
       if (idea.hearing === 'idea') {
-        return hearToggle() ? 'Hearing your version.' : 'Your edit stands. That level move is set aside.';
+        return hearToggle() ? 'Hearing your version.' : restoreFailureText();
       }
       // Kept means their mix is no longer what is playing. Undo for real, or the words are a lie.
-      if (idea.hearing === 'kept') { keepOrUndo(); return 'Back to your version from before the idea.'; }
+      if (idea.hearing === 'kept') { return keepOrUndo() ? 'Back to your version from before the idea.' : restoreFailureText(); }
       return 'Hearing your version.';
     }
     // While the preview is still theirs, Keep mine discards the idea. It must not apply it.
@@ -987,10 +1285,10 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
       if (idea.hearing === 'idea') { keepOrUndo(); return 'Kept it.'; }
       return 'There is nothing new to keep.';
     }
-    if (kind === 'reject') { rejectIdea(); return 'Rejected. Your arrangement is as it was.'; }
+    if (kind === 'reject') { return rejectIdea() ? 'Rejected. Your arrangement is as it was.' : restoreFailureText(); }
     if (kind === 'undo_idea') {
-      if (idea.hearing === 'kept') keepOrUndo(); else rejectIdea();
-      return 'Undone. Back to your version.';
+      const done = idea.hearing === 'kept' ? keepOrUndo() : rejectIdea();
+      return done ? 'Undone. Back to your version.' : restoreFailureText();
     }
     return '';
   }
@@ -1108,6 +1406,45 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
       const group = session.groups()[key];
       return `${group?.trackId ?? ''}:${group?.stemSetId ?? ''}`;
     }).join('|');
+  }
+
+  /** The recording and stem set a lane belongs to, as one comparable string. */
+  function identityForLane(lane) {
+    if (!Number.isInteger(lane) || lane < 0 || lane > 7) return null;
+    const group = session.groups()[lane < 4 ? 'A' : 'B'];
+    return group ? `${group.trackId ?? ''}:${group.stemSetId ?? ''}` : null;
+  }
+
+  /** Every lane an idea's fields touch: lane property, clip control or new clip. */
+  function ideaLanes(fields) {
+    const lanes = new Set();
+    for (const f of fields) {
+      if (f.envelope && Number.isInteger(f.trackIndex)) { lanes.add(f.trackIndex); continue; }
+      const m = /^(\d+):([A-Za-z]+)$/.exec(String(f.key));
+      if (m && Object.prototype.hasOwnProperty.call(TRACK_PROPS, m[2])) { lanes.add(Number(m[1])); continue; }
+      const prefix = String(f.key).split(':')[0];
+      const clip = f.keptClip ? clipOf(session.state, f.keptClip) : clipOf(session.state, prefix);
+      if (clip) { lanes.add(clip.trackIndex); }
+      // A move idea touches its destination lane as well as where the clip is now.
+      if (f.value?.exists && Number.isInteger(f.value.trackIndex)) lanes.add(f.value.trackIndex);
+    }
+    return lanes;
+  }
+
+  /** True when a song an idea touches has been replaced since it was offered. */
+  function ideaBankExpired() {
+    if (!idea?.identity) return false;
+    for (const [lane, was] of idea.identity) if (identityForLane(lane) !== was) return true;
+    return false;
+  }
+
+  /** Set the waiting idea aside with a plain sentence; nothing is applied. */
+  function dropBankExpiredIdea() {
+    if (!ideaBankExpired()) return false;
+    idea = null;
+    conv.spec = null;
+    say('The songs on the lanes changed, so I have set that idea aside. Nothing was applied.');
+    return true;
   }
 
   function rememberWrite(beforeWrite, beforeRevision, count) {
@@ -1666,6 +2003,8 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     for (const a of plan.actions) {
       if (a?.type === 'bring_in' && (a.group === 'A' || a.group === 'B')) banks.add(a.group);
       if (a?.type === 'propose') { banks.add('A'); banks.add('B'); }
+      // A control names clips and lanes from the session text read at Send: both banks.
+      if (a?.type === 'control') { banks.add('A'); banks.add('B'); }
     }
     return [...banks];
   }
@@ -1689,7 +2028,11 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     return held.filter(([, id]) => seen.has(id)).map(([g]) => g);
   }
   /** True when a plan places an idea: its answer depends on both songs and the shared tempo. */
-  const needsTempo = (plan) => plan.actions.some((a) => a?.type === 'propose');
+  const needsTempo = (plan) => plan.actions.some((a) => a?.type === 'propose') || ctlIdeaCommands(plan).length > 0;
+  /** The registry's lists may be arrays or absent: read them the same way. */
+  const ctlList = (v) => (Array.isArray(v) ? v : v ? [v] : []);
+  const ctlIdeaCommands = (plan) => ctlList(plan.ctl?.idea?.commands);
+  const saidList = (said) => ctlList(said).map((t) => String(t ?? '').trim()).filter(Boolean);
   /** Which recording (and stem set) each bank holds, as one comparable string. */
   const identityOf = (groups) => ['A', 'B'].map((g) => `${groups[g]?.trackId ?? ''}:${groups[g]?.stemSetId ?? ''}`).join('|');
 
@@ -1726,24 +2069,37 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
   async function selectorBody({ message, project, intentCtx, spec, guard }) {
     if (guard.status() !== 'retired') say(SEARCHING, guard);
     let answer;
+    const pick = chat.selection();
+    const asked = { think: pick.think, ...(pick.model ? { model: pick.model } : {}) };
+    const startedAt = Date.now();
     try {
       answer = await json('/api/producer/agent', {
         method: 'POST', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ message, project, history: conv.history.slice(-8) }),
+        body: JSON.stringify({ message, project, history: chat.history.forModel(), ...asked }),
+        signal: conv.turnAbort?.signal,
       });
     } catch (err) {
+      conv.asking = false;
       // A turn that was overtaken never falls back to Converse, whatever the failure was.
       if (guard.status() === 'retired') return true;
-      if (err.status === undefined || err.status === 503) return false; // fall back to converse
+      // A model the musician selected is the model they get: its failure is shown
+      // in the chat (the caller's catch), never quietly answered by another route.
+      if (pick.model) throw err;
+      if (err.status === undefined || err.status === 503) return false; // the default model's Selector is unavailable: converse
       throw err;
     }
+    conv.asking = false;
     if (guard.status() === 'retired') return true;
+    // Which model answered, how it thought and how long it took: shown small under the turn.
+    const answeredBy = typeof answer?.model === 'string' ? answer.model : (answer?.model?.name ?? pick.model);
+    conv.turnMeta = { model: answeredBy || conv.model?.model || '', think: answer?.think ?? pick.think, seconds: answer?.seconds ?? (Date.now() - startedAt) / 1000 };
+    if (answeredBy) chat.markTried(answeredBy);
     const plan = {
       actions: Array.isArray(answer?.actions) ? answer.actions : [],
       steps: Array.isArray(answer?.steps) ? answer.steps : [],
       notes: (Array.isArray(answer?.notes) ? answer.notes : []).map((n) => String(n ?? '').trim()).filter(Boolean),
       refused: (Array.isArray(answer?.refused) ? answer.refused : []).filter((r) => r && typeof r === 'object'),
-      model: answer?.model,
+      model: typeof answer?.model === 'string' ? { name: answer.model } : answer?.model,
       message, intentCtx,
     };
     plan.reads = banksRead(plan.steps, project);
@@ -1757,6 +2113,33 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     if (imports.length && typeof bringIn !== 'function') {
       show('Bringing a song in from here is not available, so I have not placed anything.', 'is-error');
       return true;
+    }
+    // Studio controls (mixer, transport, clips, tempo ...): the registry sorts them by tier.
+    const controls = plan.actions.filter((a) => a?.type === 'control');
+    if (controls.length) {
+      const reg = await getRegistry();
+      if (guard.status() === 'retired') return true;
+      if (!reg || typeof reg.planTurn !== 'function') {
+        show('The Studio controls are not available here, so I have not changed anything.', 'is-error');
+        return true;
+      }
+      try {
+        if (typeof reg.loadActions === 'function') await reg.loadActions();
+        plan.ctl = await reg.planTurn(controls, { session });
+        plan.reg = reg;
+      } catch (err) {
+        if (guard.status() === 'retired') return true;
+        show(`I could not read those controls, so I have changed nothing: ${String(err?.message ?? err).replace(/[.\s]+$/, '')}.`, 'is-error');
+        return true;
+      }
+      if (guard.status() === 'retired') return true;
+      // One refused control refuses the turn whole: half of a request that
+      // was meant as one move is worse than none.
+      const refused = ctlList(plan.ctl.refused);
+      if (refused.length) {
+        show([...refused.map((r) => sentenceEnd(r.said || 'That control was refused')), 'I have not changed anything.'].join(' '), 'is-error');
+        return true;
+      }
     }
     // The answer was planned against the banks as they were at Send. If any
     // bank its actions touch (or a propose references) changed while the model
@@ -1878,7 +2261,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
         } else if (action?.type === 'transport' && (action.op === 'play' || action.op === 'stop')) {
           if (action.op === 'play') {
             if (failed || plan.refused.length) { account.push('I did not start playback.'); played = false; failed = true; continue; }
-            played = Boolean(await startPlay({ token: guard.token }));
+            played = Boolean(await startPlay({ token: guard.token, alive: () => guard.status() !== 'retired' }));
             if (guard.status() === 'retired') return;
             if (!played) { failed = true; account.push(guard.status() === 'changed' ? CHANGED : 'Play did not start.'); }
           } else {
@@ -1893,6 +2276,70 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
         const what = TOOL_WORDS[action?.type] ?? 'carry on';
         account.push(`I could not ${what}: ${String(err?.message ?? err).replace(/[.\s]+$/, '')}.`);
         break;
+      }
+    }
+    if (guard.status() === 'retired') return;
+    // Studio controls come after any song or idea this turn placed: the idea
+    // first (nothing sounds until Hear it), then the free moves, then the cards
+    // that wait for the musician's own press.
+    if (plan.ctl && !failed) {
+      const ctl = plan.ctl;
+      const ideaCommands = ctlIdeaCommands(plan);
+      if (ideaCommands.length) {
+        if (proposed) {
+          // One idea per turn: this turn's Selector idea already holds it. The
+          // control changes are refused, not merged, and the musician is told.
+          account.push('I can place one idea per turn, and this turn already has one, so I have set the control changes aside. Ask for them again once you have heard it.');
+        } else if (idea?.hearing === 'idea') {
+          account.push('An idea is on the lanes right now. Keep it or press Hear mine, then ask again; I have not placed this one.');
+        } else {
+          const built = controlIdeaFields(session, ideaCommands);
+          const said = saidList(ctl.idea?.said).map((t) => t.replace(/[.\s]+$/, ''));
+          const applied = ctlList(ctl.idea?.applied);
+          if (built.refusal) {
+            failed = true;
+            account.push(`No idea was built: ${built.refusal.replace(/[.\s]+$/, '')}.`);
+          } else {
+            conv.spec = null;
+            // Only the controls whose command changes the draft are claimed.
+            const text = said.filter((_, i) => applied[i] !== false).join('; ') || built.rationale;
+            if (offer({ fields: built.fields, rationale: text }, 'Nothing to change.', null)) {
+              idea.generation = guard.token.generation; // the project this idea was made for
+              proposed = true;
+              rationale = text;
+              account.push(`Idea: ${text}. Press Hear it to listen.`);
+            } else {
+              failed = true;
+              account.push(`No idea was built: ${status.textContent.replace(/[.\s]+$/, '')}.`);
+            }
+          }
+        }
+      }
+      let free = ctlList(ctl.free);
+      // A refused control anywhere in the turn stops Play: half a request is not played.
+      if (plan.refused.length && free.some((item) => item.kind === 'transport' && item.op === 'play')) {
+        free = free.filter((item) => !(item.kind === 'transport' && item.op === 'play'));
+        account.push('I did not start playback.');
+      }
+      if (free.length && !failed) {
+        // Play goes through the panel's own Play (exclusive-play first); the guard stops a retired turn after each await.
+        const results = await plan.reg.runFree(free, { session, token: guard.token, play: startPlay, guard });
+        if (guard.status() === 'retired') return;
+        // The registry re-claims after its own edits; later steps use that token.
+        if (results?.token) guard.adopt(results.token);
+        const seen = new Set();
+        for (const r of ctlList(results)) {
+          if (r?.ok === false) failed = true;
+          const said = r?.said ? sentenceEnd(r.said) : '';
+          if (said && !seen.has(said)) { seen.add(said); account.push(said); } // a failed batch repeats its reason on every item
+        }
+      }
+      if (!failed) {
+        const items = [...free, ...ctlList(ctl.idea?.items), ...ctlList(ctl.confirm), ...ctlList(ctl.owner)];
+        for (const item of items) {
+          const why = String(item?.why ?? '').replace(/\s+/g, ' ').trim().slice(0, 300);
+          if (why) whys.push(`Why: ${sentenceEnd(why)}`);
+        }
       }
     }
     if (guard.status() === 'retired') return;
@@ -1915,12 +2362,15 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
         outcome.push(session.isPlaying() ? 'Your arrangement is playing.' : 'Nothing is playing.');
       }
       const said = outcome.filter(Boolean).join(' ');
-      const remark = actions.length && !actions.some((a) => a?.type === 'propose' || a?.type === 'transport') ? plan.reply : '';
+      const remark = actions.length && !actions.some((a) => a?.type === 'propose' || a?.type === 'transport' || a?.type === 'control') ? plan.reply : '';
       const first = said || (actions.length ? '' : plan.reply);
+      const cardsDue = ctlList(plan.ctl?.confirm).length + ctlList(plan.ctl?.owner).length > 0;
       if (first) { show(first, actions.length ? 'is-local' : 'is-agent'); }
+      else if (plan.ctl && !cardsDue) show('That is already how it is, so I have changed nothing.', 'is-local');
       if (whys.length) { line('producer', whys.join(' '), 'is-local'); say(whys.join(' ')); }
       if (remark && remark !== first) { if (first) { line('producer', remark, 'is-agent'); say(remark); } else show(remark, 'is-agent'); }
       if (plan.notes.length) { line('producer', plan.notes.join(' '), 'is-local'); say(plan.notes.join(' ')); }
+      if (plan.ctl) offerControlCards(plan, guard);
       return;
     }
     // Something did not happen: the model's words may claim it did, so the
@@ -1981,7 +2431,105 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     c.note.textContent = chose === 'replace' ? 'You chose Replace.' : chose === 'keep' ? 'You chose Keep.' : 'This request has expired';
     if (conv.confirm === c) conv.confirm = null;
   }
-  function expireConfirm() { if (conv.confirm) closeConfirm(conv.confirm); }
+  function expireConfirm() {
+    if (conv.confirm) closeConfirm(conv.confirm);
+    for (const c of [...conv.cards]) closeCard(c);
+  }
+
+  // ------------------------------------------------------------ control cards
+
+  const CARD_WORDS = {
+    clip_delete: { yes: 'Delete clip', no: 'Keep it' },
+    new_project: { yes: 'Start a new arrangement', no: 'Keep this one' },
+    open_arrangement: { yes: 'Open that arrangement', no: 'Stay here' },
+    save: { yes: 'Save over it', no: 'Do not save' },
+  };
+  /** "Delete clip X." becomes the question the card asks. */
+  const questionOf = (said) => `${String(said ?? 'Go ahead').trim().replace(/[.?!\s]+$/, '')}?`;
+
+  function cardStands(c) { return c.open && conv.epoch === c.epoch && session.owns(c.token); }
+
+  function closeCard(c, chose = null) {
+    if (!c.open) return;
+    c.open = false;
+    c.yesBtn.disabled = true;
+    c.noBtn.disabled = true;
+    c.note.textContent = chose === 'yes' ? `You chose ${c.yesBtn.textContent}.` : chose === 'no' ? `You chose ${c.noBtn.textContent}.` : 'This request has expired';
+    conv.cards.delete(c);
+  }
+
+  /**
+   * A control that needs the musician's yes: one question, two buttons named
+   * for what pressing each does. Nothing runs until Yes is pressed, and then
+   * only if the project, both banks and the tempo are still what the question
+   * was asked about.
+   */
+  function offerConfirmCard(reg, item) {
+    const words = CARD_WORDS[item.name] ?? {};
+    const question = questionOf(item.ask || item.said);
+    const li = line('producer', question, 'is-local is-confirm');
+    const yesBtn = h('button', { type: 'button', class: 'button button--primary', text: words.yes ?? 'Do it' });
+    const noBtn = h('button', { type: 'button', class: 'button', text: words.no ?? 'Not now' });
+    const note = h('span', { class: 'daw__confirm-note', role: 'status' });
+    const group = h('div', { class: 'daw__confirm', role: 'group', 'aria-label': question }, [yesBtn, noBtn, note]);
+    li.append(group);
+    const c = { open: true, group, yesBtn, noBtn, note, epoch: conv.epoch, token: session.claim(['A', 'B'], { tempo: true }) };
+    conv.cards.add(c);
+    say(question);
+    noBtn.addEventListener('click', () => {
+      if (!c.open) return;
+      closeCard(c, 'no');
+      const text = 'I have changed nothing.';
+      line('producer', text, 'is-local');
+      say(text);
+    });
+    yesBtn.addEventListener('click', async () => {
+      if (!c.open) return;
+      if (!cardStands(c) || conv.busy) { closeCard(c); return; }
+      closeCard(c, 'yes');
+      // The turn and project epoch the press was made in. A later Send, New or
+      // Open retires this confirmation: it is re-asked after the destination
+      // lookup and immediately before Save's PUT.
+      const pressTurn = conv.turn;
+      const pressEpoch = conv.epoch;
+      const alive = () => conv.turn === pressTurn && conv.epoch === pressEpoch && session.owns(c.token);
+      let result;
+      try { result = await reg.runConfirmed(item, { session, token: c.token, alive }); } catch (err) { result = { ok: false, said: `I could not do that: ${String(err?.message ?? err)}` }; }
+      const text = sentenceEnd(result?.said || (result?.ok ? 'Done' : 'That did not happen'));
+      line('producer', text, result?.ok === false ? 'is-error' : 'is-local');
+      say(text);
+      sync();
+    });
+  }
+
+  /** A press that stays the musician's: the card is ready, and only their click runs it. */
+  function offerOwnerCard(reg, item) {
+    let ready = null;
+    try { ready = reg.ownerButton(item, { panel }); } catch { ready = null; }
+    const said = sentenceEnd(item.said || 'That is yours to press');
+    if (!ready || typeof ready.run !== 'function') {
+      line('producer', `${said} It is not available from here.`, 'is-local');
+      return;
+    }
+    const li = line('producer', `${said} I have got it ready; the button is yours to press.`, 'is-local is-owner');
+    const go = h('button', { type: 'button', class: 'button button--primary', text: String(ready.label || 'Go') });
+    const note = h('span', { class: 'daw__confirm-note', role: 'status' });
+    li.append(h('div', { class: 'daw__confirm', role: 'group', 'aria-label': String(ready.label || 'Your button') }, [go, note]));
+    go.addEventListener('click', async () => {
+      go.disabled = true;
+      try {
+        const out = await ready.run();
+        note.textContent = typeof out === 'string' ? out : out?.said ?? '';
+        if (out && out.ok === false) note.dataset.state = 'error';
+      } catch (err) { note.textContent = `That did not work: ${String(err?.message ?? err)}`; }
+      go.disabled = false;
+    });
+  }
+
+  function offerControlCards(plan) {
+    for (const item of ctlList(plan.ctl?.confirm)) offerConfirmCard(plan.reg, item);
+    for (const item of ctlList(plan.ctl?.owner)) offerOwnerCard(plan.reg, item);
+  }
 
   function pressKeep(c) {
     if (!c.open) return;
@@ -2015,6 +2563,21 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
       guard.done();
       if (live()) { conv.busy = false; sync(); }
     }
+  }
+
+  /**
+   * Whether Send asks the Selector (the agent route). The model the musician
+   * selected decides: a usable one goes to the agent unless the server says the
+   * Selector is switched off (TWOBECOMEONE_PRODUCER_AGENT=0, `agentOff`). With
+   * no model selected (the list is not loaded) the default's own `agent` flag
+   * still applies, as before.
+   */
+  function agentRoute() {
+    if (conv.model?.agentOff === true) return false;
+    const pick = chat.selection();
+    const entry = pick.model ? (chat.models() ?? []).find((m) => m.name === pick.model) : null;
+    if (entry) return entry.usable !== false && entry.tools !== false;
+    return conv.model?.agent === true;
   }
 
   async function converse(text) {
@@ -2058,6 +2621,10 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
       line('producer', reply, kind);
       say(reply);
     };
+    conv.turnAbort = new AbortController();
+    conv.turnMeta = null;
+    conv.asking = true;
+    conv.thinkingModel = chat.selection().model || conv.model?.model || '';
     conv.busy = true;
     sync();
     line('you', message);
@@ -2095,7 +2662,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
       if (!Object.keys(groups).length) {
         // Empty lanes are exactly when the Selector is useful: it can find a
         // song and bring it in. Without it, the old guidance stands.
-        if (conv.model?.agent && conv.mode !== 'decks' && await selectorTurn({ message, project, intentCtx, live, spec, token: sendToken })) return;
+        if (agentRoute() && conv.mode !== 'decks' && await selectorTurn({ message, project, intentCtx, live, spec, token: sendToken })) return;
         answer('Bring a song onto the lanes first, then tell me what to do with it.');
         return;
       }
@@ -2168,13 +2735,16 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
       if (!live()) return;
       say('Thinking…');
       conv.askedModel = true;
-      if (conv.model?.agent && await selectorTurn({ message, project, intentCtx, live, spec, token: sendToken })) return;
+      if (agentRoute() && await selectorTurn({ message, project, intentCtx, live, spec, token: sendToken })) return;
       if (!sameProject()) return;
       // The Selector was unavailable. Converse describes the project as it is NOW.
       ({ groups, spec, project } = describe());
+      conv.asking = true;
+      const pick = chat.selection();
       const modelAnswer = await json('/api/producer/converse', {
         method: 'POST', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ message, project, history: conv.history.slice(-8) }),
+        body: JSON.stringify({ message, project, history: chat.history.forModel(), think: pick.think, ...(pick.model ? { model: pick.model } : {}) }),
+        signal: conv.turnAbort?.signal,
       });
       if (!sameProject()) return;
       await analysesFor(groups);
@@ -2185,15 +2755,36 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     } catch (err) {
       const text = err.status === 503
         ? `The Producer's model isn't answering (${err.message}). Every edit still works by hand.`
-        : `Something went wrong: ${err.message}`;
+        : err.code === 'PRODUCER_MODEL_REFUSED' || err.code === 'PRODUCER_THINK_REFUSED'
+          ? `That setting was refused, so I did nothing: ${String(err.message).replace(/[.\s]+$/, '')}. Choose another in the model list.`
+          : `Something went wrong: ${err.message}`;
       answer(text, 'is-error');
     } finally {
       if (live()) {
         conv.busy = false;
+        conv.asking = false;
         sync();
+        chat.finishTurn(conv.turnMeta);
         if (conv.askedModel) { conv.askedModel = false; void refreshModel(); }
       }
     }
+  }
+
+  /** Stop: the request is aborted and the turn writes nothing more. */
+  function stopTurn() {
+    if (!conv.busy) return;
+    const waiting = conv.asking;
+    conv.turn += 1;
+    conv.epoch += 1;
+    conv.turnAbort?.abort();
+    conv.loadAbort?.abort();
+    conv.busy = false;
+    conv.asking = false;
+    const text = waiting ? 'Stopped before the model answered. I have done nothing.' : 'Stopped. I will do nothing more.';
+    line('producer', text, 'is-local');
+    say(text);
+    sync();
+    if (input.isConnected) input.focus();
   }
 
   talk.addEventListener('submit', (ev) => {
@@ -2224,7 +2815,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     if (sig !== lastGroups) { lastGroups = sig; void analysesFor(groups).catch(() => {}); }
   }, 500);
   return {
-    dispose: () => container.ownerDocument.defaultView.clearInterval(timer),
+    dispose: () => { container.ownerDocument.defaultView.clearInterval(timer); chat.dispose(); },
     /** The idea's clips that are not playing yet, for the timeline outline. */
     preview: () => (idea && idea.hearing === 'mine' ? idea.fields.filter((f) => f.preview && !idea.touched.has(f.key)).map((f) => f.preview) : []),
     /**
@@ -2248,6 +2839,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
       sync(); // notes the hand move and refreshes Hear it / Keep at once
     },
     converse,
+    get chat() { return chat; },
     get idea() { return idea; },
     get spec() { return conv.spec; },
   };

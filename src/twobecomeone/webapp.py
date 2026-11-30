@@ -266,11 +266,21 @@ class SectionCorrectionBody(BaseModel):
     sections: list[dict[str, Any]] = Field(min_length=1, max_length=64)
 
 
+class ProducerHistoryItem(BaseModel):
+    """One earlier turn of the conversation: who spoke, and the words shown."""
+
+    model_config = ConfigDict(extra="forbid")
+    role: Literal["musician", "producer"]
+    text: str = Field(max_length=600)
+
+
 class ConverseBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     message: str = Field(min_length=1, max_length=400)
     project: dict[str, Any]
-    history: list[dict[str, Any]] = Field(default_factory=list, max_length=16)
+    history: list[ProducerHistoryItem] = Field(default_factory=list, max_length=16)
+    model: str | None = Field(default=None, max_length=200)
+    think: Literal["off", "on", "low", "medium", "high"] = "off"
 
 
 class ChorusFitSection(BaseModel):
@@ -722,9 +732,25 @@ def create_app(data_dir: str | Path | None = None, *, bind_host: str | None = No
     def producer_model():
         return producer_brain.status()
 
+    @app.get("/api/producer/models")
+    def producer_models():
+        """The models the loopback daemon can run, and why one cannot be used."""
+        try:
+            return producer_brain.list_models()
+        except producer_brain.ProducerUnavailable as exc:
+            err = UserError(str(exc), code=exc.code)
+            err.status = 503 if exc.code == "PRODUCER_MODEL_UNAVAILABLE" else 422
+            raise err from exc
+
     @app.post("/api/producer/creative")
     def producer_creative(body: ConverseBody):
-        """Classify one sentence. The model does not receive audio or edit the project."""
+        """Classify one sentence. The model does not receive audio or edit the project.
+
+        Creative deliberately keeps the configured local classifier
+        (``classify_creative`` reads ``config()``): it is the arrangement's
+        fixed move router, not the conversation, so it does not honour
+        ``body.model``/``body.think``. Those controls belong to the chat.
+        """
         try:
             return producer_brain.classify_creative(body.message)
         except producer_brain.ProducerUnavailable as exc:
@@ -739,10 +765,17 @@ def create_app(data_dir: str | Path | None = None, *, bind_host: str | None = No
             if key in ("A", "B") and isinstance(group, dict) and isinstance(group.get("trackId"), str):
                 analyses[key] = listening.for_track(service, group["trackId"], compute=True)
         try:
-            return producer_brain.converse(body.message, body.project, analyses, body.history)
+            return producer_brain.converse(
+                body.message, body.project, analyses,
+                [item.model_dump() for item in body.history],
+                model=body.model, think=body.think,
+            )
         except producer_brain.ProducerUnavailable as exc:
             err = UserError(str(exc), code=exc.code)
-            err.status = 503 if exc.code == "PRODUCER_MODEL_UNAVAILABLE" else 422
+            err.status = 503 if exc.code == "PRODUCER_MODEL_UNAVAILABLE" else (
+                400 if exc.code in ("PRODUCER_EMPTY", "PRODUCER_MODEL_REFUSED",
+                                    "PRODUCER_THINK_REFUSED") else 422
+            )
             raise err from exc
 
     @app.post("/api/producer/agent")
@@ -753,11 +786,15 @@ def create_app(data_dir: str | Path | None = None, *, bind_host: str | None = No
         browser carries them out through the musician's own paths.
         """
         try:
-            return producer_agent.run(body.message, body.project, body.history, service=service)
+            return producer_agent.run(
+                body.message, body.project, [item.model_dump() for item in body.history],
+                service=service, model=body.model, think=body.think,
+            )
         except producer_brain.ProducerUnavailable as exc:
             err = UserError(str(exc), code=exc.code)
             err.status = 503 if exc.code == "PRODUCER_MODEL_UNAVAILABLE" else (
-                400 if exc.code == "PRODUCER_EMPTY" else 422
+                400 if exc.code in ("PRODUCER_EMPTY", "PRODUCER_MODEL_REFUSED",
+                                    "PRODUCER_THINK_REFUSED") else 422
             )
             raise err from exc
 

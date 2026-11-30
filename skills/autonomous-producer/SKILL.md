@@ -68,6 +68,22 @@ An AI proposal is not the musician's decision. Only Keep it adds the idea clip i
 - More energy measures from where the vocal sits now (`planAsPlaced`). When nothing can change, it says so and writes nothing.
 - `creativeDirection` is a keyword map. The reply quotes the word it read and says no model was used. `producer_brain.status` reports `answered` from the last real call. A model that `/api/tags` lists and that crashes on load is unavailable.
 
+### The conversation and the control list (Selector 1.5)
+
+Contract: `docs/selector-phase-1-5-contract.md`.
+
+- **One list of controls.** `js/arrangement/actions.json` lists every control the Producer may use. Both `producer_agent.py` (the tool list) and `action-registry.js` (the browser) read it. Add a control there, never as a second path. Each control runs the same `DawSession`/`EditEngine` call as the musician's button.
+- **Four tiers:**
+  - free: runs at once as one undo step;
+  - idea: dry-run with `propose`, then offered with Hear it / Keep;
+  - confirm: a two-button card;
+  - owner: the Producer gets the musician's own button ready and never presses it (Export, Full length).
+- **A turn with any idea control is one idea.** Its free mixer edits join that idea, so nothing changes before Hear it. Build the batch step by step against the draft state, not the starting state; otherwise a split, or a trim before a fade, is refused.
+- **Every idea field needs a restore and an ownership check,** master level included. A field the musician moves after the idea arrives is theirs. A failed Undo, Hear mine or Reject keeps the idea and says why; it never says "Back to your version".
+- **Heard words never reach a tool-capable turn.** A tool can copy a lyric into a lane name that a later cloud turn reads. Producer replies are never sent to a cloud model either.
+- **Errors and the model list:** model and daemon errors are fixed public sentences, so a path never reaches the page. The drop-down comes from `/api/tags` and `/api/show`; the deny list applies to the model actually used, default included.
+- **Guards:** carry the turn guard through every await, and check it last, just before the engine starts and just before Save's PUT.
+
 ## Procedure
 
 1. Add a frontend test that fails on the previous producer before changing it.

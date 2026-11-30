@@ -724,14 +724,17 @@ export class DawSession {
   }
 
   /**
-   * @param {{token?: object}} [guard] the caller's ownership. The project it
-   *   was made for must still be the open one at every await: a Play asked
-   *   for by a retired operation starts nothing.
+   * @param {{token?: object, alive?: () => boolean}} [guard] the caller's
+   *   ownership and its own liveness (a turn id + project epoch). The project
+   *   and every claimed bank must still be current at each await, and `alive`
+   *   must still say yes immediately before the engine actually starts: a
+   *   Play asked for by a retired turn starts nothing.
    */
-  async play({ token } = {}) {
+  async play({ token, alive } = {}) {
     // The caller's FULL ownership (project and every claimed bank), not just
     // the project: an edit to a claimed bank while Play waited retires it.
-    const mine = () => !token || this.owns(token);
+    // `alive` carries the turn's own retirement (Stop, a newer Send).
+    const mine = () => (!token || this.owns(token)) && (typeof alive !== 'function' || alive());
     if (!mine()) return false;
     if (!this.edit.state.clips.length) {
       this.say('notice', 'NOTHING_TO_PLAY', 'bring stems onto the lanes first');
@@ -840,10 +843,32 @@ export class DawSession {
     return (await res.json()).items ?? [];
   }
 
-  async save(name = this.projectName) {
+  /**
+   * Save the open arrangement. With no options this is the musician's Save:
+   * it writes the open arrangement's own id (or a fresh one the first time).
+   *   { newId: true }  SAVE AS: write a NEW id and refuse if that id already
+   *                    exists, so no saved arrangement is ever overwritten.
+   *   { id }           overwrite THAT saved arrangement (a confirmed save-over).
+   *   { alive }        the calling turn's liveness: asked after the id lookup
+   *                    and immediately before the PUT, so a retired turn (Stop,
+   *                    a newer Send, New, Open) writes nothing.
+   * Either way the open arrangement becomes the one just written.
+   */
+  async save(name = this.projectName, { newId = false, id: overwriteId = null, alive = null } = {}) {
     const label = String(name || '').trim() || 'Untitled arrangement';
     const rand = this.deps.randomId ?? (() => Math.random().toString(36).slice(2, 8));
-    const id = this.projectId ?? `${slug(label)}-${rand()}`;
+    const live = () => typeof alive !== 'function' || alive();
+    const retired = () => Object.assign(new Error('you had moved on to a newer request'), { code: 'RETIRED_TURN' });
+    let id;
+    if (overwriteId) id = overwriteId;
+    else if (newId) {
+      id = `${slug(label)}-${rand()}`;
+      if ((await this.listSaved()).some((s) => s?.id === id)) {
+        throw Object.assign(new Error(`a saved arrangement with the id ${id} already exists, so I did not overwrite it`), { code: 'SAVE_EXISTS' });
+      }
+      if (!live()) throw retired();
+    } else id = this.projectId ?? `${slug(label)}-${rand()}`;
+    if (!live()) throw retired();
     const revision = this.edit.revision;
     const res = await this.deps.fetchImpl(`/api/arrangements/${id}`, {
       method: 'PUT',

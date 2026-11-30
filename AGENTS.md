@@ -447,6 +447,15 @@ Evidence and limits: `docs/studio-surgeon.md`.
   clip colour.
 - Arrangement document shortcuts ignore keys inside any `<dialog>`.
 
+### The Producer's conversation and controls (THE SELECTOR, Phase 1.5)
+
+Contract, review record and known limits: `docs/selector-phase-1-5-contract.md`.
+
+- The chat keeps the history: the last 8 messages, at most 6000 characters, each at most 600. Its model drop-down comes from the daemon (`GET /api/producer/models`, built from `/api/tags` and `/api/show`). A thinking selector appears only for a model that takes thinking: low, medium and high for gpt-oss, otherwise On.
+- The deny list applies to the model actually used, default included. `mistral-large-3:675b-cloud` is never allowed, and the mistral-large family is off unless the owner sets `TWOBECOMEONE_PRODUCER_ALLOW_MISTRAL=1`.
+- `js/arrangement/actions.json` is the one list of Producer controls. Tiers: free (one undo step), idea (propose, then Hear it / Keep), confirm (a two-button card), owner (the musician's own button, never pressed by the Producer). Every control runs the same `DawSession.apply` path as the musician's button.
+- The tool-using agent turn never sees heard words, and Producer replies are never sent to a cloud model.
+
 ## Static assets
 
 - There is no byte ceiling. Record the total uncompressed bytes under

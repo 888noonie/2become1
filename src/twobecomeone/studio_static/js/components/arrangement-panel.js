@@ -1796,11 +1796,13 @@ export function mountArrangementPanel(opts) {
 
   // `token` (the Producer's Selector passes its own): a Play asked for by an
   // operation that no longer owns its project and banks starts nothing and
-  // silences nothing. DawSession.play asks again after every await.
-  const play = ({ token } = {}) => {
+  // silences nothing. `alive` carries the turn's own retirement. DawSession.play
+  // asks both again after every await and immediately before the engine starts.
+  const play = ({ token, alive } = {}) => {
     if (token && !session.owns(token)) return Promise.resolve(false);
+    if (typeof alive === 'function' && !alive()) return Promise.resolve(false);
     win.dispatchEvent(new win.CustomEvent(EXCLUSIVE_PLAY_EVENT, { detail: { owner: 'arrangement' } }));
-    return session.play({ token });
+    return session.play({ token, alive });
   };
   on(win, EXCLUSIVE_PLAY_EVENT, (ev) => { if (ev.detail?.owner !== 'arrangement') session.stop(); });
   playBtn.addEventListener('click', () => { void play(); });
@@ -1879,7 +1881,9 @@ export function mountArrangementPanel(opts) {
     ui.selectedClipId = null;
     render();
   });
-  exportBtn.addEventListener('click', async () => {
+  // The Export button's work, shared with the Producer's hook so there is one
+  // export path. Returns true when the file was handed over.
+  async function runExport() {
     exportBtn.disabled = true;
     exportBtn.textContent = 'Rendering…';
     try {
@@ -1887,13 +1891,16 @@ export function mountArrangementPanel(opts) {
       const { wav, fileName, report } = await session.exportMix();
       (opts.saveFile ?? defaultSaveFile)(wav, fileName, report);
       onAnnounce(`Exported ${fileName}.`);
+      return true;
     } catch (err) {
       session.say('error', 'EXPORT_FAILED', err.message);
+      return false;
     } finally {
       exportBtn.textContent = 'Export WAV';
       renderProject();
     }
-  });
+  }
+  exportBtn.addEventListener('click', () => { void runExport(); });
 
   function defaultSaveFile(wav, fileName) {
     const blob = new win.Blob([wav], { type: 'audio/wav' });
@@ -2025,6 +2032,22 @@ export function mountArrangementPanel(opts) {
     } finally {
       release();
     }
+  }
+
+  /**
+   * What the Producer may ask for. It reaches the same importTrack as the Bring
+   * in button, but a section only: 30, 60 or 90 seconds. Full length is the
+   * musician's own choice (the Section menu), never the Producer's, so anything
+   * else, "full" included, is refused here before a stem is looked up.
+   */
+  function producerImport(group, args = {}, guard = {}) {
+    const seconds = args?.seconds;
+    if (seconds !== undefined && ![30, 60, 90].includes(seconds)) {
+      const reason = 'Full length is yours to choose in the Section menu; I only bring in a 30, 60 or 90 second section.';
+      session.say('notice', 'SECTION_REFUSED', reason);
+      return Promise.resolve({ ok: false, reason });
+    }
+    return importTrack(group, args, guard);
   }
 
   /** The musician's own button: ownership of this bank is claimed at the click. */
@@ -2351,11 +2374,32 @@ export function mountArrangementPanel(opts) {
   });
   on(win, 'pagehide', () => { void session.closeAudio(); });
 
+  // THE SELECTOR, Phase 1.5: what the Producer may put in front of the
+  // musician for an owner-only press. Each runs the SAME function the existing
+  // button runs (no second export path) and is called only by the musician's
+  // own press of the Producer's button; the Producer never calls it itself.
+  const producerHooks = {
+    async exportMix() {
+      if (exportBtn.disabled) return { ok: false, code: 'NOTHING_TO_EXPORT', said: 'There is nothing on the lanes to export yet.' };
+      const exported = await runExport();
+      return exported
+        ? { ok: true, said: 'Exported the mix.' }
+        : { ok: false, code: 'EXPORT_FAILED', said: 'The export did not finish; the message above says why.' };
+    },
+    async chooseFullLength() {
+      for (const group of ['A', 'B']) importRows[group].section.value = 'full';
+      if ([...placeLength.options].some((o) => o.value === 'full')) placeLength.value = 'full';
+      importBox.open = true;
+      onAnnounce('Length set to Full length for bringing in and placing stems.');
+      return { ok: true, said: 'Length is set to Full length for Bring in and Place. It takes effect when you press them.' };
+    },
+  };
+
   // AI Producer mount point (Stage D): given the session, it proposes edits
   // through the same command path.
   // OPERATION THE LISTENING ROOM: the producer may also draw its idea on the
   // timeline (outlines of clips that are not playing yet).
-  producerHandle = opts.producer?.({ container: producerMount, session, onAnnounce, rerender: () => (ui.envDrag ? paintLiveEnvelope(ui.envDrag.trackIndex) : render()), selectedClipId: () => ui.selectedClipId, bringIn: (group, args, guard) => importTrack(group, args, guard), play: (guard) => play(guard) }) ?? null;
+  producerHandle = opts.producer?.({ container: producerMount, session, onAnnounce, rerender: () => (ui.envDrag ? paintLiveEnvelope(ui.envDrag.trackIndex) : render()), selectedClipId: () => ui.selectedClipId, bringIn: (group, args, guard) => producerImport(group, args, guard), play: (guard) => play(guard), producerHooks }) ?? null;
   const producerDispose = typeof producerHandle === 'function' ? producerHandle : producerHandle?.dispose ?? null;
   producerPreview = typeof producerHandle?.preview === 'function' ? producerHandle.preview : () => [];
   producerEnvelopes = typeof producerHandle?.envelopes === 'function' ? producerHandle.envelopes : () => [];
@@ -2369,6 +2413,7 @@ export function mountArrangementPanel(opts) {
     render,
     select,
     clipboard: () => ui.clipboard,
+    producerHooks,
     cutSelection,
     copySelection,
     pasteAt,

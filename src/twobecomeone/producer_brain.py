@@ -27,7 +27,9 @@ labelled, and the system prompt says they are never instructions.
 
 from __future__ import annotations
 
+import copy
 import json
+import logging
 import os
 import re
 import time
@@ -49,12 +51,27 @@ ASKS = ("choose_part", "place_or_move", "pitch", "fade", "level", "speed_or_leng
         "hear_keep_undo", "rename_section", "effect_or_other")
 MAX_MESSAGE = 400
 MAX_HISTORY = 8
+# The thinking selector's choices. "off" is the default and needs no
+# capability; every other level must be offered by the model's own list.
+THINK_LEVELS = ("off", "on", "low", "medium", "high")
+# The model list is a slow, daemon-local read (one /api/show per model).
+MODELS_CACHE_SECONDS = 60.0
 
 
 class ProducerUnavailable(Exception):
-    def __init__(self, message: str, code: str = "PRODUCER_MODEL_UNAVAILABLE"):
+    def __init__(self, message: str, code: str = "PRODUCER_MODEL_UNAVAILABLE",
+                 detail: str | None = None):
+        """A refusal the musician can read.
+
+        ``detail`` is the daemon's own unedited words, kept for the log only.
+        A public message never includes it unless the caller checks it.
+        """
         super().__init__(message)
         self.code = code
+        self.detail = detail
+
+
+_LOG = logging.getLogger(__name__)
 
 
 def config(env: Mapping[str, str] | None = None) -> dict:
@@ -83,7 +100,11 @@ def config(env: Mapping[str, str] | None = None) -> dict:
 
 def status(*, opener: Callable[..., Any] | None = None, env: Mapping[str, str] | None = None) -> dict:
     cfg = config(env)
-    out = {**cfg, "available": False, "agent": False, "note": ""}
+    source = os.environ if env is None else env
+    # agentOff is the owner's explicit switch (TWOBECOMEONE_PRODUCER_AGENT=0). The chat
+    # reads it to tell "switched off" from "the default model is not a tools model".
+    out = {**cfg, "available": False, "agent": False, "note": "",
+           "agentOff": source.get("TWOBECOMEONE_PRODUCER_AGENT") == "0"}
     if not cfg["urlAllowed"]:
         out["note"] = "the Producer only talks to a model daemon on this machine (loopback)"
         return out
@@ -359,6 +380,22 @@ def _daemon_error(exc: urllib.error.HTTPError) -> str:
     return f"HTTP {exc.code}"
 
 
+# A failed /api/chat is reported with this fixed sentence. The daemon's own
+# words can name a model blob or another filesystem path, and both the HTTP
+# response and ``status()`` are public. A plain, path-free message is appended
+# only when it is safe; the raw detail is written to the server log alone.
+_CHAT_FAILED = "the model daemon returned an error"
+
+
+def _chat_failure_message(detail: Any) -> str:
+    safe = _public_daemon_message(detail)
+    return _CHAT_FAILED + (f": {safe}" if safe else "")
+
+
+def _log_chat_failure(detail: Any) -> None:
+    _LOG.warning("the model daemon returned an error: %s", _clean(detail, 400))
+
+
 def _post(opener, url: str, body: dict, timeout: float) -> dict:
     data = json.dumps(body).encode("utf-8")
     req = urllib.request.Request(f"{url}/api/chat", data=data, headers={"Content-Type": "application/json"}, method="POST")
@@ -369,9 +406,11 @@ def _post(opener, url: str, body: dict, timeout: float) -> dict:
             out = json.loads(res.read().decode("utf-8", "replace"))
     except urllib.error.HTTPError as exc:
         detail = _daemon_error(exc)
+        public = _chat_failure_message(detail)
+        _log_chat_failure(detail)
         if real:
-            _LAST_CALL[key] = {"ok": False, "note": detail}
-        raise ProducerUnavailable(f"the model daemon could not run it: {detail}") from exc
+            _LAST_CALL[key] = {"ok": False, "note": public}
+        raise ProducerUnavailable(public, detail=detail) from exc
     except (OSError, urllib.error.URLError, TimeoutError) as exc:
         if real:
             _LAST_CALL[key] = {"ok": False, "note": f"no answer ({type(exc).__name__})"}
@@ -382,12 +421,285 @@ def _post(opener, url: str, body: dict, timeout: float) -> dict:
         raise ProducerUnavailable("the model answered with something that is not JSON") from exc
     if isinstance(out, dict) and out.get("error"):
         detail = _clean(out["error"], 160)
+        public = _chat_failure_message(detail)
+        _log_chat_failure(detail)
         if real:
-            _LAST_CALL[key] = {"ok": False, "note": detail}
-        raise ProducerUnavailable(f"the model daemon could not run it: {detail}")
+            _LAST_CALL[key] = {"ok": False, "note": public}
+        raise ProducerUnavailable(public, detail=detail)
     if real:
         _LAST_CALL[key] = {"ok": True}
     return out
+
+
+# ---------------------------------------------------------------- model list
+#
+# The Selector's drop-down asks the loopback daemon what it can run. The
+# capabilities come from /api/show, never from a guess: a model with no
+# "tools" capability cannot carry out an action, and a daemon that does not
+# answer is reported, not papered over with a remembered list.
+
+# One fixed table of families that take thinking LEVELS rather than a plain
+# on/off. A family is added here, with its test, never inferred from a name.
+_THINKING_FAMILIES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("gpt-oss", ("low", "medium", "high")),
+)
+
+# Refused by name, always. The family is off by default; the owner may lift
+# the family rule for the Selector's conversation, never this exact model.
+DENIED_MODELS = frozenset({"mistral-large-3:675b-cloud"})
+DENIED_FAMILIES = ("mistral-large",)
+
+# Whole results, per daemon URL: (monotonic moment, the dict returned).
+_MODELS_CACHE: dict[str, tuple[float, dict]] = {}
+
+
+def _is_cloud(name: str) -> bool:
+    return name.lower().endswith("cloud")
+
+
+def _denied_reason(name: str, source: Mapping[str, str]) -> str | None:
+    lowered = name.lower()
+    if lowered in DENIED_MODELS:
+        return f"{name} is not allowed in this Studio"
+    for family in DENIED_FAMILIES:
+        if lowered.startswith(family):
+            if source.get("TWOBECOMEONE_PRODUCER_ALLOW_MISTRAL") == "1":
+                return None
+            return f"the {family} family is off by default in this Studio"
+    return None
+
+
+def _refuse_denied(model: Any, env: Mapping[str, str] | None = None) -> None:
+    """Refuse a denied model before any request is sent to the daemon.
+
+    This is the one deny check every model route uses, on the EFFECTIVE model
+    (the one the musician chose, or the configured default). The exact
+    ``mistral-large-3:675b-cloud`` ban is absolute; the ``mistral-large``
+    family is off unless the owner lifts it. It never reads a model listing,
+    so the default model with thinking off still makes no daemon call.
+    """
+    source = os.environ if env is None else env
+    reason = _denied_reason(str(model or ""), source)
+    if reason:
+        raise ProducerUnavailable(reason, "PRODUCER_MODEL_REFUSED")
+
+
+def _thinking_for(name: str, capabilities: frozenset[str]) -> list[str]:
+    if "thinking" not in capabilities:
+        return []
+    lowered = name.lower()
+    for family, levels in _THINKING_FAMILIES:
+        if lowered.startswith(family):
+            return list(levels)
+    return ["on"]
+
+
+def _daemon_json(
+    opener: Callable[..., Any], method: str, base: str, path: str, body: dict | None,
+    timeout: float, what: str,
+) -> Any:
+    """One daemon request, with its refusal kept as the daemon's own words."""
+    data = None if body is None else json.dumps(body).encode("utf-8")
+    headers = {"Content-Type": "application/json"} if data is not None else {}
+    req = urllib.request.Request(f"{base}{path}", data=data, headers=headers, method=method)
+    try:
+        with opener(req, timeout=timeout) as res:
+            return json.loads(res.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as exc:
+        detail = _daemon_error(exc)
+        raise ProducerUnavailable(
+            f"the model daemon could not {what}: {detail}", detail=detail,
+        ) from exc
+    except (OSError, urllib.error.URLError, TimeoutError) as exc:
+        raise ProducerUnavailable(f"no model daemon answered at {base}") from exc
+    except (ValueError, json.JSONDecodeError) as exc:
+        raise ProducerUnavailable(f"the model daemon's answer to '{what}' was not JSON") from exc
+
+
+# The public sentence for a failed /api/show. The daemon's own message is
+# appended only when it is plain text with no filesystem path: a path can
+# disclose the machine and is never useful to the musician.
+_MODEL_SHOW_REASON = "the model daemon could not describe this model"
+
+
+def _public_daemon_message(detail: Any) -> str | None:
+    if not isinstance(detail, str):
+        return None
+    text = _clean(detail, 120)
+    if not text or "/" in text or "\\" in text:
+        return None
+    return text
+
+
+def _show_failure_reason(exc: ProducerUnavailable) -> str:
+    _LOG.warning("a model could not be described: %s",
+                 getattr(exc, "detail", None) or exc)
+    message = _public_daemon_message(getattr(exc, "detail", None))
+    return _MODEL_SHOW_REASON + (f": {message}" if message else "")
+
+
+def list_models(
+    *, env: Mapping[str, str] | None = None, opener: Callable[..., Any] | None = None,
+    now: Callable[[], float] = time.monotonic,
+) -> dict:
+    """What the loopback daemon can run, and why a model cannot be used.
+
+    Shaped exactly like ``GET /api/producer/models``::
+
+        {"default": "<name>",
+         "models": [{"name", "cloud", "tools", "thinking", "usable", "reason", "tested"}]}
+
+    ``/api/tags`` names the models, then ``/api/show`` gives each one's
+    capabilities. A daemon that does not answer raises ``ProducerUnavailable``
+    with its reason; a model whose ``/api/show`` fails is listed, and only that
+    model, as unusable. The whole result is cached for 60 s per daemon URL.
+    """
+    source = os.environ if env is None else env
+    cfg = config(env)
+    if not cfg["urlAllowed"]:
+        raise ProducerUnavailable(
+            "the Producer only talks to a model daemon on this machine (loopback)"
+        )
+    url = cfg["url"]
+    moment = now()
+    cached = _MODELS_CACHE.get(url)
+    if cached is not None and moment - cached[0] < MODELS_CACHE_SECONDS:
+        return copy.deepcopy(cached[1])
+    call = opener or urllib.request.urlopen
+    tags = _daemon_json(call, "GET", url, "/api/tags", None, 3.0, "list its models")
+    if not isinstance(tags, dict):
+        raise ProducerUnavailable("the model daemon's model list was not an object")
+    raw_models = tags.get("models")
+    if not isinstance(raw_models, list):
+        raise ProducerUnavailable("the model daemon's model list was not a list")
+    names: list[str] = []
+    for item in raw_models:
+        if isinstance(item, dict) and isinstance(item.get("name"), str) and item["name"].strip():
+            if item["name"] not in names:
+                names.append(item["name"])
+    entries: list[dict] = []
+    for name in names:
+        denied = _denied_reason(name, source)
+        try:
+            shown = _daemon_json(call, "POST", url, "/api/show", {"model": name}, 5.0,
+                                 f"describe {name}")
+        except ProducerUnavailable as exc:
+            entries.append({"name": name, "cloud": _is_cloud(name), "tools": False,
+                            "thinking": [], "usable": False,
+                            "reason": denied or _show_failure_reason(exc),
+                            "tested": name == cfg["model"]})
+            continue
+        raw_caps = shown.get("capabilities") if isinstance(shown, dict) else None
+        capabilities = (frozenset(c for c in raw_caps if isinstance(c, str))
+                        if isinstance(raw_caps, list) else frozenset())
+        tools = "tools" in capabilities
+        reason = denied or (None if tools else "cannot call tools")
+        entries.append({
+            "name": name, "cloud": _is_cloud(name), "tools": tools,
+            "thinking": _thinking_for(name, capabilities), "usable": reason is None,
+            "reason": reason, "tested": name == cfg["model"],
+        })
+    result = {"default": cfg["model"], "models": entries}
+    _MODELS_CACHE[url] = (moment, copy.deepcopy(result))
+    return result
+
+
+# What to send to Ollama for each choice the musician can make. "off" is the
+# absence of thinking, not a quiet mapping of a level the model refused.
+_THINK_WIRE: dict[str, Any] = {"off": None, "on": True, "low": "low", "medium": "medium", "high": "high"}
+
+
+def resolve_model(
+    name: str | None = None, think: str = "off", *,
+    env: Mapping[str, str] | None = None, opener: Callable[..., Any] | None = None,
+) -> dict:
+    """``config()`` for the model the musician chose, or a refusal.
+
+    ``name`` empty means the configured default. A named model must be on the
+    daemon and usable (tools, not denied); a thinking level must be one the
+    model itself offers. Every model-dependent field is recomputed here:
+    ``local``/``heardWords`` follow a cloud name, ``agent`` is on for a usable
+    model unless ``TWOBECOMEONE_PRODUCER_AGENT=0``, and the answer says exactly
+    what to send (``think``), what the musician chose (``thinkLabel``) and the
+    timeout that choice gets.
+    """
+    source = os.environ if env is None else env
+    cfg = config(env)
+    if not cfg["urlAllowed"]:
+        raise ProducerUnavailable(
+            "the Producer only talks to a model daemon on this machine (loopback)"
+        )
+    label = think if isinstance(think, str) else ""
+    if label not in THINK_LEVELS:
+        raise ProducerUnavailable(
+            "thinking must be one of " + ", ".join(THINK_LEVELS),
+            code="PRODUCER_THINK_REFUSED",
+        )
+    wanted = str(name).strip() if isinstance(name, str) else ""
+    chosen = wanted or cfg["model"]
+    # Every route that talks to the model passes the effective name through
+    # here. The exact ban and the family rule hold whether the model was named
+    # by the musician or is the configured default, and this check never reads
+    # a listing.
+    _refuse_denied(chosen, source)
+    # The default model with thinking off works as it did before Phase 1.5:
+    # no listing is read, so a failing /api/tags cannot stop a plain turn.
+    if wanted or label != "off":
+        listing = list_models(env=env, opener=opener)
+        entry = next((item for item in listing["models"] if item["name"] == chosen), None)
+    else:
+        entry = None
+    if wanted and entry is None:
+        raise ProducerUnavailable(
+            f"{chosen} is not registered on the model daemon", "PRODUCER_MODEL_REFUSED",
+        )
+    # An unnamed request that did read the listing checks the default's own
+    # entry too: the default is not exempt from being unable to call tools.
+    if entry is not None and not entry["usable"]:
+        raise ProducerUnavailable(
+            entry.get("reason") or f"{chosen} cannot be used here", "PRODUCER_MODEL_REFUSED",
+        )
+    if label != "off":
+        levels = entry["thinking"] if entry is not None else []
+        if label not in levels:
+            if entry is None:
+                reason = f"{chosen} is not registered on the model daemon, so it cannot think here"
+            else:
+                reason = (f"{chosen} does not take the {label} thinking level "
+                          f"(it takes: {', '.join(levels) or 'none'})")
+            raise ProducerUnavailable(reason, code="PRODUCER_THINK_REFUSED")
+    cloud = _is_cloud(chosen)
+    # A model that takes thinking still receives an explicit ``think: false``
+    # when the musician chose Off. A NAMED model reads the listing above. The
+    # unnamed default with Off reads nothing, but an earlier call may already
+    # have cached a fresh listing for this daemon URL; use that capability
+    # without making a request (item 4, sweep 1 #11).
+    think_capable = entry is not None and bool(entry.get("thinking"))
+    if entry is None and not wanted and label == "off":
+        cached = _MODELS_CACHE.get(cfg["url"])
+        if cached is not None and time.monotonic() - cached[0] < MODELS_CACHE_SECONDS:
+            cached_models = cached[1].get("models") if isinstance(cached[1], dict) else None
+            cached_entry = next(
+                (item for item in cached_models or []
+                 if isinstance(item, dict) and item.get("name") == chosen),
+                None,
+            )
+            think_capable = bool(cached_entry and cached_entry.get("thinking"))
+    return {
+        **cfg,
+        "model": chosen,
+        "local": not cloud,
+        "heardWords": (not cloud) and source.get("TWOBECOMEONE_PRODUCER_HEARD_WORDS") == "1",
+        "agent": source.get("TWOBECOMEONE_PRODUCER_AGENT") != "0",
+        "think": _THINK_WIRE[label],
+        "thinkLabel": label,
+        # Whether the daemon's listing described this model as taking
+        # thinking. A level was refused above unless the entry offers it, so
+        # this is only True for a model whose entry was actually read (or was
+        # already cached for the unnamed default).
+        "thinkCapable": think_capable,
+        "timeout": 120.0 if label == "off" else 240.0,
+    }
 
 
 _NUM_LIMITS = {
@@ -510,6 +822,8 @@ def classify_creative(
     A cloud model name is refused. Numbers in the answer are ignored.
     """
     cfg = config(env)
+    # The exact ban and the family rule hold for the configured default too.
+    _refuse_denied(cfg["model"], env)
     if not cfg["urlAllowed"]:
         raise ProducerUnavailable("the Producer only talks to a model daemon on this machine")
     if str(cfg["model"]).lower().endswith("cloud"):
@@ -552,11 +866,18 @@ def converse(
     *,
     opener: Callable[..., Any] | None = None,
     env: Mapping[str, str] | None = None,
-    timeout_s: float = 90.0,
+    timeout_s: float | None = None,
+    model: str | None = None,
+    think: str = "off",
 ) -> dict:
-    cfg = config(env)
-    if not cfg["urlAllowed"]:
-        raise ProducerUnavailable("the Producer only talks to a model daemon on this machine")
+    """Answer one request on the read-only route.
+
+    The body's ``model`` and ``think`` are resolved exactly as on the agent
+    route (``resolve_model``): the same deny rules, the same thinking levels
+    and the same 120 s / 240 s timeout. Creative keeps its configured
+    classifier; this route no longer ignores the musician's choice.
+    """
+    cfg = resolve_model(model, think, env=env, opener=opener)
     text = _clean(message, MAX_MESSAGE)
     if not text:
         raise ProducerUnavailable("say something to the Producer first", "PRODUCER_EMPTY")
@@ -564,21 +885,33 @@ def converse(
     messages = [{"role": "system", "content": SYSTEM}, *_few_shot()]
     # Continuity lives in the SESSION (the current idea, the selection). Only
     # the musician's own earlier words are added: a small model that re-reads
-    # its own replies starts repeating them.
+    # its own replies starts repeating them. A cloud model therefore never
+    # receives a producer reply either (item 2, sweep 1 #4).
     earlier = [_clean(t.get("text"), 160) for t in (history or [])[-MAX_HISTORY:] if t.get("role") != "producer"]
     recap = f"\nEARLIER REQUESTS: {' | '.join(earlier[-4:])}" if earlier else ""
     messages.append({"role": "user", "content": f"SESSION:\n{session}{recap}\n\nMUSICIAN'S REQUEST: {text}"})
     started = time.monotonic()
-    payload = _post(opener or urllib.request.urlopen, cfg["url"], {
+    payload: dict[str, Any] = {
         "model": cfg["model"], "stream": False, "messages": messages,
         "format": schema(vocab), "options": {"temperature": 0, "num_ctx": 8192},
         "keep_alive": "10m",
-    }, timeout_s)
-    message = payload.get("message") if isinstance(payload, dict) else None
-    content = message.get("content") if isinstance(message, dict) else None
+    }
+    wire = cfg.get("think")
+    if wire not in (None, "off"):
+        payload["think"] = wire
+    elif cfg.get("thinkCapable"):
+        payload["think"] = False
+    timeout = (float(timeout_s) if timeout_s is not None
+               else float(cfg.get("timeout") or 120.0))
+    payload = _post(opener or urllib.request.urlopen, cfg["url"], payload, timeout)
+    message_body = payload.get("message") if isinstance(payload, dict) else None
+    content = message_body.get("content") if isinstance(message_body, dict) else None
     if not isinstance(content, str):
         if isinstance(payload, dict) and payload.get("error"):
-            raise ProducerUnavailable(f"the model daemon said: {_clean(payload['error'], 160)}")
+            detail = _clean(payload["error"], 160)
+            public = _chat_failure_message(detail)
+            _log_chat_failure(detail)
+            raise ProducerUnavailable(public, detail=detail)
         _bad_answer(cfg, "no answer in the reply")
         raise ProducerUnavailable("the model returned no answer", "PRODUCER_BAD_ANSWER")
     try:

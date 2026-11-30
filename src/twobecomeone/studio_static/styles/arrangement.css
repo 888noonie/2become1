@@ -352,6 +352,7 @@
   border: 1px solid var(--color-control-border); border-radius: var(--radius-md);
   background: var(--color-well); color: var(--color-text); font: inherit; font-size: var(--text-sm);
 }
+.daw__talk-input { padding-block: var(--space-2); resize: vertical; line-height: 1.4; }
 .daw__talk-input:focus-visible { outline: 2px solid var(--color-focus); outline-offset: 1px; }
 .daw__talk .button { min-height: 44px; }
 .daw__talk-model { margin: var(--space-1) 0 0; }
@@ -363,6 +364,35 @@
 .daw__talk-producer.is-clarify { border-left-color: var(--color-waiting); }
 .daw__talk-producer.is-unsupported, .daw__talk-producer.is-error { border-left-color: var(--color-danger); }
 .daw__producer-examples { opacity: 0.85; }
+
+/* OPERATION THE SELECTOR, PHASE 1.5: the chat inside the one Producer. Tokens only. */
+.daw__chat { display: grid; gap: var(--space-2); min-width: 0; }
+.daw__chat .daw__talk-log { margin: 0; max-height: 22rem; overflow-y: auto; overscroll-behavior: contain; padding-right: var(--space-1); }
+.daw__chat .daw__talk-log li { overflow-wrap: anywhere; }
+.daw__chat-options { display: flex; flex-wrap: wrap; gap: var(--space-2); }
+.daw__chat-field { display: grid; gap: var(--space-1); min-width: 0; flex: 1 1 12rem; font-size: var(--text-xs); color: var(--color-muted); }
+.daw__chat-select {
+  min-width: 0; max-width: 100%; min-height: 44px; box-sizing: border-box; padding: 0 var(--space-2);
+  border: 1px solid var(--color-control-border); border-radius: var(--radius-md);
+  background: var(--color-well); color: var(--color-text); font: inherit; font-size: var(--text-sm);
+}
+.daw__chat-select:focus-visible { outline: 2px solid var(--color-focus); outline-offset: 1px; }
+.daw__chat-note { margin: 0; }
+.daw__chat-note:empty { display: none; }
+.daw__chat-thinking {
+  display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); margin: 0;
+  padding: var(--space-1) var(--space-2); border-left: 3px solid var(--color-focus); font-size: var(--text-sm); overflow-wrap: anywhere;
+}
+.daw__chat-thinking[hidden] { display: none; }
+.daw__chat-thinking .button { min-height: 44px; }
+.daw__chat-meta { display: block; margin-top: var(--space-1); font-size: var(--text-xs); color: var(--color-muted); overflow-wrap: anywhere; }
+.daw__talk-producer.is-owner { border-left-color: var(--color-focus); }
+.daw__confirm-note[data-state="error"] { color: var(--color-danger); }
+@media (max-width: 640px) {
+  .daw__chat .daw__talk-log { max-height: 16rem; }
+  .daw__talk { flex-wrap: wrap; }
+  .daw__talk-input { flex-basis: 100%; }
+}
 .daw__ghost {
   position: absolute; top: 4px; bottom: 4px; box-sizing: border-box; pointer-events: none; z-index: 1;
   border: 1px dashed; border-radius: var(--radius-sm); overflow: hidden;
