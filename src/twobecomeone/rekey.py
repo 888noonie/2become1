@@ -11,30 +11,25 @@ they remain the effective key, exactly as the Library shows it.
 This tool works on a live library, so it never constructs ``StudioService``:
 that constructor runs migrations and ``JobStore.mark_interrupted_on_startup()``
 and would mark a separation that is running in the open Studio as interrupted.
-The database is opened directly instead. ``dry_run`` opens it read-only and
-writes nothing at all; a real run opens it read-write but still runs no
-migrations and no job recovery. A library whose schema is older than this
-build's is refused rather than migrated.
+The database is opened directly instead. A real run opens it read-write but
+runs no migrations and no job recovery. A library whose schema is older than
+this build's is refused rather than migrated.
 
-Opening modes are deliberate, because both a dry run and a real run used to
-have filesystem effects beyond the contract:
+Opening modes are deliberate:
 
 * A real run uses ``mode=rw``. A plain ``connect`` creates an empty database in
   a directory that has none, and then reports an old schema; ``mode=rw``
   refuses instead, and the missing library is reported as ``no library at
   <data dir>``.
-* A dry run uses ``mode=ro``. On a *closed* WAL library (no ``-wal`` file) a
-  plain ``mode=ro`` open still creates ``-wal`` and ``-shm``, so it also asks
-  for ``immutable=1``: no locking, no journal, no bytes written. That is safe
-  only when no writer can be mid-transaction. In WAL mode every in-flight
-  write lives in the ``-wal`` file, and the file exists for as long as a writer
-  connection is open, so "no ``-wal``" means there is nothing uncommitted to
-  miss. If ``-wal`` does exist (a live Studio) the open is a normal ``mode=ro``
-  with the sidecars already on disk: it reads committed rows and creates no
-  new file. A writer that starts between that check and the open can only add
-  a ``-wal`` after we opened immutable; we then read the last committed
-  checkpoint, which is a consistent (if slightly older) snapshot and never a
-  write.
+* A dry run opens the source read-only (``mode=ro``), copies it with
+  ``sqlite3.Connection.backup`` into an in-memory database, closes the source
+  at once, and does every read from that copy. The copy is transactionally
+  consistent, so a writer holding the WAL open is never read mid-transaction:
+  the dry run sees committed rows only. It never writes library data and the
+  database file is byte-for-byte unchanged. It is honest, though, that SQLite
+  may create the empty ``-wal``/``-shm`` sidecars that any reader of a WAL
+  database creates; those are not library data and the dry run makes no other
+  filesystem change.
 """
 
 from __future__ import annotations
@@ -60,19 +55,26 @@ def _data_dir(data_dir: str | Path | None) -> Path:
 
 
 def _open_database(db_path: Path, *, readonly: bool) -> sqlite3.Connection:
-    """Open the library database without the service's migrations or recovery.
+    """Open the library without the service's migrations or recovery.
 
-    ``mode=rw`` never creates a database; ``mode=ro`` never writes a byte, and
-    on a closed WAL library ``immutable=1`` keeps it from creating sidecars.
+    ``mode=rw`` never creates a database. A dry run opens ``mode=ro``, copies
+    the database into memory with the SQLite backup API, and closes the source
+    at once; every read then comes from that transactionally consistent copy.
+    The database file is not written. SQLite may create the empty ``-wal`` /
+    ``-shm`` sidecars that any reader of a WAL database creates.
     """
     uri = db_path.resolve().as_uri()
     if readonly:
-        wal = db_path.parent / (db_path.name + "-wal")
-        query = "mode=ro" if wal.exists() else "mode=ro&immutable=1"
-        conn = sqlite3.connect(f"{uri}?{query}", uri=True, timeout=30)
-        conn.execute("PRAGMA query_only=ON")
-    else:
-        conn = sqlite3.connect(f"{uri}?mode=rw", uri=True, timeout=30)
+        source = sqlite3.connect(f"{uri}?mode=ro", uri=True, timeout=30)
+        try:
+            copy = sqlite3.connect(":memory:")
+            source.backup(copy)
+        finally:
+            source.close()
+        copy.execute("PRAGMA query_only=ON")
+        copy.row_factory = sqlite3.Row
+        return copy
+    conn = sqlite3.connect(f"{uri}?mode=rw", uri=True, timeout=30)
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -97,9 +99,10 @@ def _track_media_path(track_id: str, stored: Any, track_dir: Path) -> Path:
 def rekey(data_dir: str | Path | None, *, dry_run: bool = False) -> list[dict]:
     """Recompute tonic/mode/confidence for every stored track.
 
-    ``dry_run`` computes and reports the same rows without writing. Each
-    track's update is its own transaction; a track whose media cannot be read
-    is reported with an ``error`` and left unchanged.
+    ``dry_run`` computes and reports the same rows without writing library
+    data: it reads a transactionally consistent in-memory copy. Each track's
+    update on a real run is its own transaction; a track whose media cannot be
+    read is reported with an ``error`` and left unchanged.
     """
     data_dir = _data_dir(data_dir)
     db_path = data_dir / "studio.sqlite3"

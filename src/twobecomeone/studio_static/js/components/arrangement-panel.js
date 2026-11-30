@@ -1794,9 +1794,13 @@ export function mountArrangementPanel(opts) {
 
   // ------------------------------------------------------------- toolbar wiring
 
-  const play = () => {
+  // `token` (the Producer's Selector passes its own): a Play asked for by an
+  // operation that no longer owns its project and banks starts nothing and
+  // silences nothing. DawSession.play asks again after every await.
+  const play = ({ token } = {}) => {
+    if (token && !session.owns(token)) return Promise.resolve(false);
     win.dispatchEvent(new win.CustomEvent(EXCLUSIVE_PLAY_EVENT, { detail: { owner: 'arrangement' } }));
-    return session.play();
+    return session.play({ token });
   };
   on(win, EXCLUSIVE_PLAY_EVENT, (ev) => { if (ev.detail?.owner !== 'arrangement') session.stop(); });
   playBtn.addEventListener('click', () => { void play(); });
@@ -1938,26 +1942,29 @@ export function mountArrangementPanel(opts) {
 
   /**
    * The one Bring in path. The buttons and the Producer's Selector both come
-   * here: one undoable importGroup. Returns {ok, reason?, title?}; it also
-   * announces, so a caller need not repeat the words.
+   * here: one undoable importGroup. Returns {ok, reason?, title?, token?}; it
+   * also announces, so a caller need not repeat the words. On success `token`
+   * is the caller's ownership re-taken after this import's own commit.
    *
-   * A request belongs to one project and one row. It captures the open project
-   * (`guard.engine`, else the one open now) and takes the row's next token
-   * before its first await. After every await it asks whether it is still the
-   * request that was wanted: the project is the same, the row has no newer
-   * import, and the caller's own `isCurrent` still holds. A retired request
-   * applies nothing, posts nothing, and leaves the row's button to whichever
-   * request now owns it.
+   * A request belongs to one project, one set of banks and one row. Its
+   * ownership token (`guard.token`, else `claim([group])` taken before the
+   * first await) is asked after every await: the project must still be the
+   * open one, and the row must have no newer import. A bank that changed in
+   * the same project is importGroup's refusal to report, not silence. A
+   * retired request applies nothing, posts nothing, and leaves the row's
+   * button to whichever request now owns it. The row is released in ONE
+   * `finally` that covers the metadata lookup and the stem listing alike.
    * @param {'A'|'B'} group
    * @param {{trackId: string, startSec?: number, seconds?: 30|60|90|'full'}} args
-   * @param {{signal?: AbortSignal, isCurrent?: () => boolean, engine?: object, expectedFingerprint?: string}} [guard]
+   * @param {{signal?: AbortSignal, token?: object, isCurrent?: () => boolean}} [guard]
+   *   `isCurrent` is the caller's own liveness (Take over, a newer turn).
    */
   async function importTrack(group, { trackId, startSec = 0, seconds = 60 } = {}, guard = {}) {
     const row = importRows[group];
-    const engine = guard?.engine ?? session.edit;
+    const token = guard?.token ?? session.claim([group]);
     row.token = (row.token ?? 0) + 1;
     const mine = row.token;
-    const retired = () => session.edit !== engine || row.token !== mine || Boolean(guard?.isCurrent && !guard.isCurrent());
+    const retired = () => !session.current(token) || row.token !== mine || Boolean(guard?.isCurrent && !guard.isCurrent());
     const cancelled = () => ({ ok: false, cancelled: true, reason: 'The request was overtaken, so nothing was placed.' });
     const fail = (code, reason, kind = 'notice') => { session.say(kind, code, reason); return { ok: false, reason }; };
     const release = () => {
@@ -1966,17 +1973,17 @@ export function mountArrangementPanel(opts) {
       row.go.disabled = false;
       row.go.textContent = `Bring in ${group}`;
     };
-    let track = ui.tracks.find((t) => t.id === trackId);
-    if (!track && trackId) {
-      try { track = await fetchJson(`/api/tracks/${encodeURIComponent(trackId)}`); } catch { track = null; }
-      if (track && !track.id) track = { ...track, id: trackId };
-    }
-    if (retired()) return cancelled();
-    if (!track) return fail('CHOOSE_TRACK', `Choose a track for ${group} first.`);
-    row.go.disabled = true;
-    row.go.textContent = 'Decoding…';
-    const name = track.name || track.display_name || track.id;
     try {
+      let track = ui.tracks.find((t) => t.id === trackId);
+      if (!track && trackId) {
+        try { track = await fetchJson(`/api/tracks/${encodeURIComponent(trackId)}`); } catch { track = null; }
+        if (track && !track.id) track = { ...track, id: trackId };
+      }
+      if (retired()) return cancelled();
+      if (!track) return fail('CHOOSE_TRACK', `Choose a track for ${group} first.`);
+      row.go.disabled = true;
+      row.go.textContent = 'Decoding…';
+      const name = track.name || track.display_name || track.id;
       const stems = await opts.listStems(track.id);
       if (retired()) return cancelled();
       const quad = completeQuad(stems?.variants);
@@ -1996,7 +2003,7 @@ export function mountArrangementPanel(opts) {
           url: choice === 'full' ? v.audio_url : withSection(v.audio_url, start, choice),
           method: v.method, modelName: v.model_name, stemSetId: v.stem_set_id,
         })),
-      }, { signal: guard?.signal, engine, expectedFingerprint: guard?.expectedFingerprint, isCurrent: () => !retired() });
+      }, { signal: guard?.signal, token, isCurrent: () => !retired() });
       if (outcome === null) return { ok: false, reason: 'The Studio was closed, so nothing was placed.' };
       if (retired() || outcome.refused === 'cancelled' || outcome.refused === 'stale-project') return cancelled();
       if (!outcome.ok) {
@@ -2011,7 +2018,7 @@ export function mountArrangementPanel(opts) {
       const used = new Set(session.state.clips.map((c) => (c.trackIndex < 4 ? 'A' : 'B')));
       if (used.has('A') && used.has('B')) importBox.open = false;
       render();
-      return { ok: true, title: name };
+      return { ok: true, title: name, token: outcome.token };
     } catch (err) {
       if (retired()) return cancelled();
       return fail('IMPORT_FAILED', `${group}: ${err.message}`, 'error');
@@ -2020,14 +2027,15 @@ export function mountArrangementPanel(opts) {
     }
   }
 
-  /** The musician's own button: the project is captured at the click. */
+  /** The musician's own button: ownership of this bank is claimed at the click. */
   async function bringIn(group) {
     const row = importRows[group];
+    const token = session.claim([group]);
     await importTrack(group, {
       trackId: row.select.value,
       startSec: row.start.value,
       seconds: row.section.value === 'full' ? 'full' : Number(row.section.value),
-    }, { engine: session.edit });
+    }, { token });
   }
 
   // ------------------------------------------------------------- place a stem
@@ -2051,20 +2059,29 @@ export function mountArrangementPanel(opts) {
     const startSec = Math.max(0, Math.min(3600, Number(placeStart.value) || 0));
     const sel = choice === 'selection' && offer.window ? sectionForWindow(offer.window.startSec, offer.window.endSec) : null;
     if (choice === 'selection' && !sel) { session.say('refused', 'PLACE_SELECTION_INVALID', 'The Focus selection cannot be placed; choose a length.'); return; }
+    // The press belongs to the project open NOW. Every await below (the
+    // identity card, the decode) is checked against this claim, so an Open
+    // or New in between places nothing in the arrangement that replaced it.
+    const token = session.claim([]);
+    const startBeat = (bar - 1) * beatsPerBar();
     placeGo.disabled = true;
     placeGo.textContent = 'Decoding…';
     try {
       const card = await loadStemCard(offer.stemSetId, fetchJson);
+      if (ui.disposed || !session.current(token)) {
+        session.say('refused', 'PLACE_STALE', 'the arrangement changed while the stem was being looked up; nothing was placed');
+        return;
+      }
       const outcome = await session.placeStem(offer, {
         trackIndex,
-        startBeat: (bar - 1) * beatsPerBar(),
+        startBeat,
         section: sel ? { startSec: sel.startSec, seconds: sel.seconds } : choice === 'full' ? 'full' : { startSec, seconds: Number(choice) },
         url: sel ? withSection(offer.audioUrl, sel.startSec, sel.seconds) : choice === 'full' ? offer.audioUrl : withSection(offer.audioUrl, startSec, choice),
         lengthSec: sel ? sel.lengthSec : undefined,
         bpm: Number(card?.bpm) || null,
         bpmSource: card?.bpm_source ?? null,
-      });
-      if (!outcome.ok || ui.disposed) return;
+      }, { token });
+      if (!outcome.ok || ui.disposed || !session.current(token)) return;
       ui.selectedTrack = trackIndex;
       ui.selectedClipId = outcome.result.clipId;
       const label = liveStemLabel(offer.stemSetId, offer.role) ?? offer.displayName;
@@ -2250,6 +2267,12 @@ export function mountArrangementPanel(opts) {
       return;
     }
     if (typing(ev.target)) return;
+    // A focused control keeps its own keys: Space and Enter activate a button,
+    // and nothing here may turn that press into Play (or Split, Loop, Zoom...).
+    // A clip and an envelope point are focusable lane objects with their own
+    // keys, so they are not "controls" here; modifier chords (Undo, Copy) stay.
+    if (!(ev.ctrlKey || ev.metaKey) && ev.target?.closest?.('button, input, select, textarea, a[href], [role="button"], .daw__confirm')
+      && !ev.target.closest('.daw__clip, [data-env-point]')) return;
     const onClipTarget = ev.target.closest?.('.daw__clip');
     const pointHandle = ev.target.closest?.('[data-env-point]');
     if (pointHandle) {
@@ -2332,7 +2355,7 @@ export function mountArrangementPanel(opts) {
   // through the same command path.
   // OPERATION THE LISTENING ROOM: the producer may also draw its idea on the
   // timeline (outlines of clips that are not playing yet).
-  producerHandle = opts.producer?.({ container: producerMount, session, onAnnounce, rerender: () => (ui.envDrag ? paintLiveEnvelope(ui.envDrag.trackIndex) : render()), selectedClipId: () => ui.selectedClipId, bringIn: (group, args, guard) => importTrack(group, args, guard), play: () => play() }) ?? null;
+  producerHandle = opts.producer?.({ container: producerMount, session, onAnnounce, rerender: () => (ui.envDrag ? paintLiveEnvelope(ui.envDrag.trackIndex) : render()), selectedClipId: () => ui.selectedClipId, bringIn: (group, args, guard) => importTrack(group, args, guard), play: (guard) => play(guard) }) ?? null;
   const producerDispose = typeof producerHandle === 'function' ? producerHandle : producerHandle?.dispose ?? null;
   producerPreview = typeof producerHandle?.preview === 'function' ? producerHandle.preview : () => [];
   producerEnvelopes = typeof producerHandle?.envelopes === 'function' ? producerHandle.envelopes : () => [];

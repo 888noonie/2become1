@@ -92,13 +92,27 @@ export class DawSession {
    */
   constructor(deps) {
     this.deps = deps;
+    // OWNERSHIP. `generation` is the identity of the open project: it is
+    // bumped synchronously at the start of New and Open (even Open of the same
+    // id) and on dispose, and nowhere else. `bankRevision` counts changes to
+    // each bank's material (see #bankDigest). An operation claims what it will
+    // touch (`claim`), and asks `owns(token)` after every await.
+    this.generation = 0;
+    this.bankRevision = { A: 0, B: 0 };
+    this._bankDigest = { A: '', B: '' };
+    // The shared tempo and meter are NOT bank material: they move when the
+    // first song is brought in. Only a plan that depends on them claims them.
+    this.tempoRevision = 0;
+    this._tempoDigest = '';
     this.edit = new EditEngine();
+    this.#watch(this.edit);
     this.buffers = {}; // ONE object for the whole session: the engine reads it live
     this.decodedBytes = 0;
     this.ctx = null;
     this.monitor = null;
     this.monitorDb = DEFAULT_MONITOR_DB;
     this.engine = null;
+    this._engineEdit = null; // the EditEngine the installed engine was built for
     this.enginePrep = null;
     this.cueFrame = 0;
     this.cueBeat = 0; // exact musical cue (frames round; splits at the cue must not)
@@ -155,6 +169,95 @@ export class DawSession {
     return entry;
   }
 
+  // -------------------------------------------------------------- ownership
+
+  /**
+   * Everything an edit to bank `group` can change, and nothing else: the
+   * bank's four lanes (all fields), the clips on them (all fields, in order)
+   * and every asset those clips reference. The project tempo and meter are
+   * the separate `tempoRevision`. Selection, focus, the playhead and render
+   * state are not in ProjectState's bank material and are not here.
+   */
+  #bankDigest(group) {
+    const base = GROUP_BASE[group];
+    const state = this.edit.state;
+    const stable = (v) => (Array.isArray(v) ? v.map(stable)
+      : v && typeof v === 'object' ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, stable(v[k])]))
+        : v);
+    const clips = state.clips.filter((c) => c.trackIndex >= base && c.trackIndex < base + 4);
+    const assetIds = [...new Set(clips.map((c) => c.assetId))].sort();
+    return JSON.stringify(stable([
+      state.tracks.slice(base, base + 4), clips, assetIds.map((id) => state.assets[id] ?? null),
+    ]));
+  }
+
+  /** Bump a bank's revision when its material differs from the last look. */
+  #refreshBanks() {
+    for (const group of Object.keys(GROUP_BASE)) {
+      const digest = this.#bankDigest(group);
+      if (digest !== this._bankDigest[group]) {
+        this._bankDigest[group] = digest;
+        this.bankRevision[group] += 1;
+      }
+    }
+    const tempo = JSON.stringify([this.edit.state.transport.masterBpm, this.edit.state.transport.timeSignature]);
+    if (tempo !== this._tempoDigest) {
+      this._tempoDigest = tempo;
+      this.tempoRevision += 1;
+    }
+  }
+
+  /** Watch one EditEngine: every committed edit, undo and redo passes here. */
+  #watch(engine) {
+    engine.onStateChange = () => { if (this.edit === engine) this.#refreshBanks(); };
+    this.#refreshBanks();
+  }
+
+  /**
+   * An ownership token for an operation that will touch `banks` ('A', 'B' or
+   * both; an EMPTY bank it will fill counts). It records the open project
+   * (its generation AND its EditEngine, so work started while a New or Open
+   * was swapping the project is retired by that swap) and each bank's
+   * revision now. `tempo: true` also records the shared tempo and meter, for
+   * a plan whose result depends on them.
+   */
+  claim(banks = [], { tempo = false } = {}) {
+    this.#refreshBanks();
+    const list = typeof banks === 'string' ? [banks] : [...banks];
+    const revisions = {};
+    for (const g of list) {
+      if (GROUP_BASE[g] === undefined) throw new RangeError('bank must be A or B');
+      revisions[g] = this.bankRevision[g];
+    }
+    const token = { generation: this.generation, engine: this.edit, revisions };
+    if (tempo) token.tempo = this.tempoRevision;
+    return token;
+  }
+
+  /** True while the same project (and the same EditEngine) is open. */
+  current(token) {
+    return Boolean(token) && !this._disposed && token.generation === this.generation && token.engine === this.edit;
+  }
+
+  /**
+   * True only if the project is the same one AND no claimed bank has changed
+   * since the claim: not by the musician, not by undo, not by an asset edit.
+   * `only` narrows the question to those banks (and `tempo` to whether the
+   * shared tempo is asked): a Selector answer only needs the banks its
+   * actions touch.
+   */
+  owns(token, { only = null, tempo = null } = {}) {
+    if (!this.current(token)) return false;
+    this.#refreshBanks();
+    const banks = Object.entries(token.revisions ?? {}).filter(([g]) => !only || only.includes(g));
+    if (!banks.every(([g, rev]) => this.bankRevision[g] === rev)) return false;
+    const askTempo = tempo ?? token.tempo !== undefined;
+    return !askTempo || token.tempo === undefined || this.tempoRevision === token.tempo;
+  }
+
+  /** A new token for the same banks, taken after an operation's own commit. */
+  reclaim(token) { return this.claim(Object.keys(token?.revisions ?? {}), { tempo: token?.tempo !== undefined }); }
+
   // ---------------------------------------------------------------- editing
 
   /** Run one edit (or a coalesced gesture step); refusals are reported, never thrown. */
@@ -179,19 +282,19 @@ export class DawSession {
    * limits; if the project changed while it decoded, nothing is pasted.
    */
   async pasteClipboard(clipboard, startBeat, trackIndex) {
-    const edit = this.edit;
+    const token = this.claim([]);
     const pieces = Array.isArray(clipboard?.pieces) ? clipboard.pieces : [];
     const missing = [...new Map(pieces.filter((p) => p?.asset?.bufferReference && !this.buffers[p.asset.bufferReference])
       .map((p) => [p.asset.bufferReference, p.asset])).values()];
     for (const asset of missing) {
       try {
-        await this.#decode(asset.bufferReference, asset.source?.section === 'full' ? DECODE_LIMITS.full : DECODE_LIMITS.section);
+        await this.#decode(asset.bufferReference, asset.source?.section === 'full' ? DECODE_LIMITS.full : DECODE_LIMITS.section, undefined, token);
       } catch (err) {
         this.say('refused', 'PASTE_SOURCE_UNAVAILABLE', `the copied audio could not be loaded: ${errorText(err)}`);
         this.#emit('refused');
         return { ok: false, error: err };
       }
-      if (this.edit !== edit || this._disposed) {
+      if (!this.current(token)) {
         this.say('refused', 'PASTE_STALE', 'the arrangement changed while the copied audio loaded; nothing was pasted');
         this.#emit('refused');
         return { ok: false, error: new Error('stale paste') };
@@ -217,14 +320,17 @@ export class DawSession {
    *          only that many source seconds from the section's start, in the
    *          same single loadStemToTrack.
    */
-  async placeStem(stem, place, { signal } = {}) {
-    const edit = this.edit;
+  async placeStem(stem, place, { signal, token: given } = {}) {
+    // The caller may have claimed the project when the musician pressed the
+    // button (before any lookup of its own); with no token it is claimed here.
+    const token = given ?? this.claim([]);
     const { trackIndex, startBeat, section, url } = place;
     const refuse = (code, message) => {
       this.say('refused', code, message);
       this.#emit('refused');
       return { ok: false, error: Object.assign(new Error(message), { code }) };
     };
+    if (!this.current(token)) return refuse('PLACE_STALE', 'the arrangement changed before the stem was placed; nothing was placed');
     if (!Number.isInteger(trackIndex) || trackIndex < 0 || trackIndex >= this.state.tracks.length) {
       return refuse('PLACE_LANE_REQUIRED', 'choose the lane the stem goes on');
     }
@@ -235,11 +341,11 @@ export class DawSession {
     }
     let record;
     try {
-      record = await this.#decode(url, section === 'full' ? DECODE_LIMITS.full : DECODE_LIMITS.section, signal);
+      record = await this.#decode(url, section === 'full' ? DECODE_LIMITS.full : DECODE_LIMITS.section, signal, token);
     } catch (err) {
       return refuse('PLACE_SOURCE_UNAVAILABLE', `the stem could not be loaded: ${errorText(err)}`);
     }
-    if (this.edit !== edit || this._disposed) {
+    if (!this.current(token)) {
       return refuse('PLACE_STALE', 'the arrangement changed while the stem loaded; nothing was placed');
     }
     // Natural speed: the clip's length in beats is its seconds at the project tempo.
@@ -339,29 +445,55 @@ export class DawSession {
 
   // ---------------------------------------------------------------- assets
 
-  async #decode(url, limits, signal) {
+  /**
+   * Decode one stem. `token` is the requesting operation's ownership and
+   * `alive` its own liveness (Take over, a newer turn): if either is gone when
+   * the audio arrives, the PCM is neither published nor charged to the byte
+   * budget (it is returned unpublished with `retired: true`).
+   *
+   * With `stage` (a Map) the PCM is held there instead of in `buffers`, and
+   * counted against the budget with what is already staged, until the caller
+   * commits it with `#publish`. A decode that settles for a URL somebody else
+   * already published returns that record and charges nothing more.
+   */
+  async #decode(url, limits, signal, token, { alive = null, stage = null } = {}) {
     if (this.buffers[url]) return this.buffers[url];
+    if (stage?.has(url)) return stage.get(url);
     const res = await this.deps.fetchImpl(url, { signal });
     if (!res.ok) throw new Error(`${url} answered ${res.status}`);
     const bytes = await res.arrayBuffer();
     const audio = await (this.deps.decodeAudio
       ? this.deps.decodeAudio(bytes)
       : new OfflineAudioContext(2, 1, SAMPLE_RATE).decodeAudioData(bytes));
+    const retired = () => (token && !this.current(token)) || (alive && !alive()) || this._disposed;
+    const gone = () => ({ channels: [], durationSec: audio.length / SAMPLE_RATE, bytes: 0, retired: true });
+    if (retired()) return gone(); // a retired operation holds nothing: no cache entry, no bytes charged
+    if (this.buffers[url]) return this.buffers[url]; // another decode of this URL settled first
+    if (stage?.has(url)) return stage.get(url);
     if (audio.sampleRate !== SAMPLE_RATE) throw new Error(`decoded at ${audio.sampleRate} Hz, expected ${SAMPLE_RATE}`);
     if (audio.numberOfChannels > 2) throw new Error('only mono or stereo stems are supported');
     const decoded = audio.length * audio.numberOfChannels * 4;
     if (decoded > limits.perStem) {
       throw new Error(`decodes to ${(decoded / MIB).toFixed(1)} MiB, over the ${limits.perStem / MIB} MiB per-stem limit; choose a shorter section`);
     }
-    if (this.decodedBytes + decoded > limits.total) {
-      throw new Error(`would hold ${((this.decodedBytes + decoded) / MIB).toFixed(1)} MiB of decoded audio, over the ${limits.total / MIB} MiB limit`);
+    let held = this.decodedBytes;
+    if (stage) for (const [u, r] of stage) if (!this.buffers[u]) held += r.bytes;
+    if (held + decoded > limits.total) {
+      throw new Error(`would hold ${((held + decoded) / MIB).toFixed(1)} MiB of decoded audio, over the ${limits.total / MIB} MiB limit`);
     }
     const channels = [];
     for (let c = 0; c < audio.numberOfChannels; c += 1) channels.push(audio.getChannelData(c));
     const record = { channels, durationSec: audio.length / SAMPLE_RATE, bytes: decoded };
+    if (stage) { stage.set(url, record); return record; }
+    return this.#publish(url, record);
+  }
+
+  /** Make one decoded stem the session's: charged to the budget exactly once per URL. */
+  #publish(url, record) {
+    if (this.buffers[url]) return this.buffers[url];
     this.buffers[url] = record;
-    this.decodedBytes += decoded;
-    if (!peakCache.has(url)) peakCache.set(url, computePeaks(channels));
+    this.decodedBytes += record.bytes;
+    if (!peakCache.has(url)) peakCache.set(url, computePeaks(record.channels));
     return record;
   }
 
@@ -373,45 +505,48 @@ export class DawSession {
    * @param {'A'|'B'} group
    * @param {{trackId, title, bpm?, stems: Array<{role,url,method?,modelName?,stemSetId?}>,
    *          section: {startSec, seconds}|'full'}} source
-   * @param {{signal?: AbortSignal, isCurrent?: () => boolean, engine?: object, expectedFingerprint?: string}} [guard]
-   *   Commit-time guard. `isCurrent` is asked after every decode and again
-   *   after the last one; a false answer applies nothing. `engine` is the
-   *   project (`this.edit`) the request was made for: if New or Open replaced
-   *   it, nothing is applied (default: the project open when this call began).
-   *   `expectedFingerprint` is `groupFingerprint(group)` at the moment the
-   *   musician authorised the replace; if the lanes differ at all now (a clip
-   *   added, removed, moved, regained, refaded), the musician's clips are not
-   *   deleted. A refusal is `{ok:false, refused, reason}`; it edits nothing
-   *   and says nothing.
+   * @param {{signal?: AbortSignal, token?: object, isCurrent?: () => boolean}} [guard]
+   *   `isCurrent` is the caller's own liveness (Take over, a newer turn): a
+   *   false answer after any decode applies nothing ('cancelled').
+   *   `token` is the ownership claimed for this import (`claim([group])`, or
+   *   every bank the operation touches). It is asked after every decode and
+   *   again at the commit: if the project was replaced, or any claimed bank
+   *   changed (a hand edit, an undo, a Source tempo edit), nothing is applied.
+   *   With no token the import claims `group` when it starts.
+   *   A refusal is `{ok:false, refused, reason}`; it edits nothing and says
+   *   nothing. `refused` is 'stale-project' (a different project is open) or
+   *   'group-changed' (a claimed bank changed). On success the outcome carries
+   *   `token`: the same claim re-taken AFTER this import's own commit, so the
+   *   operation's later steps are not blocked by the change it just made.
    */
-  async importGroup(group, source, { signal, isCurrent, engine: wantedEngine, expectedFingerprint } = {}) {
+  async importGroup(group, source, { signal, token: given, isCurrent } = {}) {
     const base = GROUP_BASE[group];
-    const engine = wantedEngine ?? this.edit;
     if (base === undefined) throw new RangeError('group must be A or B');
+    const token = given ?? this.claim([group]);
+    const refusal = () => {
+      if (this._disposed) return null;
+      if (isCurrent && !isCurrent()) {
+        return { ok: false, refused: 'cancelled', reason: 'The request was overtaken, so nothing was placed.' };
+      }
+      if (!this.current(token)) {
+        return { ok: false, refused: 'stale-project', reason: 'The arrangement changed while the song decoded, so nothing was placed.' };
+      }
+      if (!this.owns(token)) {
+        return { ok: false, refused: 'group-changed', reason: `Song ${Object.keys(token.revisions).join(' and ') || group}'s lanes changed while the song decoded, so I have not replaced them.` };
+      }
+      return undefined;
+    };
     const limits = source.section === 'full' ? DECODE_LIMITS.full : DECODE_LIMITS.section;
     const byRole = new Map(source.stems.map((s) => [s.role, s]));
     const missing = ROLES.filter((r) => !byRole.has(r));
     if (missing.length) throw new Error(`track ${source.title} is missing ${missing.join(', ')} stems`);
     const decoded = [];
+    const staged = new Map(); // nothing is published or charged until the import commits
     for (const role of ROLES) {
       const stem = byRole.get(role);
-      decoded.push([role, stem, await this.#decode(stem.url, limits, signal)]);
-      if (this._disposed) return null;
-      if (isCurrent && !isCurrent()) {
-        return { ok: false, refused: 'cancelled', reason: 'The request was overtaken, so nothing was placed.' };
-      }
-      if (this.edit !== engine) {
-        return { ok: false, refused: 'stale-project', reason: 'The arrangement changed while the song decoded, so nothing was placed.' };
-      }
-    }
-    if (isCurrent && !isCurrent()) {
-      return { ok: false, refused: 'cancelled', reason: 'The request was overtaken, so nothing was placed.' };
-    }
-    if (this.edit !== engine) {
-      return { ok: false, refused: 'stale-project', reason: 'The arrangement changed while the song decoded, so nothing was placed.' };
-    }
-    if (expectedFingerprint !== undefined && this.groupFingerprint(group) !== expectedFingerprint) {
-      return { ok: false, refused: 'group-changed', reason: `Song ${group}'s lanes changed while the song decoded, so I have not replaced them.` };
+      decoded.push([role, stem, await this.#decode(stem.url, limits, signal, token, { alive: isCurrent, stage: staged })]);
+      const out = refusal();
+      if (out !== undefined) return out;
     }
     const empty = this.edit.state.clips.length === 0;
     const bpm = Number.isFinite(source.bpm) && source.bpm > 0 ? source.bpm : null;
@@ -447,8 +582,34 @@ export class DawSession {
         },
       });
     });
+    // The last refusal check above has no await after it. Other requests may
+    // have published PCM since each stem was staged (and a stem that was
+    // staged may now be cached), so the live total plus what this batch still
+    // has to publish is checked against the limit now. Over it, nothing is
+    // published and nothing is applied.
+    let adding = 0;
+    for (const [url, record] of staged) if (!this.buffers[url]) adding += record.bytes;
+    if (this.decodedBytes + adding > limits.total) {
+      return {
+        ok: false, refused: 'over-budget',
+        reason: `The song would bring the decoded audio to ${((this.decodedBytes + adding) / MIB).toFixed(1)} MiB, over the ${limits.total / MIB} MiB limit, so nothing was placed.`,
+      };
+    }
+    // Publish the staged PCM now, and take it back if the edit itself is refused.
+    const published = [];
+    for (const [url, record] of staged) {
+      if (!this.buffers[url]) { this.#publish(url, record); published.push(url); }
+    }
     const outcome = this.apply({ name: 'batch', args: { commands } });
+    if (!outcome.ok) {
+      for (const url of published) {
+        this.decodedBytes -= this.buffers[url].bytes;
+        delete this.buffers[url];
+        peakCache.delete(url);
+      }
+    }
     if (outcome.ok) {
+      outcome.token = this.reclaim(token); // after our OWN commit
       const tempoNote = commands[0]?.name === 'setMasterBpm'
         ? ` Project tempo set to ${commands[0].args.masterBpm} BPM from ${source.title}'s analysis.`
         : '';
@@ -461,26 +622,29 @@ export class DawSession {
    * Decode one more source (a passage the Producer found) under the same
    * per-stem and total budgets, before any edit refers to it. Makes no sound.
    */
-  async loadSource(url, { signal } = {}) {
+  async loadSource(url, { signal, token, alive, stage = null } = {}) {
+    return this.#decode(url, this.#sourceLimits(), signal, token ?? this.claim([]), { alive, stage });
+  }
+
+  #sourceLimits() {
     const usesFull = Object.values(this.edit.state.assets).some((a) => a.source?.section === 'full');
-    return this.#decode(url, usesFull ? DECODE_LIMITS.full : DECODE_LIMITS.section, signal);
+    return usesFull ? DECODE_LIMITS.full : DECODE_LIMITS.section;
   }
 
   /**
-   * A stable serialisation of every clip on a bank's four lanes, all fields,
-   * ordered by id with sorted keys. Equal strings mean the lanes are exactly
-   * as they were; any edit (a gain, a trim, a move, a fade) changes it.
+   * Make staged PCM (`loadSource` with `stage`) the session's, charged once
+   * per URL. Refused (`false`, nothing published) when the project changed, or
+   * when the live total plus the staged URLs still absent from the cache is
+   * over the limit: other requests may have published since staging.
    */
-  groupFingerprint(group) {
-    const base = GROUP_BASE[group];
-    if (base === undefined) throw new RangeError('group must be A or B');
-    const stable = (v) => (Array.isArray(v) ? v.map(stable)
-      : v && typeof v === 'object' ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, stable(v[k])]))
-        : v);
-    const clips = this.edit.state.clips
-      .filter((c) => c.trackIndex >= base && c.trackIndex < base + 4)
-      .sort((x, y) => (x.id < y.id ? -1 : x.id > y.id ? 1 : 0));
-    return JSON.stringify(stable(clips));
+  commitStaged(stage, token = null) {
+    if (token && !this.current(token)) return false;
+    let adding = 0;
+    for (const [url, record] of stage) if (!this.buffers[url]) adding += record.bytes;
+    if (this.decodedBytes + adding > this.#sourceLimits().total) return false;
+    for (const [url, record] of stage) this.#publish(url, record);
+    stage.clear();
+    return true;
   }
 
   /** Which library track each bank holds, read from the clips on its lanes. */
@@ -503,6 +667,12 @@ export class DawSession {
   async #ensureEngine() {
     if (this.engine) return this.engine;
     if (this.enginePrep) return this.enginePrep;
+    // The engine is built for THIS project. If a New or Open (or dispose)
+    // retires it while it prepares, the prepared engine is disposed, never
+    // installed: its plan is for a project that is not open any more.
+    const generation = this.generation;
+    const forEdit = this.edit;
+    const mine = () => !this._disposed && this.generation === generation && this.edit === forEdit;
     this.enginePrep = (async () => {
       if (!this.ctx) {
         this.ctx = this.deps.createContext(); // only ever reached from Play
@@ -512,6 +682,8 @@ export class DawSession {
         this.monitor = monitor;
       }
       if (this.ctx.state !== 'running') await this.ctx.resume();
+      if (!mine()) return null;
+      const planned = this.edit.revision;
       const plan = compileRenderPlan(this.edit.state);
       const engine = new this.deps.RealtimeEngine(this.ctx, plan, this.buffers, {
         ...this.deps.modules,
@@ -534,8 +706,12 @@ export class DawSession {
         ...(this.deps.engineOptions ?? {}),
       });
       await engine.prepare();
-      if (this._disposed) { engine.dispose(); return null; }
+      if (!mine()) { engine.dispose(); return null; }
+      // An edit made while the engine prepared found no engine to update.
+      if (this.edit.revision !== planned) await engine.replacePlan(compileRenderPlan(this.edit.state));
+      if (!mine()) { engine.dispose(); return null; }
       this.engine = engine;
+      this._engineEdit = forEdit;
       this.#syncLoop();
       return engine;
     })();
@@ -547,7 +723,16 @@ export class DawSession {
     }
   }
 
-  async play() {
+  /**
+   * @param {{token?: object}} [guard] the caller's ownership. The project it
+   *   was made for must still be the open one at every await: a Play asked
+   *   for by a retired operation starts nothing.
+   */
+  async play({ token } = {}) {
+    // The caller's FULL ownership (project and every claimed bank), not just
+    // the project: an edit to a claimed bank while Play waited retires it.
+    const mine = () => !token || this.owns(token);
+    if (!mine()) return false;
     if (!this.edit.state.clips.length) {
       this.say('notice', 'NOTHING_TO_PLAY', 'bring stems onto the lanes first');
       return false;
@@ -556,15 +741,18 @@ export class DawSession {
     const ticket = this._playTicket;
     try {
       const engine = await this.#ensureEngine();
-      if (!engine || ticket !== this._playTicket) return false;
+      if (!engine || ticket !== this._playTicket || !mine()) return false;
+      // The installed plan must be the open project's: never start another's.
+      if (this.engine !== engine || (this._engineEdit && this._engineEdit !== this.edit)) return false;
       await this._sync;
-      if (ticket !== this._playTicket) return false;
+      if (ticket !== this._playTicket || !mine()) return false;
       if (this.ctx.state !== 'running') await this.ctx.resume();
-      if (ticket !== this._playTicket) return false;
+      if (ticket !== this._playTicket || !mine()) return false;
       engine.play(this.cueFrame);
       this.#emit('transport');
       return ACTIVE.has(engine.state().phase);
     } catch (err) {
+      if (!mine()) return false; // a retired operation reports nothing
       this.say('error', 'PLAY_FAILED', errorText(err));
       this.#emit('transport');
       return false;
@@ -626,7 +814,7 @@ export class DawSession {
       }
     }
     e.dispose();
-    if (this.engine === e) this.engine = null;
+    if (this.engine === e) { this.engine = null; this._engineEdit = null; }
   }
 
   /** Release the audio device entirely (also on page hide). */
@@ -676,6 +864,8 @@ export class DawSession {
 
   /** Reopen a saved arrangement: validated restore, then its stems decoded. */
   async open(id) {
+    this.generation += 1; // synchronously, before any await: every claim made so far is retired
+    const token = this.claim([]);
     const res = await this.deps.fetchImpl(`/api/arrangements/${encodeURIComponent(id)}`);
     if (!res.ok) throw new Error(`opening answered ${res.status}`);
     const envelope = await res.json();
@@ -683,12 +873,21 @@ export class DawSession {
     const refs = [...new Set(Object.values(restored.state.assets).map((a) => a.bufferReference))];
     const usesFull = Object.values(restored.state.assets).some((a) => a.source?.section === 'full');
     const limits = usesFull ? DECODE_LIMITS.full : DECODE_LIMITS.section;
+    if (!this.current(token)) return null; // a newer New or Open took over
     await this.#retireEngine();
+    if (!this.current(token)) return null;
     // Release the previous project's decoded audio before decoding this one.
     for (const key of Object.keys(this.buffers)) delete this.buffers[key];
     this.decodedBytes = 0;
-    for (const ref of refs) await this.#decode(ref, limits);
+    for (const ref of refs) {
+      await this.#decode(ref, limits, undefined, token);
+      if (!this.current(token)) return null;
+    }
+    this.edit.onStateChange = null;
     this.edit = restored;
+    this.#watch(restored);
+    this.bankRevision.A += 1; // a claim taken while this Open was loading owns nothing now
+    this.bankRevision.B += 1;
     this.projectId = envelope.id;
     this.projectName = envelope.name;
     this.savedRevision = this.edit.revision;
@@ -701,8 +900,15 @@ export class DawSession {
 
   /** Start a new, empty arrangement (the current one is left as saved). */
   async newProject() {
+    this.generation += 1; // synchronously, before any await
+    const token = this.claim([]);
     await this.#retireEngine();
+    if (!this.current(token)) return;
+    this.edit.onStateChange = null;
     this.edit = new EditEngine();
+    this.#watch(this.edit);
+    this.bankRevision.A += 1;
+    this.bankRevision.B += 1;
     this.projectId = null;
     this.projectName = 'Untitled arrangement';
     this.savedRevision = null;
@@ -766,6 +972,7 @@ export class DawSession {
   }
 
   async dispose() {
+    this.generation += 1;
     this._disposed = true;
     await this.closeAudio().catch(() => {});
   }

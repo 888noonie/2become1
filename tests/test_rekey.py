@@ -180,19 +180,39 @@ def _listing(data_dir):
     return out
 
 
-def test_a_dry_run_leaves_a_closed_library_directory_identical(library):
-    """Round one's mode=ro still created -wal/-shm on a closed WAL library."""
+def test_a_dry_run_leaves_a_closed_library_bytes_and_rows_unchanged(library):
+    """A dry run reads a copy: the db bytes and rows stay, only sidecars may appear."""
     data_dir, tracks = library
     # The fixture's helper connections are gone once there are no cycles left.
     gc.collect()
-    assert (data_dir / "studio.sqlite3").exists()
+    db = data_dir / "studio.sqlite3"
+    assert db.exists()
     assert not (data_dir / "studio.sqlite3-wal").exists()
     assert not (data_dir / "studio.sqlite3-shm").exists()
-    before = _listing(data_dir)
+    before_bytes = db.read_bytes()
+    before_mtime = db.stat().st_mtime_ns
+    before_rows = _db_rows(data_dir)
+    before_names = set(_listing(data_dir))
 
     rows = rekey(data_dir, dry_run=True)
+    # Observe the directory before any later connection can checkpoint the
+    # reader's sidecars away.
+    after_names = set(_listing(data_dir))
+    sidecar_sizes = {
+        name: (data_dir / name).stat().st_size
+        for name in after_names - before_names
+    }
+
     assert {row["track_id"] for row in rows} == {track["id"] for track in tracks}
-    assert _listing(data_dir) == before
+    assert db.read_bytes() == before_bytes
+    assert db.stat().st_mtime_ns == before_mtime
+    assert _db_rows(data_dir) == before_rows
+
+    # A reader of a WAL database may create its sidecars; nothing else appears.
+    assert set(sidecar_sizes) <= {"studio.sqlite3-wal", "studio.sqlite3-shm"}
+    for name, size in sidecar_sizes.items():
+        # The -wal is empty and the -shm is SQLite's fixed WAL-index header.
+        assert size in (0, 32768), (name, size)
 
 
 def test_a_real_run_with_no_library_errors_and_creates_nothing(tmp_path):
@@ -220,6 +240,11 @@ def test_a_dry_run_reads_committed_rows_from_a_live_wal_library(library):
             (tracks[1]["id"],),
         )
         writer.commit()
+        # An uncommitted change that must never be read by the dry run.
+        writer.execute(
+            "UPDATE tracks SET tonic = 'C' WHERE id = ?",
+            (tracks[1]["id"],),
+        )
         assert (data_dir / "studio.sqlite3-wal").exists()
 
         rows = rekey(data_dir, dry_run=True)
@@ -230,6 +255,42 @@ def test_a_dry_run_reads_committed_rows_from_a_live_wal_library(library):
         assert (data_dir / "studio.sqlite3-wal").exists()
     finally:
         writer.close()
+
+
+def test_a_dry_run_sees_a_commit_that_lands_while_it_opens(library, monkeypatch):
+    """The immutable branch read the last checkpoint, not a live commit."""
+    data_dir, tracks = library
+    db = data_dir / "studio.sqlite3"
+    gc.collect()
+    assert not (data_dir / "studio.sqlite3-wal").exists()
+
+    original_connect = sqlite3.connect
+    holders = {}
+
+    def connect_with_a_racing_writer(database, *args, **kwargs):
+        if not holders:
+            writer = original_connect(db)
+            writer.execute(
+                "UPDATE tracks SET tonic = 'E', mode = 'major', confidence = 0.95 "
+                "WHERE id = ?",
+                (tracks[1]["id"],),
+            )
+            writer.commit()  # committed, and still only in the -wal file
+            holders["writer"] = writer
+        return original_connect(database, *args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", connect_with_a_racing_writer)
+    try:
+        rows = rekey(data_dir, dry_run=True)
+    finally:
+        writer = holders.get("writer")
+        if writer is not None:
+            writer.close()
+
+    by_id = {row["track_id"]: row for row in rows}
+    assert by_id[tracks[1]["id"]]["before"]["tonic"] == "E", (
+        "a consistent copy must include a commit made before the read began"
+    )
 
 
 def test_rekey_never_marks_a_live_separation_interrupted(library):

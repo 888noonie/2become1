@@ -24,7 +24,7 @@ from pathlib import Path
 
 import pytest
 
-from twobecomeone import listening, producer_agent, producer_brain
+from twobecomeone import listening, matching, producer_agent, producer_brain
 from twobecomeone.common import UserError
 from twobecomeone.studio import StudioService
 
@@ -477,7 +477,8 @@ def test_the_tool_schemas_are_the_documented_ones():
         "action", "asks", "reply", "song", "stem", "section", "bar", "pitch",
         "fade_in", "gain_db", "speed", "lane", "mute", "solo",
     }
-    assert by_name["propose"]["parameters"]["required"] == ["action"]
+    assert by_name["propose"]["parameters"]["required"] == ["action", "why"]
+    assert "why" in by_name["propose"]["parameters"]["properties"]
     assert by_name["play"]["parameters"]["properties"] == {}
 
 
@@ -970,5 +971,154 @@ def test_explicit_non_object_arguments_are_refused_but_omitted_ones_are_not(libr
     assert out["steps"][4]["summary"] == "play after the changes"
     assert "at most one play or stop" in out["steps"][5]["error"]
     assert out["actions"] == [{"type": "transport", "op": "play"}]
-    # Read tools are not action tools, so only the transport refusals show here.
-    assert [entry["tool"] for entry in out["refused"]] == ["play", "stop", "stop"]
+    # Read tools are not action tools. The first play refusal was recovered by
+    # the later accepted play; the two stop refusals were not retried.
+    assert [entry["tool"] for entry in out["refused"]] == ["stop", "stop"]
+
+
+# ---------------------------------------------------------------------------
+# audit round three (2026-11-30): refusals judged in call order by final outcome
+# ---------------------------------------------------------------------------
+
+def _project_with_a_clip(library) -> dict:
+    alpha = library["ids"]["alpha"]
+    return {
+        "bpm": 128,
+        "groups": {"A": {"trackId": alpha, "title": "Alpha", "bpm": 128.0}},
+        "lanes": _eight_lanes({
+            "A Vocals": [{"id": "clip-a1", "startBar": 1, "endBar": 5}],
+        }),
+    }
+
+
+def test_a_skipped_play_retried_after_a_successful_idea_is_accepted(library):
+    """propose refused -> play skipped -> propose ok -> play ok: no stale refusal."""
+    daemon = FakeDaemon(
+        calls(tool("propose", action="adjust", asks=["level"], clip="nope", gain_db=-3)),
+        calls(tool("play")),
+        calls(tool("propose", action="adjust", asks=["level"], clip="clip-a1", gain_db=-3)),
+        calls(tool("play")),
+        says("I turned the vocal down and started playback."),
+    )
+    out = _run(library, daemon, "turn that vocal down and play",
+               project=_project_with_a_clip(library))
+
+    assert [step["ok"] for step in out["steps"]] == [False, False, True, True], out["steps"]
+    assert [action["type"] for action in out["actions"]] == ["propose", "transport"]
+    assert out["actions"][0]["intent"]["clip"] == "clip-a1"
+    assert out["refused"] == [], out["refused"]
+    assert out["notes"] == [], out["notes"]
+
+
+def test_a_second_refused_idea_after_an_accepted_one_is_reported(library):
+    """An accepted idea followed by a refused one is a standing refusal."""
+    daemon = FakeDaemon(
+        calls(tool("propose", action="adjust", asks=["level"], clip="clip-a1", gain_db=-3)),
+        calls(tool("propose", action="adjust", asks=["level"], clip="clip-a1", gain_db=-6)),
+        says("I turned the vocal down."),
+    )
+    out = _run(library, daemon, "turn that vocal down",
+               project=_project_with_a_clip(library))
+
+    assert [action["type"] for action in out["actions"]] == ["propose"]
+    assert out["actions"][0]["intent"]["clip"] == "clip-a1"
+    assert out["actions"][0]["intent"]["gain_db"] == -3.0, "the accepted idea stays"
+    assert [entry["tool"] for entry in out["refused"]] == ["propose"]
+    assert "only one idea" in out["refused"][0]["error"]
+    assert out["notes"] == [], "an accepted idea leaves no refusal note"
+
+
+def test_a_refused_bring_in_recovered_for_the_same_group_is_not_a_failure(library):
+    """The same group brought in later recovers the earlier refusal."""
+    alpha = library["ids"]["alpha"]
+    delta = library["ids"]["delta"]
+    daemon = FakeDaemon(
+        calls(tool("bring_in", group="B", track_id=delta, why="sounds good")),
+        calls(tool("bring_in", group="B", track_id=alpha, why="128, same key")),
+        says("Brought Alpha in as B."),
+    )
+    out = _run(library, daemon, "bring something in as B")
+
+    assert out["steps"][0]["ok"] is False, "the failed try stays in What I checked"
+    assert [action["type"] for action in out["actions"]] == ["bring_in"]
+    assert out["actions"][0]["track_id"] == alpha
+    assert out["refused"] == []
+    assert out["notes"] == []
+
+
+# ---------------------------------------------------------------------------
+# audit round three (2026-11-30): first-import tempo projection matches the browser
+# ---------------------------------------------------------------------------
+
+def test_a_hand_placed_clip_keeps_the_project_tempo_on_first_import(library):
+    """importGroup keeps the tempo unless the project has NO clips on any lane."""
+    alpha = library["ids"]["alpha"]
+
+    def loop_for(project: dict) -> producer_agent._Loop:
+        loop = producer_agent._Loop(
+            service=library["service"], project=project,
+            cfg=producer_brain.config(AGENT_ENV), env=None, opener=None,
+        )
+        loop.brought.append({
+            "type": "bring_in", "group": "B", "track_id": alpha, "title": "Half",
+            "bpm": 68.8, "start_sec": 30.0, "seconds": 60, "replace": False,
+            "why": "half-time against 137.6",
+        })
+        return loop
+
+    # One hand-placed clip and no tagged group: the project is not empty, so
+    # the browser keeps 137.6 and the server must project the same.
+    hand_placed = {
+        "bpm": 137.6, "groups": {},
+        "lanes": _eight_lanes({
+            "A Vocals": [{"id": "clip-a1", "startBar": 1, "endBar": 5}],
+        }),
+    }
+    after = loop_for(hand_placed).project_after_bring_ins()
+    assert after["bpm"] == 137.6, "a hand-placed clip keeps the project tempo"
+    assert after["groups"]["B"]["bpm"] == 68.8
+
+    idea = {"action": "propose", "song": "B", "stem": "vocals", "section": "B:chorus-1"}
+    producer_agent._Loop._keep_tempo_family(idea, after)
+    assert idea["speed"] == "natural", "68.8 against 137.6 is a half-time passage"
+
+    # Control: a genuinely empty project still takes the first song's tempo.
+    empty = loop_for({"bpm": 137.6, "groups": {}, "lanes": _eight_lanes()})
+    assert empty.project_after_bring_ins()["bpm"] == 68.8
+
+
+# ---------------------------------------------------------------------------
+# audit round three (2026-11-30): tempo words use the displayed BPMs
+# ---------------------------------------------------------------------------
+
+def test_tempo_words_use_the_displayed_bpm_precision():
+    family, stretch = matching.tempo_ratio(120.0, 120.051)
+    assert family == 1.0
+    assert producer_agent._tempo_words(family, stretch, 120.0, 120.051) == (
+        "same tempo family, less than 0.1% tempo stretch needed"
+    )
+
+    family, stretch = matching.tempo_ratio(120.0, 120.04)
+    assert producer_agent._tempo_words(family, stretch, 120.0, 120.04) == (
+        "same tempo, no stretch"
+    )
+
+
+def test_a_propose_why_travels_as_data_and_never_reaches_validation(library):
+    alpha = library["ids"]["alpha"]
+    project = {
+        "bpm": 128,
+        "groups": {"A": {"trackId": alpha, "title": "Alpha", "bpm": 128.0}},
+        "lanes": _eight_lanes({
+            "A Vocals": [{"id": "clip-a1", "startBar": 1, "endBar": 5}],
+        }),
+    }
+    daemon = FakeDaemon(
+        calls(tool("propose", action="adjust", asks=["level"], clip="clip-a1", gain_db=-3,
+                   why="the vocal masks the bass")),
+        says(""),
+    )
+    out = _run(library, daemon, "turn that vocal down", project=project)
+    propose = [a for a in out["actions"] if a["type"] == "propose"]
+    assert propose and propose[0]["why"] == "the vocal masks the bass"
+    assert "why" not in propose[0]["intent"]

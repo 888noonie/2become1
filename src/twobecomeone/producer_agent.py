@@ -53,8 +53,11 @@ bound to the recording it was computed for::
 
 An intent with no quoted lyric has ``resolved == {}``. A refused ``propose``
 with no accepted idea later in the request turns a ``play`` into a refused
-step whose summary is ``Play skipped: the idea was refused`` and adds one
-``notes`` entry; the transport is never returned as an action.
+step whose summary is ``Play skipped: the idea was refused``; the transport is
+never returned as an action. ``refused`` and ``notes`` are judged by the final
+outcome of the calls in order: a refusal is recovered only when a later call of
+the same tool (for ``bring_in``, the same group) was accepted, so a play that
+skipped and was retried after a successful ``propose`` leaves no stale note.
 """
 
 from __future__ import annotations
@@ -170,22 +173,37 @@ def _mmss(sec: float) -> str:
     return f"{int(sec // 60)}:{sec % 60:04.1f}"
 
 
-def _tempo_words(family: Any, stretch: Any) -> str:
+def _tempo_words(family: Any, stretch: Any,
+                 bpm_a: Any = None, bpm_b: Any = None) -> str:
     """Plain words for a tempo family and the stretch it still needs.
 
     ``family`` 2 means the candidate sits at half the target's tempo (64
-    against 128), 0.5 at double, 1 the same family. A 1x pair that still needs
-    a stretch is "same tempo family", never "same tempo" (100 against 120 is
-    one family and a 20 % speed change).
+    against 128), 0.5 at double, 1 the same family. "Same tempo" is used only
+    when the two BPMs are equal AS DISPLAYED (rounded to one decimal); a pair
+    that rounds apart is "same tempo family" even when the stretch is tiny.
+    A same-family stretch below 0.05 % is said as "less than 0.1%".
     """
     number = _number(family)
     if number is None:
         return "tempo unknown"
     amount = _number(stretch)
+    bpm_a_number = _number(bpm_a)
+    bpm_b_number = _number(bpm_b)
+    if bpm_a_number is not None and bpm_b_number is not None:
+        displayed_equal: bool | None = (
+            f"{bpm_a_number:.1f}" == f"{bpm_b_number:.1f}"
+            and (amount is None or f"{abs(amount):.1f}" == "0.0")
+        )
+    else:
+        displayed_equal = None
     if number == 2.0:
         kind = "half-time"
     elif number == 0.5:
         kind = "double-time"
+    elif displayed_equal is True:
+        kind = "same tempo"
+    elif displayed_equal is False:
+        kind = "same tempo family"
     elif amount is not None and abs(amount) >= 0.05:
         kind = "same tempo family"
     else:
@@ -193,6 +211,8 @@ def _tempo_words(family: Any, stretch: Any) -> str:
     if amount is None:
         return kind
     if abs(amount) < 0.05:
+        if kind == "same tempo family":
+            return f"{kind}, less than 0.1% tempo stretch needed"
         return f"{kind}, no stretch"
     return f"{kind}, {amount:+.1f}% stretch"
 
@@ -353,8 +373,11 @@ def tool_schemas() -> list[dict]:
                 "shows it with Hear it / Keep / Undo; it never edits by itself. Use ids "
                 "only from the SESSION and from track_sections."
             ),
-            "parameters": {"type": "object", "properties": _PROPOSE_PROPERTIES,
-                           "required": ["action"]}},
+            "parameters": {"type": "object", "properties": {
+                **_PROPOSE_PROPERTIES,
+                "why": {"type": "string",
+                        "description": "One short phrase: the musical reason for this idea."},
+            }, "required": ["action", "why"]}},
         },
         {"type": "function", "function": {
             "name": "play", "description": "Start playback after the songs and idea are in place.",
@@ -383,6 +406,7 @@ HOW YOU CHOOSE
 - When the lanes are empty, the first song brought in sets the project tempo to its own BPM. Do not compare that song with the current project tempo; compare later songs with it.
 - Use the tempo word the tools give (same tempo, same tempo family, half-time, double-time) exactly; never call a same-tempo pair half-time or the reverse, and never say "same tempo" for a pair the tools call "same tempo family".
 - A song brought in always lands at bar 1 of the lanes. Say where in the song the passage comes from (for example "from 0:30"), never a lane bar, unless an idea places it.
+- Put the musical reason for each action in its why. When you carried out actions, the Studio reports what was placed and whether anything plays, and shows your whys; your final reply is then only for anything else worth saying (one short sentence, or nothing). Never say whether anything is playing, audible or being heard, and never tell the musician to press a button.
 - Sections and labels are estimates from the audio unless a tool says the musician named them. Call them estimates.
 
 WHEN TO ACT
@@ -417,11 +441,11 @@ class _Loop:
         self.brought: list[dict] = []
         self.proposed: dict | None = None
         self.transport: dict | None = None
-        self.notes: list[str] = []
-        self.refused: list[dict] = []
-        # The fixed reason for the last refused idea. A later play is skipped
-        # while no idea was accepted.
-        self.idea_refused: str | None = None
+        # Every ACTION tool call in order, accepted or refused. The outcome
+        # (``refused`` and ``notes``) is derived from this list at result time,
+        # never at call time, so a later accepted retry recovers an earlier
+        # refusal and a later refused retry is not hidden by an earlier success.
+        self.action_calls: list[dict] = []
         self._analyses: dict[str, dict] = {}
         self._unreadable: set[str] = set()
         self._quads: dict[str, dict | None] = {}
@@ -498,8 +522,15 @@ class _Loop:
         if lanes:
             project["lanes"] = lanes
         # Empty lanes: the first song brought in sets the project tempo
-        # (DawSession.importGroup does this), so describe the project that way.
-        if self.brought and not (self.project.get("groups") or {}) and self.brought[0].get("bpm"):
+        # (DawSession.importGroup does this). The browser decides on the
+        # project's clips across ALL lanes, not on whether a group is tagged,
+        # so a hand-placed clip in a project with no groups is not "empty".
+        incoming_has_clips = any(
+            lane.get("clips")
+            for lane in (self.project.get("lanes") or [])
+            if isinstance(lane, dict)
+        )
+        if self.brought and not incoming_has_clips and self.brought[0].get("bpm"):
             project["bpm"] = self.brought[0]["bpm"]
         return project
 
@@ -589,21 +620,38 @@ class _Loop:
         except Exception:  # noqa: BLE001 - never let one tool crash the request
             _LOG.exception("tool %s failed unexpectedly", name)
             return self._refuse(name, args, TOOL_FAILED)
+        if name in ACTION_TOOLS:
+            self._record_action(name, args, ok=True)
         self._step(name, args, ok=True, summary=summary)
         return json.dumps(payload, ensure_ascii=False)
 
+    @staticmethod
+    def _action_group(tool: str, args: Any) -> str | None:
+        if tool == "bring_in" and isinstance(args, dict):
+            group = args.get("group")
+            if group in GROUPS:
+                return group
+        return None
+
+    def _record_action(self, tool: str, args: Any, *, ok: bool, error: str | None = None) -> None:
+        """Remember one action call in order, for the final-outcome judgement."""
+        self.action_calls.append({
+            "tool": tool,
+            "group": self._action_group(tool, args),
+            "ok": ok,
+            "error": error,
+        })
+
     def _refuse(self, tool: str, args: dict, error: str, *,
                 summary: str | None = None) -> str:
-        """Record a refusal, list it when it is an action, and answer the model."""
+        """Record a refusal and answer the model.
+
+        An action refusal is remembered in ``action_calls``; whether it is
+        reported is decided later from the calls that follow it, not now.
+        """
         self._step(tool, args, ok=False, error=error, summary=summary)
         if tool in ACTION_TOOLS:
-            entry = {"tool": tool, "error": error}
-            group = args.get("group") if isinstance(args, dict) else None
-            if tool == "bring_in" and group in ("A", "B"):
-                entry["group"] = group
-            self.refused.append(entry)
-            if tool == "propose":
-                self.idea_refused = error
+            self._record_action(tool, args, ok=False, error=error)
         return json.dumps({"error": error})
 
     def _step(self, tool: str, args: dict, *, ok: bool, summary: str | None = None,
@@ -707,10 +755,11 @@ class _Loop:
         target = result["target"]
         if rows:
             best = rows[0]
+            words = _tempo_words(best["tempo_family"], best["stretch_pct"],
+                                 target.get("bpm"), best.get("bpm"))
             summary = (f"Ranked {len(rows)} {'song' if len(rows) == 1 else 'songs'}"
                        f"{' for ' + role if role else ''} against “{target['name']}”; "
-                       f"best fit {best['score']:.2f} "
-                       f"({_tempo_words(best['tempo_family'], best['stretch_pct'])})")
+                       f"best fit {best['score']:.2f} ({words})")
         else:
             summary = f"no other song matched “{target['name']}”"
         return {"target": {"track_id": target["track_id"], "name": target["name"],
@@ -730,10 +779,10 @@ class _Loop:
         result = self.service.track_compatibility(track_a, track_b)
         tempo = result["tempo"]
         relation = str(result["key"]["relation"] or "unknown").replace("-", " ")
+        words = _tempo_words(tempo["family"], tempo["stretch_pct"],
+                             tempo.get("a"), tempo.get("b"))
         summary = (f"“{first['name']}” with “{second['name']}”: "
-                   f"fit {result['score']:.2f}, "
-                   f"{_tempo_words(tempo['family'], tempo['stretch_pct'])}, "
-                   f"{relation} key")
+                   f"fit {result['score']:.2f}, {words}, {relation} key")
         return result, summary
 
     def _track_sections(self, args: dict) -> tuple[dict, str]:
@@ -1022,6 +1071,10 @@ class _Loop:
         action = args.get("action")
         if not isinstance(action, str) or action not in ("propose", "adjust"):
             raise _ToolError("the propose tool needs action 'propose' or 'adjust'")
+        # The musical reason travels as data; the card shows it beside the
+        # Studio's own account, so free prose never has to describe outcomes.
+        why = _text(args.get("why"), 200)
+        args = {key: value for key, value in args.items() if key != "why"}
         project = self.project_after_bring_ins()
         analyses = self.analyses_for(project)
         _session, vocab = producer_brain.describe(
@@ -1053,6 +1106,8 @@ class _Loop:
         # local transcript search. It never goes into a tool result.
         resolved = self._resolved_lyrics(intent, analyses, project)
         action_out = {"type": "propose", "intent": intent, "resolved": resolved}
+        if why:
+            action_out["why"] = why
         self.proposed = action_out
         bits: list[str] = []
         song = intent.get("song")
@@ -1074,14 +1129,23 @@ class _Loop:
         summary = f"Idea: " + (" ".join(bits) or "an arrangement change")
         return {"accepted": True, "intent": intent}, summary
 
+    def _latest_propose_refused(self) -> str | None:
+        """The latest propose call's error if it was the last one and refused."""
+        latest = None
+        for entry in self.action_calls:
+            if entry["tool"] == "propose":
+                latest = entry
+        if latest is not None and not latest["ok"]:
+            return latest["error"]
+        return None
+
     def _transport(self, _args: dict, op: str) -> tuple[dict, str]:
         if self.transport is not None:
             raise _ToolError("at most one play or stop per request")
-        if op == "play" and self.proposed is None and self.idea_refused:
+        if op == "play" and self.proposed is None and self._latest_propose_refused():
             # A refused idea leaves nothing to play. Play is not returned as an
-            # action, and the card gets a note it can say out loud instead of
-            # the model's claim that it placed something.
-            self.notes.append(f"the idea was refused: {self.idea_refused}")
+            # action. If the model proposes successfully and retries, this skip
+            # is recovered by the later accepted play (see _standing_refusals).
             raise _ToolError(
                 "the idea was refused, so playback was not started",
                 summary="Play skipped: the idea was refused",
@@ -1093,23 +1157,44 @@ class _Loop:
 
     # ------------------------------------------------------------ result
 
-    def _standing_refusals(self) -> list[dict]:
-        """Refusals the model did not recover from.
+    @staticmethod
+    def _action_key(entry: dict) -> tuple:
+        """Same tool, and for ``bring_in`` the same group."""
+        if entry["tool"] == "bring_in":
+            return ("bring_in", entry.get("group"))
+        return (entry["tool"],)
 
-        A refused action is a tool error the model may correct on its next
-        round. Once a later idea was accepted, or the same group was brought
-        in after all, the earlier refusal is history (it stays in ``steps``),
-        not an outcome the card should report as a failure.
+    def _standing_refusals(self) -> list[dict]:
+        """Refusals not recovered by a later accepted call of the same tool.
+
+        Calls are judged in order: a refused call is recovered only when a
+        later call of the same tool (for ``bring_in``, the same group) was
+        accepted. An accepted call followed by a later refused call is a
+        standing refusal: the model tried to change it and failed. The final
+        outcome is the only thing reported; the steps keep the whole history.
         """
-        brought = {b.get("group") for b in self.brought}
+        calls = self.action_calls
         standing = []
-        for entry in self.refused:
-            if entry["tool"] == "propose" and self.proposed is not None:
+        for index, entry in enumerate(calls):
+            if entry["ok"]:
                 continue
-            if entry["tool"] == "bring_in" and entry.get("group") in brought:
-                continue
-            standing.append({"tool": entry["tool"], "error": entry["error"]})
+            key = self._action_key(entry)
+            recovered = any(
+                later["ok"] and self._action_key(later) == key
+                for later in calls[index + 1:]
+            )
+            if not recovered:
+                standing.append({"tool": entry["tool"], "error": entry["error"]})
         return standing
+
+    def _notes(self, standing: list[dict]) -> list[str]:
+        """One note only when the idea itself was refused and none was accepted."""
+        if self.proposed is not None:
+            return []
+        refused_ideas = [entry for entry in standing if entry["tool"] == "propose"]
+        if not refused_ideas:
+            return []
+        return [f"the idea was refused: {refused_ideas[-1]['error']}"]
 
     def result(self, reply: str) -> dict:
         actions = list(self.brought)
@@ -1117,12 +1202,13 @@ class _Loop:
             actions.append(self.proposed)
         if self.transport is not None:
             actions.append(self.transport)
+        standing = self._standing_refusals()
         return {
             "reply": _reply_text(reply),
             "steps": self.steps,
             "actions": actions,
-            "notes": list(self.notes),
-            "refused": self._standing_refusals(),
+            "notes": self._notes(standing),
+            "refused": standing,
             "model": {
                 "provider": self.cfg["provider"],
                 "name": self.cfg["model"],

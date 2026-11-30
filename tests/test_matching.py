@@ -322,6 +322,32 @@ def test_a_one_times_match_with_a_stretch_is_a_tempo_family():
     ), exact["reasons"]
 
 
+def test_near_equal_tempos_are_judged_by_the_displayed_bpm():
+    """120.051 reads as 120.1 against 120.0, so it is a family, not "same"."""
+    key = {"tonic": "A", "mode": "minor", "confidence": 0.9}
+
+    near = matching.compatibility(
+        {"bpm": 120.0, "key": key}, {"bpm": 120.051, "key": key}
+    )
+    assert any(
+        "same tempo family: 120.1 BPM against 120.0 BPM, "
+        "less than 0.1% tempo stretch needed" == reason
+        for reason in near["reasons"]
+    ), near["reasons"]
+    assert not any(
+        reason.startswith("same tempo:") for reason in near["reasons"]
+    ), near["reasons"]
+
+    # 120.04 and 120.0 both display as 120.0: equal at display precision.
+    same = matching.compatibility(
+        {"bpm": 120.0, "key": key}, {"bpm": 120.04, "key": key}
+    )
+    assert any(
+        "same tempo: 120.0 BPM against 120.0 BPM, no tempo stretch needed" == reason
+        for reason in same["reasons"]
+    ), same["reasons"]
+
+
 # ---------------------------------------------------------------------------
 # media: genre/tags/categories survive sanitizing
 # ---------------------------------------------------------------------------
@@ -599,3 +625,15 @@ async def test_match_ranking_role_filter_and_compat_route(app):
             f"/api/tracks/{ids['alpha']}/compat/nope"
         )
         assert missing_other.status_code == 404
+
+
+def test_equal_displayed_tempos_with_a_visible_stretch_are_a_tempo_family():
+    from twobecomeone.producer_agent import _tempo_words
+
+    a = {"bpm": 63.851, "tonic": "C", "mode": "major", "confidence": 0.9}
+    b = {"bpm": 63.949, "tonic": "C", "mode": "major", "confidence": 0.9}
+    reasons = matching.compatibility(a, b)["reasons"]
+    tempo = next(r for r in reasons if "BPM against" in r)
+    assert tempo.startswith("same tempo family"), tempo
+    family, stretch = matching.tempo_ratio(63.851, 63.949)
+    assert _tempo_words(family, stretch, 63.851, 63.949).startswith("same tempo family")

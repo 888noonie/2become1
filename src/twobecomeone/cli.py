@@ -309,7 +309,7 @@ def main(argv=None) -> int:
     r.add_argument("--data-dir", default=None,
                    help="media/project storage (default: ~/.local/share/2become1)")
     r.add_argument("--dry-run", action="store_true",
-                   help="report the new keys without writing them")
+                   help="report the new keys without writing library data (SQLite may create empty -wal/-shm sidecar files, as any reader does)")
     r.add_argument("--json", action="store_true")
     r.set_defaults(func=cmd_rekey)
 

@@ -205,11 +205,11 @@ const MOVE_WORDS = {
 
 export function mountArrangementProducer({ container, session, onAnnounce = () => {}, rerender = () => {}, selectedClipId = () => null, fetchImpl = null, bringIn = null, play = null }) {
   // The panel's own Play (it fires exclusive-play first); a bare session is the fallback.
-  const startPlay = () => (typeof play === 'function' ? play() : session.play());
+  const startPlay = (guard) => (typeof play === 'function' ? play(guard) : session.play(guard));
   /** idea: { fields, before: Map, last: Map, touched: Set, hearing: 'idea'|'mine'|'kept', spec? } */
   let idea = null;
   const fetcher = fetchImpl ?? session.deps?.fetchImpl ?? ((...a) => fetch(...a));
-  const conv = { spec: null, history: [], analyses: {}, busy: false, model: null, absorbed: null, pending: null, mode: 'jam', harmony: null, decks: null, epoch: 0, turn: 0, loadAbort: null, confirm: null };
+  const conv = { spec: null, history: [], analyses: {}, busy: false, model: null, absorbed: null, pending: null, mode: 'jam', harmony: null, decks: null, epoch: 0, turn: 0, loadAbort: null, confirm: null, statusOwner: null };
 
   const status = h('p', { class: 'daw__producer-status', role: 'status', 'aria-live': 'polite' });
   const youPlay = h('button', { type: 'button', class: 'button', text: 'You play', 'aria-pressed': 'false' });
@@ -261,7 +261,8 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     h('div', { class: 'daw__ins-actions daw__producer-examples' }, [ask, askClip]),
   ]));
 
-  function say(text) { status.textContent = text; onAnnounce(text); }
+  /** `owner` (an operation's guard) is remembered so only it may clear its own words. */
+  function say(text, owner = null) { status.textContent = text; conv.statusOwner = owner; onAnnounce(text); }
 
   function line(role, text, extra = '') {
     log.append(h('li', { class: `daw__talk-${role}${extra ? ` ${extra}` : ''}`, text }));
@@ -305,6 +306,17 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
       say('Your edit stands. That level move is set aside.');
     }
     rerender(); // the lane stops marking that curve as an idea
+  }
+
+  /** The commands that put `target`'s untouched fields back to what they were before it, in reverse order. */
+  function restoreCommands(state, target) {
+    const commands = [];
+    for (const f of [...target.fields].reverse()) {
+      if (target.touched.has(f.key)) continue;
+      const v = target.before.get(f.key);
+      if (!same(f.read(state), v)) commands.push(...flat(f.command(state, v)));
+    }
+    return commands;
   }
 
   /**
@@ -619,19 +631,29 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     return body;
   }
 
-  /** The analysis of every song on the lanes (cached by the server per recording). */
-  async function analysesFor(groups, { compute = false } = {}) {
+  /**
+   * The analysis of every song on the lanes (cached by the server per recording).
+   * `alive` is the caller's own liveness (Take over, a newer turn): once it is
+   * false a late answer is neither kept nor drawn.
+   */
+  async function analysesFor(groups, { compute = false, alive = null } = {}) {
     for (const [g, info] of Object.entries(groups)) {
       if (conv.analyses[g]?.trackId === info.trackId) continue;
+      let got = null;
       try {
-        conv.analyses[g] = await json(`/api/tracks/${encodeURIComponent(info.trackId)}/listening`, compute ? { method: 'POST' } : undefined);
+        got = await json(`/api/tracks/${encodeURIComponent(info.trackId)}/listening`, compute ? { method: 'POST' } : undefined);
       } catch (err) {
         if (err.status !== 404) throw err;
-        delete conv.analyses[g];
       }
+      if (alive && !alive()) return conv.analyses; // retired work publishes nothing
+      // An answer belongs to the recording that was on this bank when it was
+      // asked for. If another recording holds the bank now, it is not for it.
+      if (session.groups()[g]?.trackId !== info.trackId) continue;
+      if (got) conv.analyses[g] = got; else delete conv.analyses[g];
     }
-    for (const g of Object.keys(conv.analyses)) if (!groups[g]) delete conv.analyses[g];
-    renderHeard(groups);
+    const live = session.groups();
+    for (const g of Object.keys(conv.analyses)) if (!live[g]) delete conv.analyses[g];
+    renderHeard(live);
     return conv.analyses;
   }
 
@@ -673,11 +695,13 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     if (!a) return;
     const sections = a.sections.map((s) => ({ startSec: s.startSec, endSec: s.endSec, label: s.id === sectionId ? label : s.label }));
     try {
-      conv.analyses[song] = await json(`/api/tracks/${encodeURIComponent(a.trackId)}/listening/sections`, {
+      const renamed = await json(`/api/tracks/${encodeURIComponent(a.trackId)}/listening/sections`, {
         method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ sections }),
       });
+      // The rename is saved for that recording; it is shown only if it is still on the bank.
+      if (session.groups()[song]?.trackId === a.trackId) conv.analyses[song] = renamed;
       renderHeard(session.groups());
-      const named = conv.analyses[song].sections.find((s) => s.startSec === a.sections.find((x) => x.id === sectionId)?.startSec);
+      const named = renamed.sections.find((s) => s.startSec === a.sections.find((x) => x.id === sectionId)?.startSec);
       const text = `Noted: that part of ${a.title} is ${named?.name ?? label} now. I'll remember it for this recording.`;
       say(text);
       return text;
@@ -719,19 +743,38 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
   }
 
   /** Turn a spec into fields, decode its passage (silently) if needed, then offer or re-hear it. */
-  async function realise(spec, guard = null) {
+  async function realise(spec, guard = null, claim = null, { supersede = false } = {}) {
     const turn = conv.turn;
+    // A fresh idea asked for while another is being heard replaces it. The
+    // heard idea stays on the lanes until the new one has been validated
+    // against the arrangement the musician will actually have (theirs, with
+    // the heard idea taken back); only then is it taken back, in one edit that
+    // is this operation's own commit.
+    const prior = supersede && idea?.hearing === 'idea' ? idea : null;
+    const viewOf = () => {
+      if (!prior) return { engine: session.edit, state: session.state };
+      const engine = session.edit.scratch();
+      const commands = restoreCommands(engine.state, prior);
+      if (commands.length) engine.run({ name: 'batch', args: { commands } });
+      return { engine, state: engine.state };
+    };
     const stopped = () => ({
       ok: false,
       text: conv.mode === 'you-play' ? 'You play is on, so I have not placed it.' : 'The decks are yours, so I have not placed it.',
     });
     const replaced = () => ({ ok: false, text: 'A new arrangement is open, so I have not placed it.' });
-    const retired = () => conv.turn !== turn || stale(guard);
+    const retired = () => conv.turn !== turn || stale(guard) || claim?.status() === 'retired';
     const engine = session.edit;
+    const mine = session.claim([]); // this project, from now until the idea is offered
+    const replacedNow = () => session.edit !== engine || !session.current(mine);
     const bank = bankStamp();
     const groups = session.groups();
-    const ctx = { analyses: conv.analyses, groups, records: session.buffers };
-    let built = buildIdea(session.state, spec, ctx);
+    // A passage decoded for this idea is held here, not in the session, until
+    // the idea is accepted (offered): a refused idea publishes and charges nothing.
+    const staged = new Map();
+    const records = Object.create(session.buffers);
+    const ctx = { analyses: conv.analyses, groups, records };
+    let built = buildIdea(viewOf().state, spec, ctx);
     let loads = 0;
     // What the lanes held when the request was made. A field that changed by
     // hand while the passage loaded belongs to the musician: the write is dropped.
@@ -746,28 +789,38 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     };
     while (built.needsSource && loads < 6) {
       say('Fetching that passage of the stem…');
-      try { await session.loadSource(built.needsSource, { signal: abort.signal }); } catch (err) {
+      try {
+        await session.loadSource(built.needsSource, { signal: abort.signal, token: mine, alive: () => !retired(), stage: staged });
+        for (const [url, record] of staged) records[url] = record;
+      } catch (err) {
         dropLoad();
         if (retired()) return stopped();
         return { ok: false, text: `I couldn't load that passage: ${err.message}` };
       }
-      if (session.edit !== engine) { dropLoad(); return replaced(); }
+      if (replacedNow()) { dropLoad(); return replaced(); }
       if (bankStamp() !== bank) {
         dropLoad();
         return { ok: false, text: 'The songs on the lanes changed, so I have not placed it.' };
       }
       if (retired()) { dropLoad(); return stopped(); }
       loads += 1;
-      built = buildIdea(session.state, spec, ctx);
+      built = buildIdea(viewOf().state, spec, ctx);
     }
     if (conv.loadAbort === abort) conv.loadAbort = null;
-    if (session.edit !== engine) { dropLoad(); return replaced(); }
+    if (replacedNow()) { dropLoad(); return replaced(); }
     // A hand move or a Keep made while the passage loaded is read now, not at
     // the next poll: the write below must not roll it back or drop it.
     noteHumanMoves();
     if (retired()) { dropLoad(); return stopped(); }
+    // The operation's own claim (the Selector's banks and tempo): an edit to
+    // a claimed bank while the passage loaded means the idea was built for
+    // material that is not there any more. Nothing is offered or rewritten.
+    if (claim && claim.status() === 'changed') {
+      dropLoad();
+      return { ok: false, text: 'The songs on the lanes changed while I was loading that passage, so I have not placed the idea.' };
+    }
     spec = respectKept(followTempo(spec));
-    built = buildIdea(session.state, spec, ctx);
+    built = buildIdea(viewOf().state, spec, ctx);
     if (built.refusal) return { ok: false, text: built.refusal };
     const keptIds = new Set(keptClips().map((clip) => clip.id));
     const onKept = built.fields.find((f) => f.key.endsWith(':clip') && keptIds.has(f.key.slice(0, -5)));
@@ -798,12 +851,37 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
         if (!built.fields.length) return { ok: false, text: 'You already made that change by hand while I was loading it.' };
       }
     }
-    const wasHearing = idea?.hearing === 'idea';
+    const wasHearing = !prior && idea?.hearing === 'idea';
     const old = idea;
     const key = `producer-${Date.now()}`;
     conv.absorbed = null;
     const beforeWrite = editingSerial();
     const beforeRevision = session.edit.revision;
+    if (prior) {
+      // The musician kept, rejected or replaced the heard idea while the passage loaded: it is theirs now.
+      if (idea !== prior || prior.hearing === 'kept') return { ok: false, text: 'The idea you were hearing changed while I was working, so I have not placed another.' };
+      let view;
+      try { view = viewOf(); } catch (err) { return { ok: false, text: refusalText(err) }; }
+      built = buildIdea(view.state, spec, ctx);
+      if (handKeys.size && built.fields) built = { ...built, fields: built.fields.filter((f) => !handKeys.has(f.key)), rationale: built.rationale };
+      if (built.refusal || built.needsSource) return { ok: false, text: built.refusal ?? 'Try that again.' };
+      const next = built.fields.flatMap((f) => flat(f.command(view.state, f.value)));
+      const check = next.length ? view.engine.propose({ name: 'batch', args: { commands: next } }) : { status: 'pending' };
+      if (check.status !== 'pending') return { ok: false, text: refusalText(check.errors?.[0] ?? check.error) };
+      if (!next.length) return { ok: true, text: 'That is already how it sounds.' };
+      if (!session.commitStaged(staged, mine)) return { ok: false, text: 'There is no room left for that passage, so I have not placed it.' };
+      // Verified. Take the heard idea back through the one edit path; this is
+      // the operation's own commit, so the claim is re-taken right after it
+      // (no await since the claim was checked above).
+      if (!writeAll((f) => prior.before.get(f.key), true)) return { ok: false, text: 'The idea you were hearing could not be set aside, so I have not placed another.' };
+      idea = null;
+      conv.spec = null;
+      session.endGesture();
+      if (claim) claim.adopt(session.reclaim(claim.token));
+      built = buildIdea(session.state, spec, ctx);
+      if (handKeys.size && built.fields) built = { ...built, fields: built.fields.filter((f) => !handKeys.has(f.key)), rationale: built.rationale };
+      if (built.refusal || built.needsSource) return { ok: false, text: built.refusal ?? 'Try that again.' };
+    }
     if (wasHearing) {
       // Undo the previous idea before writing the next one. A clip this command
       // will write again may be replaced. A clip the musician changed, and which
@@ -827,6 +905,11 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
       return { ok: false, text: refusalText(dry.errors?.[0] ?? dry.error) };
     }
     if (!commands.length && !wasHearing) return { ok: true, text: 'That is already how it sounds.' };
+    // Accepted: only now does the passage become the session's (and charged).
+    if (!session.commitStaged(staged, mine)) {
+      if (wasHearing) { idea = old; writeAll((f) => f.value, false, key); session.endGesture(); }
+      return { ok: false, text: 'There is no room left for that passage, so I have not placed it.' };
+    }
     conv.spec = spec;
     offer(built, 'Nothing to change.', spec);
     if (wasHearing) {
@@ -839,7 +922,10 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     sync();
     rerender();
     conv.bank = bankStamp();
-    return { ok: true, wrote: wasHearing, before: beforeWrite, revision: beforeRevision, text: `${wasHearing ? 'Now playing' : 'Idea'}: ${built.rationale}.${wasHearing ? '' : ' Press Hear it to listen.'}` };
+    // Our own commit (if any) was made just now, with no await since the check
+    // above: only here is the operation's claim re-taken.
+    if (claim) claim.adopt(session.reclaim(claim.token));
+    return { ok: true, wrote: wasHearing, rationale: built.rationale, before: beforeWrite, revision: beforeRevision, text: `${wasHearing ? 'Now playing' : 'Idea'}: ${built.rationale}.${wasHearing ? '' : ' Press Hear it to listen.'}` };
   }
 
   /** True when a waiting preview would now sound on top of a kept clip. */
@@ -910,7 +996,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
   }
 
   /** Say the outcome of applyIntent. `via` is set only when a model answered. */
-  async function settle(outcome, via) {
+  async function settle(outcome, via, claim = null) {
     const turn = conv.turn;
     conv.pending = outcome.pending ?? null;
     let reply;
@@ -925,13 +1011,15 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     } else if (outcome.say) {
       reply = outcome.say;
     } else if (outcome.spec) {
-      if (outcome.spec.fresh && idea && idea.hearing === 'idea') writeAll((f) => idea.before.get(f.key), true);
-      if (outcome.spec.fresh) { idea = null; delete outcome.spec.fresh; }
-      realised = await realise(outcome.spec);
+      // A heard idea is taken back only by realise, after the new one has been
+      // validated: removing it here would change the banks under the claim.
+      const supersede = Boolean(outcome.spec.fresh && idea && idea.hearing === 'idea');
+      if (outcome.spec.fresh) { if (!supersede) idea = null; delete outcome.spec.fresh; }
+      realised = await realise(outcome.spec, null, claim, { supersede });
       reply = realised.text;
     }
     const spoken = reply || via?.reply || (via?.quiet ? '' : 'OK.');
-    const result = { ok: realised?.ok === true, text: reply || '' };
+    const result = { ok: realised?.ok === true, text: reply || '', rationale: realised?.rationale };
     if (conv.turn !== turn) return { ok: false, text: '' };
     if (via?.silent) return result;
     if (!spoken) return result; // the Selector already said its words; the idea card is enough
@@ -1558,42 +1646,85 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
    * when the turn is finished (answered, refused or abandoned), false when the
    * agent is unavailable and the plain converse call should run instead.
    *
-   * The turn belongs to what was open when Send was pressed: this turn, this
-   * epoch and this project. `still()` is asked after every await; a stale turn
-   * writes nothing and says nothing.
+   * OWNERSHIP. The turn belongs to the project that was open when Send was
+   * pressed (`token`, generation only). When the answer arrives it claims the
+   * banks the plan will touch, and from then on `guard.status()` is asked after
+   * every await: 'retired' (a newer turn, Take over, a mode change, New or
+   * Open: write nothing, say nothing), 'changed' (same project, but a claimed
+   * bank was edited: say so and stop) or 'ok'. An operation's own commit
+   * adopts the fresh token its step returned.
    */
   const SEARCHING = 'Searching the library…';
   const lanesOf = (group) => (group === 'A' ? [0, 1, 2, 3] : [4, 5, 6, 7]);
   const occupied = (group) => session.state.clips.some((c) => lanesOf(group).includes(c.trackIndex));
   const quote = (t) => `“${t}”`;
   const sentenceEnd = (t) => `${String(t ?? '').trim().replace(/[.\s]+$/, '')}.`;
+  const CHANGED = 'The songs on the lanes changed while I was working, so I stopped there.';
+  /** The banks a plan will touch, EMPTY ones it will fill included. */
+  function banksOf(plan) {
+    const banks = new Set(plan.reads ?? []);
+    for (const a of plan.actions) {
+      if (a?.type === 'bring_in' && (a.group === 'A' || a.group === 'B')) banks.add(a.group);
+      if (a?.type === 'propose') { banks.add('A'); banks.add('B'); }
+    }
+    return [...banks];
+  }
+  /**
+   * The banks the model READ to make its plan: a bank whose recording appears
+   * in a research step's arguments (match_tracks track_id, compatibility
+   * track_a / track_b ...) is a dependency even when no action writes to it.
+   * Resolved against the banks as they were when the message was sent.
+   */
+  function banksRead(steps, project) {
+    const held = Object.entries(project?.groups ?? {}).filter(([g, v]) => (g === 'A' || g === 'B') && v?.trackId).map(([g, v]) => [g, String(v.trackId)]);
+    if (!held.length) return [];
+    const seen = new Set();
+    const walk = (value, depth = 0) => {
+      if (depth > 4 || value == null) return;
+      if (typeof value === 'string' || typeof value === 'number') seen.add(String(value));
+      else if (Array.isArray(value)) value.forEach((v) => walk(v, depth + 1));
+      else if (typeof value === 'object') Object.values(value).forEach((v) => walk(v, depth + 1));
+    };
+    for (const step of steps) walk(step?.args);
+    return held.filter(([, id]) => seen.has(id)).map(([g]) => g);
+  }
+  /** True when a plan places an idea: its answer depends on both songs and the shared tempo. */
+  const needsTempo = (plan) => plan.actions.some((a) => a?.type === 'propose');
+  /** Which recording (and stem set) each bank holds, as one comparable string. */
+  const identityOf = (groups) => ['A', 'B'].map((g) => `${groups[g]?.trackId ?? ''}:${groups[g]?.stemSetId ?? ''}`).join('|');
 
-  /** One guard for one run of actions, captured when the run starts. */
-  function captureGuard(live) {
+  /** One guard for one operation. `token` is its claim (Send's, or a confirm's). */
+  function captureGuard(live, token = session.claim([])) {
     const epoch = conv.epoch;
-    const engine = session.edit;
     const abort = new AbortController();
     conv.loadAbort = abort;
-    return {
-      abort, engine,
-      still: () => live() && !conv.cancelled && conv.epoch === epoch && session.edit === engine,
+    const guard = {
+      abort, token,
+      status() {
+        if (!live() || conv.cancelled || conv.epoch !== epoch || !session.current(guard.token)) return 'retired';
+        return session.owns(guard.token) ? 'ok' : 'changed';
+      },
+      still: () => guard.status() === 'ok',
+      claim(banks, opts) { guard.token = session.claim(banks, opts); },
+      adopt(fresh) { guard.token = fresh; },
       done: () => { if (conv.loadAbort === abort) conv.loadAbort = null; },
     };
+    return guard;
   }
 
-  async function selectorTurn({ message, project, intentCtx, live, spec }) {
-    const guard = captureGuard(live);
+  async function selectorTurn({ message, project, intentCtx, live, spec, token }) {
+    const guard = captureGuard(live, token);
     try {
       return await selectorBody({ message, project, intentCtx, spec, guard });
     } finally {
       guard.done();
-      if (status.textContent === SEARCHING) status.textContent = '';
+      // Only the operation that wrote "Searching…" may take it away.
+      if (conv.statusOwner === guard && status.textContent === SEARCHING) { status.textContent = ''; conv.statusOwner = null; }
     }
   }
 
   async function selectorBody({ message, project, intentCtx, spec, guard }) {
-    const { still } = guard;
-    if (still()) say(SEARCHING);
+    if (guard.status() !== 'retired') say(SEARCHING, guard);
     let answer;
     try {
       answer = await json('/api/producer/agent', {
@@ -1601,10 +1732,12 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
         body: JSON.stringify({ message, project, history: conv.history.slice(-8) }),
       });
     } catch (err) {
+      // A turn that was overtaken never falls back to Converse, whatever the failure was.
+      if (guard.status() === 'retired') return true;
       if (err.status === undefined || err.status === 503) return false; // fall back to converse
       throw err;
     }
-    if (!still()) return true;
+    if (guard.status() === 'retired') return true;
     const plan = {
       actions: Array.isArray(answer?.actions) ? answer.actions : [],
       steps: Array.isArray(answer?.steps) ? answer.steps : [],
@@ -1613,6 +1746,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
       model: answer?.model,
       message, intentCtx,
     };
+    plan.reads = banksRead(plan.steps, project);
     plan.reply = String(answer?.reply || '').trim() || (plan.actions.length ? '' : 'I looked, and have nothing to change.');
     const show = showFor(plan);
     if (conv.mode === 'you-play' && plan.actions.length > 0) {
@@ -1624,6 +1758,18 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
       show('Bringing a song in from here is not available, so I have not placed anything.', 'is-error');
       return true;
     }
+    // The answer was planned against the banks as they were at Send. If any
+    // bank its actions touch (or a propose references) changed while the model
+    // was thinking, the same ids may now name different material: do nothing.
+    const touched = banksOf(plan);
+    if (!session.owns(guard.token, { only: touched, tempo: needsTempo(plan) })) {
+      const moved = touched.filter((g) => !session.owns(guard.token, { only: [g], tempo: false }));
+      const what = moved.length ? `Song ${moved.join(' and ')}` : 'The tempo';
+      show(`${what} changed while I was thinking, so I have done nothing. Ask me again.`, 'is-error');
+      return true;
+    }
+    // From here the plan owns every bank it will touch, empty or not.
+    guard.claim(touched, { tempo: needsTempo(plan) });
     // A song is never replaced on the strength of words: if any group the
     // plan would fill already holds clips, nothing runs until the musician
     // presses Replace.
@@ -1660,72 +1806,120 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
 
   /**
    * Carry out the plan's actions in order, each checked before it starts and
-   * after it finishes, then write the words so they match what happened.
-   * Every group the plan fills is empty or was confirmed; its fingerprint is
-   * recorded now and importGroup refuses if the lanes differ at commit.
+   * after it finishes, then write the words so they match what happened. The
+   * guard's token covers every bank the plan fills (empty or confirmed), so a
+   * hand edit to any of them stops the run; each import returns the token
+   * re-taken after its own commit. A step that throws still leaves the
+   * receipts of the steps before it.
    */
   async function carryOut(plan, { guard, spec }) {
-    const { still, abort } = guard;
+    const { abort } = guard;
     const { actions } = plan;
-    const prints = {};
-    for (const a of actions) if (a?.type === 'bring_in' && (a.group === 'A' || a.group === 'B')) prints[a.group] ??= session.groupFingerprint(a.group);
     const show = showFor(plan);
     const account = []; // the Studio's own sentences, in order
     let failed = false;
-    let ideaText = '';
+    let rationale = '';
+    let proposed = false;
     let played = null; // null: no Play asked, else true/false
+    const whys = []; // the reasons the model gave for what the Studio actually did
+    const reasonOf = (action) => String(action?.why ?? '').replace(/\s+/g, ' ').trim().slice(0, 300);
     for (const action of actions) {
-      if (!still()) return;
-      if (action?.type === 'bring_in' && (action.group === 'A' || action.group === 'B')) {
-        const { group } = action;
-        const name = quote(action.title || 'that song');
-        if (failed) { account.push(`I did not bring ${name} in as ${group}.`); continue; }
-        say(`Bringing ${name} in as ${group}…`);
-        const done = await bringIn(group, { trackId: action.track_id, startSec: action.start_sec ?? 0, seconds: action.seconds ?? 60 }, {
-          signal: abort.signal, isCurrent: still, engine: guard.engine, expectedFingerprint: prints[group],
-        });
-        if (!still()) return;
-        if (done?.ok) account.push(`I brought in ${name} as ${group}.`);
-        else { failed = true; account.push(`I could not bring ${name} in as ${group}${done?.reason ? `: ${String(done.reason).replace(/[.\s]+$/, '')}` : ''}.`); }
-      } else if (action?.type === 'propose' && action.intent) {
-        if (failed) { account.push('I did not place an idea.'); continue; }
-        const groups = session.groups();
-        await analysesFor(groups);
-        if (!still()) return;
-        const intent = action.intent;
-        const outcome = applyIntent(structuredClone(spec ?? null), intent, {
-          ...plan.intentCtx(), groups, analyses: conv.analyses, resolved: action.resolved ?? {}, strictResolved: true,
-        });
-        const result = await settle(outcome, { action: intent.action, reply: '', quiet: true, silent: true, model: plan.model });
-        if (!still()) return;
-        if (result?.ok) { ideaText = result.text; account.push(result.text); } else {
-          failed = true;
-          const why = result?.text || 'it was not built';
-          account.push(`No idea was built: ${why.replace(/[.\s]+$/, '')}.`);
+      const before = guard.status();
+      if (before === 'retired') return;
+      if (before === 'changed') { failed = true; account.push(CHANGED); break; }
+      try {
+        if (action?.type === 'bring_in' && (action.group === 'A' || action.group === 'B')) {
+          const { group } = action;
+          const name = quote(action.title || 'that song');
+          if (failed) { account.push(`I did not bring ${name} in as ${group}.`); continue; }
+          say(`Bringing ${name} in as ${group}…`);
+          const done = await bringIn(group, { trackId: action.track_id, startSec: action.start_sec ?? 0, seconds: action.seconds ?? 60 }, {
+            signal: abort.signal, token: guard.token, isCurrent: () => guard.status() !== 'retired',
+          });
+          // Our own commit changed the bank: the claim is re-taken, not broken.
+          if (done?.ok) guard.adopt(done.token ?? session.reclaim(guard.token));
+          if (guard.status() === 'retired') return;
+          if (done?.ok) {
+            account.push(`I brought in ${name} as ${group}.`);
+            if (reasonOf(action)) whys.push(`Why: ${sentenceEnd(reasonOf(action))}`);
+          }
+          else { failed = true; account.push(`I could not bring ${name} in as ${group}${done?.reason ? `: ${String(done.reason).replace(/[.\s]+$/, '')}` : ''}.`); }
+        } else if (action?.type === 'propose' && action.intent) {
+          if (failed) { account.push('I did not place an idea.'); continue; }
+          const groups = session.groups();
+          await analysesFor(groups, { alive: () => guard.status() !== 'retired' });
+          const st = guard.status();
+          if (st === 'retired') return;
+          // The recordings on the lanes must be the ones this idea and its
+          // lyric match were made for, read again now that the listening is done.
+          if (st === 'changed' || identityOf(session.groups()) !== identityOf(groups)) {
+            failed = true;
+            account.push('The songs on the lanes changed while I was listening, so I have not placed the idea.');
+            break;
+          }
+          const intent = action.intent;
+          const outcome = applyIntent(structuredClone(spec ?? null), intent, {
+            ...plan.intentCtx(), groups, analyses: conv.analyses, resolved: action.resolved ?? {}, strictResolved: true,
+          });
+          // realise re-takes the claim itself, right after its own commit.
+          const result = await settle(outcome, { action: intent.action, reply: '', quiet: true, silent: true, model: plan.model }, guard);
+          if (guard.status() === 'retired') return;
+          if (result?.ok) {
+            rationale = result.rationale ?? '';
+            proposed = true;
+            if (reasonOf(action)) whys.push(`Why this idea: ${sentenceEnd(reasonOf(action))}`);
+            // Said from the card's real state: the idea is on the lanes only once Hear it (or a rewrite of a heard idea) wrote it.
+            account.push(rationale && idea?.hearing === 'idea' ? `The idea is on the lanes: ${rationale}.` : result.text);
+          } else {
+            failed = true;
+            const why = result?.text || 'it was not built';
+            account.push(`No idea was built: ${why.replace(/[.\s]+$/, '')}.`);
+          }
+        } else if (action?.type === 'transport' && (action.op === 'play' || action.op === 'stop')) {
+          if (action.op === 'play') {
+            if (failed || plan.refused.length) { account.push('I did not start playback.'); played = false; failed = true; continue; }
+            played = Boolean(await startPlay({ token: guard.token }));
+            if (guard.status() === 'retired') return;
+            if (!played) { failed = true; account.push(guard.status() === 'changed' ? CHANGED : 'Play did not start.'); }
+          } else {
+            session.stop();
+            played = null;
+            account.push('Stopped.');
+          }
         }
-      } else if (action?.type === 'transport' && (action.op === 'play' || action.op === 'stop')) {
-        if (action.op === 'play') {
-          if (failed || plan.refused.length) { account.push('I did not start playback.'); played = false; failed = true; continue; }
-          played = Boolean(await startPlay());
-          if (!still()) return;
-          if (!played) { failed = true; account.push('Play did not start.'); }
-        } else {
-          session.stop();
-          played = null;
-          account.push('Stopped.');
-        }
+      } catch (err) {
+        if (guard.status() === 'retired') return;
+        failed = true;
+        const what = TOOL_WORDS[action?.type] ?? 'carry on';
+        account.push(`I could not ${what}: ${String(err?.message ?? err).replace(/[.\s]+$/, '')}.`);
+        break;
       }
     }
-    if (!still()) return;
+    if (guard.status() === 'retired') return;
     for (const r of plan.refused) {
       failed = true;
       const what = TOOL_WORDS[r.tool] ?? `run ${String(r.tool ?? 'that step')}`;
       account.push(`I could not ${what}${r.error ? `: ${String(r.error).replace(/[.\s]+$/, '')}` : ''}.`);
     }
     if (!failed) {
-      show(plan.reply, 'is-agent');
-      if (ideaText) { line('producer', ideaText, 'is-local'); say(ideaText); }
-      if (played) { line('producer', 'Playing.', 'is-local'); say('Playing.'); }
+      // What the Studio DID is said by the Studio, from what actually happened.
+      // The model's free reply is not the Producer's account of an action
+      // turn: it may claim what did not happen. The reasons the model gave for
+      // each action (`why`) are shown under the Studio's sentences, and its
+      // final reply only when nothing was proposed or played (a bring-in alone
+      // may keep a one-sentence remark).
+      const outcome = [...account];
+      const waiting = proposed && Boolean(rationale) && idea?.hearing !== 'idea';
+      if (played) outcome.push(waiting ? 'Playing your arrangement; the idea is waiting behind Hear it.' : 'Playing your arrangement.');
+      else if (played === null && (proposed || actions.some((a) => a?.type === 'bring_in')) && !actions.some((a) => a?.type === 'transport')) {
+        outcome.push(session.isPlaying() ? 'Your arrangement is playing.' : 'Nothing is playing.');
+      }
+      const said = outcome.filter(Boolean).join(' ');
+      const remark = actions.length && !actions.some((a) => a?.type === 'propose' || a?.type === 'transport') ? plan.reply : '';
+      const first = said || (actions.length ? '' : plan.reply);
+      if (first) { show(first, actions.length ? 'is-local' : 'is-agent'); }
+      if (whys.length) { line('producer', whys.join(' '), 'is-local'); say(whys.join(' ')); }
+      if (remark && remark !== first) { if (first) { line('producer', remark, 'is-agent'); say(remark); } else show(remark, 'is-agent'); }
       if (plan.notes.length) { line('producer', plan.notes.join(' '), 'is-local'); say(plan.notes.join(' ')); }
       return;
     }
@@ -1739,7 +1933,9 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
   /**
    * The one place a song is replaced. The card says what the plan would do and
    * what is on the lanes; Replace runs the plan as a NEW turn, Keep runs
-   * nothing. The offer is good only for the lanes as they are now.
+   * nothing. The offer is good only while it owns every bank the plan will
+   * touch (the occupied ones it replaces AND the empty ones it fills): the
+   * claim is taken now and checked at the press.
    */
   function offerReplace(plan, imports, full, show) {
     expireConfirm();
@@ -1763,18 +1959,17 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     const group = h('div', { class: 'daw__confirm', role: 'group', 'aria-label': `Replace or keep song ${full.join(' and ')}` }, [replaceBtn, keepBtn, note]);
     li?.append(group);
     const c = {
-      open: true, plan, full, group, replaceBtn, keepBtn, note, engine: session.edit, epoch: conv.epoch,
-      prints: Object.fromEntries(full.map((g) => [g, session.groupFingerprint(g)])),
+      open: true, plan, full, group, replaceBtn, keepBtn, note, epoch: conv.epoch,
+      token: session.claim(banksOf(plan), { tempo: needsTempo(plan) }),
     };
     conv.confirm = c;
     replaceBtn.addEventListener('click', () => { void pressReplace(c); });
     keepBtn.addEventListener('click', () => pressKeep(c));
   }
 
-  /** True while the lanes, the project and the turn are what the offer was made for. */
+  /** True while the project, the banks and the turn are what the offer was made for. */
   function confirmStands(c) {
-    return c.open && session.edit === c.engine && conv.epoch === c.epoch
-      && c.full.every((g) => session.groupFingerprint(g) === c.prints[g]);
+    return c.open && conv.epoch === c.epoch && session.owns(c.token);
   }
 
   function closeConfirm(c, chose = null) {
@@ -1801,20 +1996,21 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
 
   async function pressReplace(c) {
     if (!c.open) return;
+    // Ownership is checked at the press, and the same token runs the plan.
     if (!confirmStands(c) || conv.busy) { closeConfirm(c); return; }
     closeConfirm(c, 'replace');
-    // A new turn with guards captured now: its own turn number, epoch and project.
+    // A new turn with guards captured now: its own turn number and epoch, the offer's claim.
     conv.cancelled = false;
     const myTurn = ++conv.turn;
     const live = () => conv.turn === myTurn;
-    const guard = captureGuard(live);
+    const guard = captureGuard(live, c.token);
     conv.busy = true;
     sync();
     noteHumanMoves();
     try {
       await carryOut(c.plan, { guard, spec: conv.spec ? structuredClone(conv.spec) : null });
     } catch (err) {
-      if (guard.still()) { line('producer', `Something went wrong: ${err.message}`, 'is-error'); say(`Something went wrong: ${err.message}`); }
+      if (guard.status() !== 'retired') { line('producer', `Something went wrong: ${err.message}`, 'is-error'); say(`Something went wrong: ${err.message}`); }
     } finally {
       guard.done();
       if (live()) { conv.busy = false; sync(); }
@@ -1851,7 +2047,12 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     if (!message) return;
     expireConfirm();
     const myTurn = ++conv.turn;
+    // The project this message was sent in: claimed before the first await.
+    // Both banks (and the tempo) as the summary below describes them: a model
+    // answer is only good for the material it was asked about.
+    const sendToken = session.claim(['A', 'B'], { tempo: true });
     const live = () => conv.turn === myTurn;
+    const sameProject = () => live() && session.current(sendToken);
     const answer = (reply, kind = 'is-local') => {
       if (!live()) return;
       line('producer', reply, kind);
@@ -1861,13 +2062,19 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     sync();
     line('you', message);
     try {
-      const groups = session.groups();
-      noteHumanMoves();
-      const spec = absorbHumanMoves(conv.spec ? structuredClone(conv.spec) : null);
-      const project = projectSummary(session.state, {
-        groups: Object.fromEntries(Object.entries(groups).map(([g, v]) => [g, { trackId: v.trackId, title: v.title, bpm: v.bpm }])),
-        selectedClipId: selectedClipId(), spec, mine: mineGroup(),
-      });
+      // The session as it is now: songs, the musician's moves and the summary
+      // the model reads. Read again for the Converse fallback.
+      const describe = () => {
+        const groups = session.groups();
+        noteHumanMoves();
+        const spec = absorbHumanMoves(conv.spec ? structuredClone(conv.spec) : null);
+        const project = projectSummary(session.state, {
+          groups: Object.fromEntries(Object.entries(groups).map(([g, v]) => [g, { trackId: v.trackId, title: v.title, bpm: v.bpm }])),
+          selectedClipId: selectedClipId(), spec, mine: mineGroup(),
+        });
+        return { groups, spec, project };
+      };
+      let { groups, spec, project } = describe();
       const local = localCommand(message, project);
       if (local?.transport && typeof session[local.transport] === 'function') {
         let reply;
@@ -1888,7 +2095,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
       if (!Object.keys(groups).length) {
         // Empty lanes are exactly when the Selector is useful: it can find a
         // song and bring it in. Without it, the old guidance stands.
-        if (conv.model?.agent && conv.mode !== 'decks' && await selectorTurn({ message, project, intentCtx, live, spec })) return;
+        if (conv.model?.agent && conv.mode !== 'decks' && await selectorTurn({ message, project, intentCtx, live, spec, token: sendToken })) return;
         answer('Bring a song onto the lanes first, then tell me what to do with it.');
         return;
       }
@@ -1961,15 +2168,17 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
       if (!live()) return;
       say('Thinking…');
       conv.askedModel = true;
-      if (conv.model?.agent && await selectorTurn({ message, project, intentCtx, live, spec })) return;
-      if (!live()) return;
+      if (conv.model?.agent && await selectorTurn({ message, project, intentCtx, live, spec, token: sendToken })) return;
+      if (!sameProject()) return;
+      // The Selector was unavailable. Converse describes the project as it is NOW.
+      ({ groups, spec, project } = describe());
       const modelAnswer = await json('/api/producer/converse', {
         method: 'POST', headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ message, project, history: conv.history.slice(-8) }),
       });
-      if (!live()) return;
+      if (!sameProject()) return;
       await analysesFor(groups);
-      if (!live()) return;
+      if (!sameProject()) return;
       const { intent, resolved, model } = modelAnswer;
       const outcome = applyIntent(spec, intent, { ...intentCtx(), analyses: conv.analyses, resolved });
       await settle(outcome, { action: intent.action, reply: intent.reply, model });

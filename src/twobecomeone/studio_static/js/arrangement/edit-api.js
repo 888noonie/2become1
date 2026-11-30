@@ -843,6 +843,8 @@ export class EditEngine {
     this._past = [];
     this._future = [];
     this._proposalSeq = 0;
+    /** Called after every committed edit, undo and redo (never for playhead markers). */
+    this.onStateChange = options.onStateChange ?? null;
   }
 
   _validateNow(state) {
@@ -853,6 +855,16 @@ export class EditEngine {
   /** The live state object. Treat as read-only; use snapshot() to copy. */
   get state() {
     return this._state;
+  }
+
+  /**
+   * A separate engine holding a copy of the current state. An operation that
+   * must prove a multi-step change valid BEFORE it touches the live
+   * arrangement runs the steps here first. It shares no history and never
+   * reports to the live engine's watchers.
+   */
+  scratch() {
+    return new EditEngine({ project: this._state, idFactory: this._idFactory });
   }
 
   /** A deep copy of the state, e.g. for a renderer snapshot. */
@@ -922,6 +934,7 @@ export class EditEngine {
     this._future = [];
     this._gesture = null;
     this._revision = (this._revision ?? 0) + 1;
+    this.onStateChange?.('edit');
     return { result, warnings };
   }
 
@@ -1099,6 +1112,7 @@ export class EditEngine {
     restored.transport.playheadBeat = current.transport.playheadBeat;
     restored.transport.isPlaying = current.transport.isPlaying;
     this._state = restored;
+    this.onStateChange?.('undo');
     return true;
   }
 
@@ -1112,6 +1126,7 @@ export class EditEngine {
     restored.transport.playheadBeat = current.transport.playheadBeat;
     restored.transport.isPlaying = current.transport.isPlaying;
     this._state = restored;
+    this.onStateChange?.('redo');
     return true;
   }
 

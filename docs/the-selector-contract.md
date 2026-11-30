@@ -83,12 +83,19 @@ as a tool error so it can choose again. At most 6 model rounds per request.
 - Only Arrangement surface, only when `agent` is true; Decks mode and the
   existing local phrase paths keep running first, unchanged.
 - `you-play` mode: no action is carried out; the reply says so.
-- After every await, the turn must still be live (`conv.turn`, `conv.epoch`,
-  `conv.cancelled`); a late answer writes nothing.
+- Ownership (round three): `DawSession.generation` is bumped synchronously
+  when New, Open (even the same id) or dispose starts; `bankRevision.{A,B}`
+  is bumped by any change to a bank's lanes, clips or referenced assets (and
+  the master tempo). `claim(banks)` returns a token, `owns(token)` checks the
+  generation and every claimed bank, `current(token)` the generation only.
+  Every Selector turn, Replace/Keep card and Bring in click holds a token and
+  checks it after each await, before each commit, idea, Play and UI write; a
+  retired operation writes nothing, decodes publish no PCM and charge no
+  budget. Take over and a newer turn retire a turn too (`conv.turn`,
+  `conv.epoch`, `conv.cancelled`).
 - `bring_in` uses the panel's own Bring in path (one undoable import). A group
-  that already holds clips is replaced only when the action says `replace`
-  AND the musician's sentence asked for it (replace / swap / instead / change);
-  otherwise the reply says which song holds that group and how to ask.
+  that already holds clips is replaced only after the musician presses
+  Replace on the card (see Audit round two); words never authorise it.
 - `propose` goes through `applyIntent` + `settle`, so it is an idea with
   Hear it / Keep / Undo, exactly like a conversational idea.
 - The card shows the reply and a collapsible "What I checked" list of steps.
@@ -194,3 +201,66 @@ all were fixed with fail-first tests.
 - Live on 8799: empty lanes took Rocket Man and the best vocal match with no
   prompt; "Swap B for NOKIA" changed nothing until Replace was pressed, then
   replaced B as one Undo step.
+
+## Audit rounds three and four (2026-11-30)
+
+- One ownership mechanism replaced the ad-hoc guards: `generation` (bumped
+  synchronously when New/Open/dispose starts), the EditEngine identity,
+  `bankRevision.{A,B}` (lanes, clips and referenced assets of each bank) and a
+  separate `tempoRevision` (master tempo and meter). `claim(banks, {tempo})`
+  returns a token; `owns` checks generation, engine, the claimed banks and,
+  when claimed, the tempo. Bring in does not claim the tempo, so one import
+  adopting its tempo never refuses another.
+- The Selector claims both banks and the tempo at Send; an answer whose
+  actions touch a bank (or, with an idea, the tempo) that changed while the
+  model thought does nothing and says so. The claim is carried through the
+  passage decode and re-taken only at that operation's own commit.
+- Retired work publishes nothing: decodes stage import PCM until the commit,
+  charge each URL once, and charge nothing when retired; late listening
+  results are dropped; Play checks ownership after preparation and resume,
+  right before the engine starts.
+- Wording is outcome-based: on a clean turn the model's reply (its musical
+  reasoning; it is told not to claim playback) is followed by the Studio's
+  own sentence about what was brought in, whether the idea is waiting behind
+  Hear it or on the lanes, and whether anything is playing. Space on a
+  focused button never reaches the Arrangement shortcuts.
+- Server: refusals are judged by final outcome in call order; the rekey dry
+  run reads a backup-to-memory copy (SQLite may create empty sidecars);
+  first-import tempo is projected only for a project with no clips; "same
+  tempo" only when the displayed BPMs and the displayed stretch agree.
+- Tests: frontend 545/545; Python 97 passed / 5 skipped. Static assets
+  1,707,646 bytes in 106 files (+16,580 over c2f3f38's 1,691,066).
+
+## Round five and close of Phase 1 (2026-11-30)
+
+- A fresh Selector idea while another is heard is dry-run on a scratch copy
+  with the heard idea taken back; only then is the old idea removed and the
+  new one offered, as that operation's own commit. Hear mine still returns
+  the pre-idea arrangement (checked live).
+- On a turn that carried out an action, the card shows the Studio's outcome
+  sentences and the actions' `why` reasons ("Why: …", "Why this idea: …"); the
+  model's free reply is shown only on answer-only turns and bring-in-only
+  turns. `propose` now carries `why` (required in the tool schema).
+- Place on lane claims the project at the click. Banks the model only read
+  (a match or compatibility reference) are plan dependencies. A prepared
+  engine whose project retired is disposed. Staged imports recheck the live
+  PCM total before publishing; a refused passage publishes nothing.
+- Tests: frontend 557/557; Python 98 passed / 5 skipped (agent, matching,
+  rekey, key detection, listening room). Static assets 1,717,622 bytes in
+  106 files (+26,556 over c2f3f38).
+
+### Known limits (accepted, not fixed)
+
+Phase 1 closed after four independent Codex sweeps by owner decision; the
+review loop was converging on contrived timing races. Not re-audited after
+round five:
+- The plan-dependency scan treats any step argument equal to a bank's track
+  id as a read, so an incidental mention makes that bank a dependency (it
+  refuses more, never less).
+- A fresh idea that has no commands once the heard idea is taken back keeps
+  the heard idea and says "That is already how it sounds."
+- Undo back past a superseded idea is covered by Hear mine live, not by a
+  dedicated test.
+- The full Python suite was not run (it fills /tmp); three HTTP route tests
+  stalled in Codex's sandbox but pass here in the targeted set.
+- No AI listened to audio. The PM's listening acceptance is still open.
