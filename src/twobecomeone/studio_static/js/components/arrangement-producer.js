@@ -203,11 +203,13 @@ const MOVE_WORDS = {
   'previous-vocal': 'the previous vocal', 'take-over': 'you taking over', surprise: 'a surprise',
 };
 
-export function mountArrangementProducer({ container, session, onAnnounce = () => {}, rerender = () => {}, selectedClipId = () => null, fetchImpl = null, bringIn = null }) {
+export function mountArrangementProducer({ container, session, onAnnounce = () => {}, rerender = () => {}, selectedClipId = () => null, fetchImpl = null, bringIn = null, play = null }) {
+  // The panel's own Play (it fires exclusive-play first); a bare session is the fallback.
+  const startPlay = () => (typeof play === 'function' ? play() : session.play());
   /** idea: { fields, before: Map, last: Map, touched: Set, hearing: 'idea'|'mine'|'kept', spec? } */
   let idea = null;
   const fetcher = fetchImpl ?? session.deps?.fetchImpl ?? ((...a) => fetch(...a));
-  const conv = { spec: null, history: [], analyses: {}, busy: false, model: null, absorbed: null, pending: null, mode: 'jam', harmony: null, decks: null, epoch: 0, turn: 0, loadAbort: null };
+  const conv = { spec: null, history: [], analyses: {}, busy: false, model: null, absorbed: null, pending: null, mode: 'jam', harmony: null, decks: null, epoch: 0, turn: 0, loadAbort: null, confirm: null };
 
   const status = h('p', { class: 'daw__producer-status', role: 'status', 'aria-live': 'polite' });
   const youPlay = h('button', { type: 'button', class: 'button', text: 'You play', 'aria-pressed': 'false' });
@@ -355,6 +357,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
   function sync() {
     followArrangement();
     noteHumanMoves();
+    if (conv.confirm && !confirmStands(conv.confirm)) expireConfirm();
     const ready = session.state.clips.length > 0;
     ask.disabled = !ready;
     askClip.disabled = !ready;
@@ -911,6 +914,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     const turn = conv.turn;
     conv.pending = outcome.pending ?? null;
     let reply;
+    let realised = null;
     if (outcome.control === 'relabel') {
       reply = (await relabel(outcome.song, outcome.sectionId, outcome.label)) ?? 'I could not rename that part.';
     } else if (outcome.control) {
@@ -923,16 +927,20 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     } else if (outcome.spec) {
       if (outcome.spec.fresh && idea && idea.hearing === 'idea') writeAll((f) => idea.before.get(f.key), true);
       if (outcome.spec.fresh) { idea = null; delete outcome.spec.fresh; }
-      reply = (await realise(outcome.spec)).text;
+      realised = await realise(outcome.spec);
+      reply = realised.text;
     }
     const spoken = reply || via?.reply || (via?.quiet ? '' : 'OK.');
-    if (conv.turn !== turn) return;
-    if (!spoken) return; // the Selector already said its words; the idea card is enough
+    const result = { ok: realised?.ok === true, text: reply || '' };
+    if (conv.turn !== turn) return { ok: false, text: '' };
+    if (via?.silent) return result;
+    if (!spoken) return result; // the Selector already said its words; the idea card is enough
     line('producer', spoken, via ? `is-${via.action}` : 'is-local');
     if (via?.model) {
       log.lastElementChild.title = `${via.model.name} (${via.model.local ? 'on this machine' : 'external'}) chose “${via.action}” in ${via.model.elapsedMs} ms`;
     }
     say(spoken);
+    return result;
   }
 
   function editingSerial() {
@@ -945,7 +953,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
   }
 
   function setMode(mode) {
-    if (conv.mode !== mode) conv.epoch += 1;
+    if (conv.mode !== mode) { conv.epoch += 1; expireConfirm(); }
     conv.mode = mode;
     sync();
   }
@@ -1549,10 +1557,43 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
    * out here, through the paths the musician's own buttons use. Returns true
    * when the turn is finished (answered, refused or abandoned), false when the
    * agent is unavailable and the plain converse call should run instead.
+   *
+   * The turn belongs to what was open when Send was pressed: this turn, this
+   * epoch and this project. `still()` is asked after every await; a stale turn
+   * writes nothing and says nothing.
    */
-  async function selectorTurn({ message, project, intentCtx, live, spec }) {
+  const SEARCHING = 'Searching the library…';
+  const lanesOf = (group) => (group === 'A' ? [0, 1, 2, 3] : [4, 5, 6, 7]);
+  const occupied = (group) => session.state.clips.some((c) => lanesOf(group).includes(c.trackIndex));
+  const quote = (t) => `“${t}”`;
+  const sentenceEnd = (t) => `${String(t ?? '').trim().replace(/[.\s]+$/, '')}.`;
+
+  /** One guard for one run of actions, captured when the run starts. */
+  function captureGuard(live) {
     const epoch = conv.epoch;
-    const still = () => live() && !conv.cancelled && conv.epoch === epoch;
+    const engine = session.edit;
+    const abort = new AbortController();
+    conv.loadAbort = abort;
+    return {
+      abort, engine,
+      still: () => live() && !conv.cancelled && conv.epoch === epoch && session.edit === engine,
+      done: () => { if (conv.loadAbort === abort) conv.loadAbort = null; },
+    };
+  }
+
+  async function selectorTurn({ message, project, intentCtx, live, spec }) {
+    const guard = captureGuard(live);
+    try {
+      return await selectorBody({ message, project, intentCtx, spec, guard });
+    } finally {
+      guard.done();
+      if (status.textContent === SEARCHING) status.textContent = '';
+    }
+  }
+
+  async function selectorBody({ message, project, intentCtx, spec, guard }) {
+    const { still } = guard;
+    if (still()) say(SEARCHING);
     let answer;
     try {
       answer = await json('/api/producer/agent', {
@@ -1564,68 +1605,220 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
       throw err;
     }
     if (!still()) return true;
-    const actions = Array.isArray(answer?.actions) ? answer.actions : [];
-    const steps = Array.isArray(answer?.steps) ? answer.steps : [];
-    const model = answer?.model;
-    let reply = String(answer?.reply || '').trim() || (actions.length ? '' : 'I looked, and have nothing to change.');
-    const youPlayOn = conv.mode === 'you-play' && actions.length > 0;
-    if (youPlayOn) reply = `${reply} You play is on, so I have not placed or changed anything.`.trim();
-    const show = (text, kind) => {
-      if (!text) return;
+    const plan = {
+      actions: Array.isArray(answer?.actions) ? answer.actions : [],
+      steps: Array.isArray(answer?.steps) ? answer.steps : [],
+      notes: (Array.isArray(answer?.notes) ? answer.notes : []).map((n) => String(n ?? '').trim()).filter(Boolean),
+      refused: (Array.isArray(answer?.refused) ? answer.refused : []).filter((r) => r && typeof r === 'object'),
+      model: answer?.model,
+      message, intentCtx,
+    };
+    plan.reply = String(answer?.reply || '').trim() || (plan.actions.length ? '' : 'I looked, and have nothing to change.');
+    const show = showFor(plan);
+    if (conv.mode === 'you-play' && plan.actions.length > 0) {
+      show(`${plan.reply} You play is on, so I have not placed or changed anything.`.trim(), 'is-agent');
+      return true;
+    }
+    const imports = plan.actions.filter((a) => a?.type === 'bring_in' && (a.group === 'A' || a.group === 'B'));
+    if (imports.length && typeof bringIn !== 'function') {
+      show('Bringing a song in from here is not available, so I have not placed anything.', 'is-error');
+      return true;
+    }
+    // A song is never replaced on the strength of words: if any group the
+    // plan would fill already holds clips, nothing runs until the musician
+    // presses Replace.
+    const full = [...new Set(imports.map((a) => a.group))].filter(occupied);
+    if (full.length) { offerReplace(plan, imports, full, show); return true; }
+    await carryOut(plan, { guard, spec });
+    return true;
+  }
+
+  /** The card's words for this answer, with What I checked under them. */
+  function showFor(plan) {
+    return (text, kind) => {
+      if (!text) return null;
       line('producer', text, kind);
       const li = log.lastElementChild;
-      if (kind === 'is-agent' && model?.name) li.title = `${model.name} (${model.local ? 'on this machine' : 'external'}) answered in ${model.elapsedMs ?? '?'} ms`;
-      if (steps.length) {
+      if (kind === 'is-agent' && plan.model?.name) li.title = `${plan.model.name} (${plan.model.local ? 'on this machine' : 'external'}) answered in ${plan.model.elapsedMs ?? '?'} ms`;
+      if (plan.steps.length) {
         li.append(h('details', { class: 'daw__checked' }, [
           h('summary', { text: 'What I checked' }),
-          h('ul', {}, steps.map((st) => h('li', { text: String(st?.summary || st?.tool || '') }))),
+          h('ul', {}, plan.steps.map((st) => {
+            const refused = st?.ok === false || st?.refused === true || Boolean(st?.error);
+            // A refused step reads "Refused: <reason>", not "Refused: tool refused: <reason>".
+            const said = String((refused && st?.error) || st?.summary || st?.error || st?.tool || '');
+            return h('li', { class: refused ? 'is-refused' : '', text: refused ? `Refused: ${said}` : said });
+          })),
         ]));
       }
       say(text);
+      return li;
     };
-    if (youPlayOn) { show(reply, 'is-agent'); return true; }
-    // Imports come first: the agent's words are shown only when every one of
-    // them happened, so the card never claims a song that is not on the lanes.
+  }
+
+  const TOOL_WORDS = { bring_in: 'bring a song in', propose: 'place an idea', transport: 'change playback' };
+
+  /**
+   * Carry out the plan's actions in order, each checked before it starts and
+   * after it finishes, then write the words so they match what happened.
+   * Every group the plan fills is empty or was confirmed; its fingerprint is
+   * recorded now and importGroup refuses if the lanes differ at commit.
+   */
+  async function carryOut(plan, { guard, spec }) {
+    const { still, abort } = guard;
+    const { actions } = plan;
+    const prints = {};
+    for (const a of actions) if (a?.type === 'bring_in' && (a.group === 'A' || a.group === 'B')) prints[a.group] ??= session.groupFingerprint(a.group);
+    const show = showFor(plan);
+    const account = []; // the Studio's own sentences, in order
+    let failed = false;
+    let ideaText = '';
+    let played = null; // null: no Play asked, else true/false
     for (const action of actions) {
-      if (action?.type !== 'bring_in') continue;
-      const group = action.group === 'A' || action.group === 'B' ? action.group : null;
-      if (!group) continue;
-      const name = action.title ? `“${action.title}”` : 'it';
-      if (typeof bringIn !== 'function') { show('Bringing a song in from here is not available, so I have not placed anything.', 'is-error'); return true; }
-      const held = session.groups()[group];
-      const lanes = session.state.clips.some((c) => (c.trackIndex < 4 ? 'A' : 'B') === group);
-      if ((held || lanes) && !(action.replace === true && /\b(replace|swap|instead|change)\b/i.test(message))) {
-        const who = held?.title ? `“${held.title}”` : 'another song';
-        show(`Song ${group} already holds ${who}, so I have not brought ${name} in. Say “replace ${group} with it” and I will swap it; Undo brings the old one back.`, 'is-local');
-        return true;
-      }
-      const done = await bringIn(group, { trackId: action.track_id, startSec: action.start_sec ?? 0, seconds: action.seconds ?? 60 });
-      if (!still()) return true;
-      if (!done?.ok) {
-        show(`I could not bring ${name} in${done?.reason ? `: ${done.reason}` : '.'} I have not placed anything else. Pick another song, or bring one in by hand.`, 'is-error');
-        return true;
-      }
-    }
-    show(reply, 'is-agent');
-    const say2 = (text, kind = 'is-local') => { if (still()) { line('producer', text, kind); say(text); } };
-    for (const action of actions) {
-      if (!still()) return true;
-      if (action?.type === 'bring_in') continue;
-      if (action?.type === 'propose' && action.intent) {
+      if (!still()) return;
+      if (action?.type === 'bring_in' && (action.group === 'A' || action.group === 'B')) {
+        const { group } = action;
+        const name = quote(action.title || 'that song');
+        if (failed) { account.push(`I did not bring ${name} in as ${group}.`); continue; }
+        say(`Bringing ${name} in as ${group}…`);
+        const done = await bringIn(group, { trackId: action.track_id, startSec: action.start_sec ?? 0, seconds: action.seconds ?? 60 }, {
+          signal: abort.signal, isCurrent: still, engine: guard.engine, expectedFingerprint: prints[group],
+        });
+        if (!still()) return;
+        if (done?.ok) account.push(`I brought in ${name} as ${group}.`);
+        else { failed = true; account.push(`I could not bring ${name} in as ${group}${done?.reason ? `: ${String(done.reason).replace(/[.\s]+$/, '')}` : ''}.`); }
+      } else if (action?.type === 'propose' && action.intent) {
+        if (failed) { account.push('I did not place an idea.'); continue; }
         const groups = session.groups();
         await analysesFor(groups);
-        if (!still()) return true;
+        if (!still()) return;
         const intent = action.intent;
-        const outcome = applyIntent(structuredClone(spec ?? null), intent, { ...intentCtx(), groups, analyses: conv.analyses, resolved: {} });
-        await settle(outcome, { action: intent.action, reply: '', quiet: true, model });
-      } else if (action?.type === 'transport' && typeof session[action.op] === 'function' && (action.op === 'play' || action.op === 'stop')) {
-        let text;
-        if (action.op === 'play') text = (await session.play()) ? 'Playing.' : 'Play did not start.';
-        else { session.stop(); text = 'Stopped.'; }
-        say2(text);
+        const outcome = applyIntent(structuredClone(spec ?? null), intent, {
+          ...plan.intentCtx(), groups, analyses: conv.analyses, resolved: action.resolved ?? {}, strictResolved: true,
+        });
+        const result = await settle(outcome, { action: intent.action, reply: '', quiet: true, silent: true, model: plan.model });
+        if (!still()) return;
+        if (result?.ok) { ideaText = result.text; account.push(result.text); } else {
+          failed = true;
+          const why = result?.text || 'it was not built';
+          account.push(`No idea was built: ${why.replace(/[.\s]+$/, '')}.`);
+        }
+      } else if (action?.type === 'transport' && (action.op === 'play' || action.op === 'stop')) {
+        if (action.op === 'play') {
+          if (failed || plan.refused.length) { account.push('I did not start playback.'); played = false; failed = true; continue; }
+          played = Boolean(await startPlay());
+          if (!still()) return;
+          if (!played) { failed = true; account.push('Play did not start.'); }
+        } else {
+          session.stop();
+          played = null;
+          account.push('Stopped.');
+        }
       }
     }
-    return true;
+    if (!still()) return;
+    for (const r of plan.refused) {
+      failed = true;
+      const what = TOOL_WORDS[r.tool] ?? `run ${String(r.tool ?? 'that step')}`;
+      account.push(`I could not ${what}${r.error ? `: ${String(r.error).replace(/[.\s]+$/, '')}` : ''}.`);
+    }
+    if (!failed) {
+      show(plan.reply, 'is-agent');
+      if (ideaText) { line('producer', ideaText, 'is-local'); say(ideaText); }
+      if (played) { line('producer', 'Playing.', 'is-local'); say('Playing.'); }
+      if (plan.notes.length) { line('producer', plan.notes.join(' '), 'is-local'); say(plan.notes.join(' ')); }
+      return;
+    }
+    // Something did not happen: the model's words may claim it did, so the
+    // Studio's own account replaces them.
+    show([...account, ...plan.notes.map(sentenceEnd)].filter(Boolean).join(' '), 'is-error');
+  }
+
+  // ------------------------------------------------------------ the replace confirm
+
+  /**
+   * The one place a song is replaced. The card says what the plan would do and
+   * what is on the lanes; Replace runs the plan as a NEW turn, Keep runs
+   * nothing. The offer is good only for the lanes as they are now.
+   */
+  function offerReplace(plan, imports, full, show) {
+    expireConfirm();
+    const held = session.groups();
+    const wasOn = (g) => quote(held[g]?.title || 'your clips');
+    const incoming = (g) => quote(imports.find((a) => a.group === g)?.title || 'that song');
+    const verbs = plan.actions.map((a) => {
+      if (a?.type === 'bring_in' && (a.group === 'A' || a.group === 'B')) return `bring in ${quote(a.title || 'that song')} as ${a.group}`;
+      if (a?.type === 'propose') return 'place an idea';
+      if (a?.type === 'transport') return a.op === 'play' ? 'start playback' : 'stop playback';
+      return null;
+    }).filter(Boolean);
+    const holds = full.map((g) => `song ${g} already holds ${wasOn(g)}`).join(' and ');
+    const sentence = `I would ${verbs.join(', then ')}, but ${holds}, so I have changed nothing yet.`;
+    const replaceLabel = `Replace ${full.map((g) => `${g} (${wasOn(g)}) with ${incoming(g)}`).join(' and ')}`;
+    const keepLabel = `Keep ${full.join(' and ')}`;
+    const li = show(sentence, 'is-local is-confirm');
+    const replaceBtn = h('button', { type: 'button', class: 'button button--primary', text: replaceLabel, 'aria-label': replaceLabel });
+    const keepBtn = h('button', { type: 'button', class: 'button', text: keepLabel, 'aria-label': keepLabel });
+    const note = h('span', { class: 'daw__confirm-note', role: 'status' });
+    const group = h('div', { class: 'daw__confirm', role: 'group', 'aria-label': `Replace or keep song ${full.join(' and ')}` }, [replaceBtn, keepBtn, note]);
+    li?.append(group);
+    const c = {
+      open: true, plan, full, group, replaceBtn, keepBtn, note, engine: session.edit, epoch: conv.epoch,
+      prints: Object.fromEntries(full.map((g) => [g, session.groupFingerprint(g)])),
+    };
+    conv.confirm = c;
+    replaceBtn.addEventListener('click', () => { void pressReplace(c); });
+    keepBtn.addEventListener('click', () => pressKeep(c));
+  }
+
+  /** True while the lanes, the project and the turn are what the offer was made for. */
+  function confirmStands(c) {
+    return c.open && session.edit === c.engine && conv.epoch === c.epoch
+      && c.full.every((g) => session.groupFingerprint(g) === c.prints[g]);
+  }
+
+  function closeConfirm(c, chose = null) {
+    if (!c.open) return;
+    c.open = false;
+    c.replaceBtn.disabled = true;
+    c.keepBtn.disabled = true;
+    // A press is the musician's answer, not an expiry: say which one they chose.
+    c.note.textContent = chose === 'replace' ? 'You chose Replace.' : chose === 'keep' ? 'You chose Keep.' : 'This request has expired';
+    if (conv.confirm === c) conv.confirm = null;
+  }
+  function expireConfirm() { if (conv.confirm) closeConfirm(conv.confirm); }
+
+  function pressKeep(c) {
+    if (!c.open) return;
+    if (!confirmStands(c)) { closeConfirm(c); return; }
+    closeConfirm(c, 'keep');
+    const where = c.full.length > 1 ? `Songs ${c.full.join(' and ')} stay` : `Song ${c.full[0]} stays`;
+    const text = `Nothing was replaced. ${where} as ${c.full.length > 1 ? 'they are' : 'it is'}, and I placed nothing.`;
+    line('producer', text, 'is-local');
+    say(text);
+    sync();
+  }
+
+  async function pressReplace(c) {
+    if (!c.open) return;
+    if (!confirmStands(c) || conv.busy) { closeConfirm(c); return; }
+    closeConfirm(c, 'replace');
+    // A new turn with guards captured now: its own turn number, epoch and project.
+    conv.cancelled = false;
+    const myTurn = ++conv.turn;
+    const live = () => conv.turn === myTurn;
+    const guard = captureGuard(live);
+    conv.busy = true;
+    sync();
+    noteHumanMoves();
+    try {
+      await carryOut(c.plan, { guard, spec: conv.spec ? structuredClone(conv.spec) : null });
+    } catch (err) {
+      if (guard.still()) { line('producer', `Something went wrong: ${err.message}`, 'is-error'); say(`Something went wrong: ${err.message}`); }
+    } finally {
+      guard.done();
+      if (live()) { conv.busy = false; sync(); }
+    }
   }
 
   async function converse(text) {
@@ -1656,6 +1849,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     if (urgent?.kind !== 'take-back' && urgent?.kind !== 'take-over' && urgent?.kind !== 'you-play') conv.cancelled = false;
     const message = text.trim();
     if (!message) return;
+    expireConfirm();
     const myTurn = ++conv.turn;
     const live = () => conv.turn === myTurn;
     const answer = (reply, kind = 'is-local') => {
@@ -1677,7 +1871,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
       const local = localCommand(message, project);
       if (local?.transport && typeof session[local.transport] === 'function') {
         let reply;
-        if (local.transport === 'play') reply = (await session.play()) ? 'Playing.' : 'Play did not start.';
+        if (local.transport === 'play') reply = (await startPlay()) ? 'Playing.' : 'Play did not start.';
         else { session.stop(); reply = 'Stopped.'; }
         answer(reply);
         return;

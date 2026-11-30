@@ -31,11 +31,36 @@ Honesty: the model never hears audio. Tool results carry measured numbers only
 (no paths, hashes, provenance or URLs), a cloud model gets no heard words, and
 the reply is expected to cite the stretch it needs and the key relation rather
 than claim any listening.
+
+Response contract (``POST /api/producer/agent``, 200)::
+
+    {
+      "reply": str,
+      "steps": [{"tool": str, "args": {...}, "ok": bool,
+                 "summary": str, "error"?: str}],
+      "actions": [bring_in | propose | transport],
+      "notes": [str],        # "the idea was refused: <fixed reason>" or []
+      "refused": [{"tool": str, "error": str}],  # refused ACTION tools only
+      "model": {"provider", "name", "local", "elapsedMs"}
+    }
+
+``propose`` carries ``resolved``, the Studio's own lyric search, and it is
+bound to the recording it was computed for::
+
+    {"song": "B", "trackId": "<track id>",
+     "lyricMatches": [{"sectionId": "B:chorus-1", ...}],
+     "lyricsAvailable": bool}
+
+An intent with no quoted lyric has ``resolved == {}``. A refused ``propose``
+with no accepted idea later in the request turns a ``play`` into a refused
+step whose summary is ``Play skipped: the idea was refused`` and adds one
+``notes`` entry; the transport is never returned as an action.
 """
 
 from __future__ import annotations
 
 import json
+import logging
 import math
 import re
 import time
@@ -48,6 +73,13 @@ from .common import UserError
 
 QUAD = ("vocals", "drums", "bass", "other")
 GROUPS = ("A", "B")
+# A bank is four lane POSITIONS, not four display names: the browser's
+# importGroup (daw-session.js) deletes every clip on lanes base..base+3 and
+# renames them "<group> <Role>". A saved lane may be called anything.
+GROUP_BASE = {"A": 0, "B": 4}
+LANE_ROLES = ("Vocals", "Drums", "Bass", "Other")
+# Tools the browser carries out. Only these appear in the ``refused`` list.
+ACTION_TOOLS = ("bring_in", "propose", "play", "stop")
 STEM_METHODS = ("demucs", "imported")
 SECONDS_CHOICES = (30, 60, 90)
 DEFAULT_SECONDS = 60
@@ -55,6 +87,15 @@ DEFAULT_START = 30.0
 MAX_ROUNDS = 6
 MAX_RESULTS = 10
 MAX_REPLY = 700
+
+# Fixed tool errors. A cloud model reads these, so they never carry exception
+# text, a filesystem path, a hash or a URL: the raw detail goes to the log.
+UNREADABLE_MEDIA = ("that recording's audio could not be read; the musician can "
+                    "check it in the Library")
+TOOL_FAILED = ("that tool could not finish inside the Studio and nothing was changed; "
+               "choose another way or answer in words")
+
+_LOG = logging.getLogger(__name__)
 
 
 def _reply_text(text: object) -> str:
@@ -69,7 +110,15 @@ MAX_STEPS_ARGS = 200
 
 
 class _ToolError(Exception):
-    """A tool refused its arguments; the message goes back to the model."""
+    """A tool refused its arguments; the message goes back to the model.
+
+    ``summary`` replaces the generic "<tool> refused: ..." step line when the
+    refusal needs its own words (Play skipped after a refused idea).
+    """
+
+    def __init__(self, message: str, *, summary: str | None = None) -> None:
+        super().__init__(message)
+        self.summary = summary
 
 
 # ------------------------------------------------------------------ helpers
@@ -79,6 +128,16 @@ def _text(value: Any, limit: int) -> str:
     if isinstance(value, bool) or not isinstance(value, (str, int, float)):
         return ""
     return producer_brain._clean(value, limit)
+
+
+def _choice(value: Any, allowed: Any) -> str | None:
+    """One of ``allowed``, or None when the value is absent or the wrong type.
+
+    Optional filters use this: a malformed filter (a list, a dict, a number
+    where a name is expected) is ignored rather than refusing the whole call.
+    A required argument with the wrong type is refused by the tool itself.
+    """
+    return value if isinstance(value, str) and value in allowed else None
 
 
 def _number(value: Any) -> float | None:
@@ -109,6 +168,33 @@ def _slug(name: Any) -> str:
 
 def _mmss(sec: float) -> str:
     return f"{int(sec // 60)}:{sec % 60:04.1f}"
+
+
+def _tempo_words(family: Any, stretch: Any) -> str:
+    """Plain words for a tempo family and the stretch it still needs.
+
+    ``family`` 2 means the candidate sits at half the target's tempo (64
+    against 128), 0.5 at double, 1 the same family. A 1x pair that still needs
+    a stretch is "same tempo family", never "same tempo" (100 against 120 is
+    one family and a 20 % speed change).
+    """
+    number = _number(family)
+    if number is None:
+        return "tempo unknown"
+    amount = _number(stretch)
+    if number == 2.0:
+        kind = "half-time"
+    elif number == 0.5:
+        kind = "double-time"
+    elif amount is not None and abs(amount) >= 0.05:
+        kind = "same tempo family"
+    else:
+        kind = "same tempo"
+    if amount is None:
+        return kind
+    if abs(amount) < 0.05:
+        return f"{kind}, no stretch"
+    return f"{kind}, {amount:+.1f}% stretch"
 
 
 def _round(value: Any, digits: int = 1) -> float | None:
@@ -295,6 +381,8 @@ HOW YOU CHOOSE
 - Key confidence is an estimate. When it is low (under about 0.5), say the key is unsure instead of sounding certain.
 - You never hear the audio, and nothing here is beat-matched. Never say "beat matched", never claim to have listened, and do not describe the music beyond the measured facts.
 - When the lanes are empty, the first song brought in sets the project tempo to its own BPM. Do not compare that song with the current project tempo; compare later songs with it.
+- Use the tempo word the tools give (same tempo, same tempo family, half-time, double-time) exactly; never call a same-tempo pair half-time or the reverse, and never say "same tempo" for a pair the tools call "same tempo family".
+- A song brought in always lands at bar 1 of the lanes. Say where in the song the passage comes from (for example "from 0:30"), never a lane bar, unless an idea places it.
 - Sections and labels are estimates from the audio unless a tool says the musician named them. Call them estimates.
 
 WHEN TO ACT
@@ -329,7 +417,13 @@ class _Loop:
         self.brought: list[dict] = []
         self.proposed: dict | None = None
         self.transport: dict | None = None
+        self.notes: list[str] = []
+        self.refused: list[dict] = []
+        # The fixed reason for the last refused idea. A later play is skipped
+        # while no idea was accepted.
+        self.idea_refused: str | None = None
         self._analyses: dict[str, dict] = {}
+        self._unreadable: set[str] = set()
         self._quads: dict[str, dict | None] = {}
 
     # ------------------------------------------------------------ context
@@ -343,13 +437,23 @@ class _Loop:
             track_id = group.get("trackId") if isinstance(group, dict) else None
             if not isinstance(track_id, str) or not track_id:
                 continue
+            if track_id in self._unreadable:
+                continue
             if track_id not in self._analyses:
                 try:
                     analysis = listening.for_track(
                         self.service, track_id, compute=True, env=self.env,
                     )
-                except (UserError, OSError):
-                    analysis = None
+                except (UserError, OSError) as exc:
+                    # The detail may name a managed path; it stays in the log.
+                    _LOG.warning("listening failed for track %s: %s", track_id,
+                                 getattr(exc, "message", exc))
+                    self._unreadable.add(track_id)
+                    continue
+                except Exception:  # noqa: BLE001 - one bad analysis must not crash a request
+                    _LOG.exception("listening crashed for track %s", track_id)
+                    self._unreadable.add(track_id)
+                    continue
                 if analysis is None:
                     continue
                 self._analyses[track_id] = analysis
@@ -369,11 +473,30 @@ class _Loop:
     def project_after_bring_ins(self) -> dict:
         project = dict(self.project)
         groups = dict(project.get("groups") or {}) if isinstance(project.get("groups"), dict) else {}
+        lanes = [dict(lane) for lane in (project.get("lanes") or [])
+                 if isinstance(lane, dict)]
         for action in self.brought:
-            groups[action["group"]] = {
+            group = action["group"]
+            groups[group] = {
                 "trackId": action["track_id"], "title": action["title"], "bpm": action["bpm"],
             }
+            # The browser's importGroup (daw-session.js) deletes every clip on
+            # lane INDICES base..base+3, whatever those lanes are called, then
+            # renames them "<group> <Role>" with setTrackName. The idea
+            # validated here must use the same positions and the same names:
+            # a saved lane called "Lead Vocal" is lane 4, and no longer exists
+            # under that name once a song has been brought into B.
+            base = GROUP_BASE[group]
+            for offset, role in enumerate(LANE_ROLES):
+                index = base + offset
+                if index >= len(lanes):
+                    continue
+                lane = lanes[index]
+                lane["name"] = f"{group} {role}"
+                lane["clips"] = []
         project["groups"] = groups
+        if lanes:
+            project["lanes"] = lanes
         # Empty lanes: the first song brought in sets the project tempo
         # (DawSession.importGroup does this), so describe the project that way.
         if self.brought and not (self.project.get("groups") or {}) and self.brought[0].get("bpm"):
@@ -430,13 +553,16 @@ class _Loop:
 
     # ------------------------------------------------------------ the call
 
-    def call(self, name: str | None, args: dict) -> str:
+    def call(self, name: str | None, args: Any) -> str:
         """Run one tool call, record a step, and return the JSON text for the model."""
+        raw_args = args
         args = args if isinstance(args, dict) else {}
+        if raw_args is not None and not isinstance(raw_args, dict):
+            error = "arguments must be an object"
+            return self._refuse(name or "unknown", {}, error)
         if not name:
             error = "that tool call had no function name"
-            self._step("unknown", args, ok=False, error=error)
-            return json.dumps({"error": error})
+            return self._refuse("unknown", args, error)
         handler = {
             "search_library": self._search_library,
             "match_tracks": self._match_tracks,
@@ -448,21 +574,37 @@ class _Loop:
             "stop": lambda a: self._transport(a, "stop"),
         }.get(name)
         if handler is None:
-            error = f"there is no tool called {name}"
-            self._step(name, args, ok=False, error=error)
-            return json.dumps({"error": error})
+            error = f"there is no tool called {producer_brain._clean(name, 60)}"
+            return self._refuse(name, args, error)
         try:
             payload, summary = handler(args)
         except _ToolError as exc:
-            error = str(exc)
-            self._step(name, args, ok=False, error=error)
-            return json.dumps({"error": error})
+            return self._refuse(name, args, str(exc), summary=exc.summary)
         except UserError as exc:
-            error = producer_brain._clean(exc.message, 240)
-            self._step(name, args, ok=False, error=error)
-            return json.dumps({"error": error})
+            # Raw exception text can name a managed path or carry ffmpeg
+            # stderr. The model gets a fixed sentence; the log gets the detail.
+            _LOG.warning("tool %s could not read the library: %s", name,
+                         getattr(exc, "message", exc))
+            return self._refuse(name, args, UNREADABLE_MEDIA)
+        except Exception:  # noqa: BLE001 - never let one tool crash the request
+            _LOG.exception("tool %s failed unexpectedly", name)
+            return self._refuse(name, args, TOOL_FAILED)
         self._step(name, args, ok=True, summary=summary)
         return json.dumps(payload, ensure_ascii=False)
+
+    def _refuse(self, tool: str, args: dict, error: str, *,
+                summary: str | None = None) -> str:
+        """Record a refusal, list it when it is an action, and answer the model."""
+        self._step(tool, args, ok=False, error=error, summary=summary)
+        if tool in ACTION_TOOLS:
+            entry = {"tool": tool, "error": error}
+            group = args.get("group") if isinstance(args, dict) else None
+            if tool == "bring_in" and group in ("A", "B"):
+                entry["group"] = group
+            self.refused.append(entry)
+            if tool == "propose":
+                self.idea_refused = error
+        return json.dumps({"error": error})
 
     def _step(self, tool: str, args: dict, *, ok: bool, summary: str | None = None,
               error: str | None = None) -> None:
@@ -470,7 +612,7 @@ class _Loop:
         if ok:
             step["summary"] = summary or tool
         else:
-            step["summary"] = f"{tool} refused: {error}"
+            step["summary"] = summary or f"{tool} refused: {error}"
             step["error"] = error
         self.steps.append(step)
 
@@ -478,10 +620,10 @@ class _Loop:
 
     def _search_library(self, args: dict) -> tuple[dict, str]:
         query = _text(args.get("query"), 120) or None
-        role = args.get("role") if args.get("role") in QUAD else None
-        stems = args.get("stems") if args.get("stems") in {"demucs", "imported", "any"} else None
+        role = _choice(args.get("role"), QUAD)
+        stems = _choice(args.get("stems"), ("demucs", "imported", "any"))
         key = _text(args.get("key"), 20) or None
-        key_match = "compatible" if args.get("key_match") == "compatible" else "exact"
+        key_match = _choice(args.get("key_match"), ("exact", "compatible")) or "exact"
         genre = _text(args.get("genre"), 60) or None
         bpm_min = _number(args.get("bpm_min"))
         bpm_max = _number(args.get("bpm_max"))
@@ -526,15 +668,16 @@ class _Loop:
             bits.append(f"with {stems} stems")
         if query:
             bits.append(f"matching “{query}”")
-        noun = "track" if page["total"] == 1 else "tracks"
-        summary = f"{page['total']} {noun}" + (" " + ", ".join(bits) if bits else " in the library")
-        return {"tracks": rows, "total": page["total"]}, summary
+        total = page["total"]
+        noun = "song" if total == 1 else "songs"
+        summary = f"Found {total} {noun}" + (" " + ", ".join(bits) if bits else " in the library")
+        return {"tracks": rows, "total": total}, summary
 
     def _match_tracks(self, args: dict) -> tuple[dict, str]:
         track_id = _text(args.get("track_id"), 64)
         if not track_id:
             raise _ToolError("match_tracks needs a track_id")
-        role = args.get("role") if args.get("role") in QUAD else None
+        role = _choice(args.get("role"), QUAD)
         try:
             result = self.service.match_tracks(
                 track_id=track_id, role=role, limit=_limit(args.get("limit")),
@@ -564,10 +707,12 @@ class _Loop:
         target = result["target"]
         if rows:
             best = rows[0]
-            summary = (f"{len(rows)} ranked against “{target['name']}”; "
-                       f"best is “{best['name']}” at {best['score']:.2f}")
+            summary = (f"Ranked {len(rows)} {'song' if len(rows) == 1 else 'songs'}"
+                       f"{' for ' + role if role else ''} against “{target['name']}”; "
+                       f"best fit {best['score']:.2f} "
+                       f"({_tempo_words(best['tempo_family'], best['stretch_pct'])})")
         else:
-            summary = f"no other track matched “{target['name']}”"
+            summary = f"no other song matched “{target['name']}”"
         return {"target": {"track_id": target["track_id"], "name": target["name"],
                            "bpm": _round(target.get("bpm"))},
                 "tracks": rows}, summary
@@ -583,8 +728,12 @@ class _Loop:
         except UserError:
             raise _ToolError("both track ids must be in the library") from None
         result = self.service.track_compatibility(track_a, track_b)
+        tempo = result["tempo"]
+        relation = str(result["key"]["relation"] or "unknown").replace("-", " ")
         summary = (f"“{first['name']}” with “{second['name']}”: "
-                   f"score {result['score']:.2f}")
+                   f"fit {result['score']:.2f}, "
+                   f"{_tempo_words(tempo['family'], tempo['stretch_pct'])}, "
+                   f"{relation} key")
         return result, summary
 
     def _track_sections(self, args: dict) -> tuple[dict, str]:
@@ -634,7 +783,8 @@ class _Loop:
             "duration_sec": _round(track.get("duration")),
             "sections": sections,
         }
-        summary = f"{len(sections)} sections in “{track['name']}”"
+        summary = (f"Found {len(sections)} {'part' if len(sections) == 1 else 'parts'} "
+                   f"in “{track['name']}”")
         return payload, summary
 
     # ------------------------------------------------------------ actions
@@ -659,16 +809,16 @@ class _Loop:
         entry = groups.get(group)
         if isinstance(entry, dict) and entry.get("trackId"):
             return producer_brain._clean(entry.get("title"), 80) or "a song"
-        for lane in self.project.get("lanes") or []:
-            if not isinstance(lane, dict):
-                continue
-            name = str(lane.get("name") or "")
-            if name.startswith(f"{group} ") and (lane.get("clips") or []):
+        base = GROUP_BASE[group]
+        lanes = [lane for lane in (self.project.get("lanes") or []) if isinstance(lane, dict)]
+        for offset in range(len(LANE_ROLES)):
+            index = base + offset
+            if index < len(lanes) and (lanes[index].get("clips") or []):
                 return "a song"
         return None
 
     def _bring_in(self, args: dict) -> tuple[dict, str]:
-        group = args.get("group")
+        group = _choice(args.get("group"), GROUPS)
         if group not in GROUPS:
             raise _ToolError("group must be A or B")
         track_id = _text(args.get("track_id"), 64)
@@ -728,7 +878,7 @@ class _Loop:
         }
         self.brought.append(action)
         length = "the full length" if seconds == "full" else f"{seconds} s"
-        summary = (f"bring “{action['title']}” into group {group} "
+        summary = (f"Bring “{action['title']}” into group {group} "
                    f"from {_mmss(start)} for {length}")
         return {"accepted": True, "action": action}, summary
 
@@ -744,31 +894,133 @@ class _Loop:
         return int(number)
 
     @staticmethod
-    def _keep_tempo_family(intent: dict, project: dict) -> None:
+    def _lane_group(index: int, project: dict) -> str | None:
+        """The group of one lane position, by the bank's own indices."""
+        lanes = project.get("lanes") or []
+        if len(lanes) >= 8:
+            return "A" if index < GROUP_BASE["B"] else "B" if index < 8 else None
+        # A short or older project JSON: fall back to the bank name, which is
+        # all it has. The browser always sends eight lanes.
+        if 0 <= index < len(lanes) and isinstance(lanes[index], dict):
+            name = str(lanes[index].get("name") or "")
+            if len(name) > 1 and name[0] in GROUPS and name[1] == " ":
+                return name[0]
+        return None
+
+    @classmethod
+    def _group_for_intent(cls, intent: dict, project: dict) -> str | None:
+        """Which group a proposal comes from, resolved the way the browser does.
+
+        ``producer-intent.js`` reads an explicit ``song`` first, then the group
+        prefix of a section id (``B:chorus-1``), then the lane a named clip is
+        on, then the group prefix of a lane name (``B Vocals``). The lane a
+        clip is on is its INDEX (0-3 A, 4-7 B), never its display name.
+        """
+        song = intent.get("song")
+        if isinstance(song, str) and song in GROUPS:
+            return song
+        section = intent.get("section")
+        if isinstance(section, str):
+            head = section.split(":", 1)[0]
+            if head in GROUPS:
+                return head
+        clip_id = intent.get("clip")
+        if isinstance(clip_id, str):
+            for index, lane in enumerate(project.get("lanes") or []):
+                if not isinstance(lane, dict):
+                    continue
+                clips = lane.get("clips") or []
+                if any(isinstance(c, dict) and c.get("id") == clip_id for c in clips):
+                    return cls._lane_group(index, project)
+        lane_name = intent.get("lane")
+        if isinstance(lane_name, str):
+            for index, lane in enumerate(project.get("lanes") or []):
+                if not isinstance(lane, dict):
+                    continue
+                if str(lane.get("name") or "") == lane_name:
+                    return cls._lane_group(index, project)
+        return None
+
+    @classmethod
+    def _keep_tempo_family(cls, intent: dict, project: dict) -> None:
         """A half- or double-time passage already sits on the project grid.
 
         Fit to project tempo reads the passage's measured BPM literally and
         would play a 68.8 BPM vocal twice as fast in a 137.6 BPM project. When
-        the model did not choose a speed and the passage is within 2 % of a
+        the model did not choose a speed and a NEW PASSAGE is within 2 % of a
         half/double-time match, keep it at its own speed instead.
+
+        Only a passage being placed is defaulted: a section or a quoted lyric.
+        An edit of an existing clip (gain, fade, move, trim, speed, mute) is
+        about that clip as it already plays; injecting ``speed: natural``
+        there reset a hand-set rate from 1.5x to 1x.
         """
-        if intent.get("action") != "propose" or intent.get("speed"):
+        if intent.get("action") not in ("propose", "adjust") or intent.get("speed"):
             return
-        group = (project.get("groups") or {}).get(intent.get("song") or "")
-        song_bpm = (group or {}).get("bpm")
-        project_bpm = project.get("bpm")
+        if not (isinstance(intent.get("section"), str) or intent.get("lyric")):
+            return
+        group_key = cls._group_for_intent(intent, project)
+        if not group_key:
+            return
+        groups = project.get("groups") if isinstance(project.get("groups"), dict) else {}
+        group = groups.get(group_key)
+        song_bpm = _number(group.get("bpm")) if isinstance(group, dict) else None
+        project_bpm = _number(project.get("bpm"))
         if not song_bpm or not project_bpm:
             return
-        family, stretch = matching.tempo_ratio(float(project_bpm), float(song_bpm))
+        family, stretch = matching.tempo_ratio(project_bpm, song_bpm)
         if family != 1 and abs(stretch) < 2.0:
             intent["speed"] = "natural"
+
+    @staticmethod
+    def _resolved_lyrics(intent: dict, analyses: dict[str, dict], project: dict) -> dict:
+        """What the Studio finds for a quoted lyric, exactly as ``converse`` does.
+
+        The result is bound to the recording it was computed for: the song
+        group and that group's track id. The browser refuses to apply a
+        resolved set whose song or trackId differs from the reconciled intent,
+        so a match found on A can never place a passage on B.
+        """
+        resolved: dict[str, Any] = {}
+        song = intent.get("song")
+        if not intent.get("lyric") or not isinstance(song, str) or not analyses.get(song):
+            return resolved
+        groups = project.get("groups") if isinstance(project.get("groups"), dict) else {}
+        group = groups.get(song)
+        track_id = group.get("trackId") if isinstance(group, dict) else None
+        matches = listening.find_lyric(analyses[song], intent["lyric"])
+        resolved["song"] = song
+        resolved["trackId"] = track_id if isinstance(track_id, str) else None
+        resolved["lyricMatches"] = [
+            {**m, "sectionId": f"{song}:{m['sectionId']}" if m["sectionId"] else None}
+            for m in matches[:8]
+        ]
+        resolved["lyricsAvailable"] = bool(analyses[song].get("lyrics", {}).get("available"))
+        return resolved
+
+    @staticmethod
+    def _section_label(analyses: dict[str, dict], section_id: Any) -> str | None:
+        """The musician's word for a section id ("B:s3" -> “chorus 1”)."""
+        if not isinstance(section_id, str):
+            return None
+        group, _, sid = section_id.partition(":")
+        for key in (group, "A", "B"):
+            analysis = analyses.get(key) if key else None
+            if not isinstance(analysis, dict):
+                continue
+            for section in analysis.get("sections") or []:
+                if isinstance(section, dict) and str(section.get("id")) == sid:
+                    name = producer_brain._clean(section.get("name"), 60)
+                    return f"“{name}”" if name else None
+        return None
 
     def _propose(self, args: dict) -> tuple[dict, str]:
         if self.transport is not None:
             raise _ToolError("actions run in order: the idea comes before play or stop")
         if self.proposed is not None:
             raise _ToolError("only one idea can be proposed per request")
-        if args.get("action") not in ("propose", "adjust"):
+        action = args.get("action")
+        if not isinstance(action, str) or action not in ("propose", "adjust"):
             raise _ToolError("the propose tool needs action 'propose' or 'adjust'")
         project = self.project_after_bring_ins()
         analyses = self.analyses_for(project)
@@ -779,9 +1031,11 @@ class _Loop:
             intent = producer_brain.validate_intent(args, vocab)
         except producer_brain.ProducerUnavailable as exc:
             raise _ToolError(str(exc)) from None
-        asks = args.get("asks")
-        asks = ([item for item in dict.fromkeys(asks) if item in producer_brain.ASKS]
-                if isinstance(asks, list) else None)
+        raw_asks = args.get("asks")
+        asks = None
+        if isinstance(raw_asks, list):
+            words_only = [item for item in raw_asks if isinstance(item, str)]
+            asks = [item for item in dict.fromkeys(words_only) if item in producer_brain.ASKS]
         intent = producer_brain.reconcile(intent, asks)
         if intent.get("invalid"):
             names = ", ".join(intent["invalid"])
@@ -795,30 +1049,67 @@ class _Loop:
         if not any(key not in {"action", "reply", "asks", "question"} for key in intent):
             raise _ToolError("the idea had no change in it")
         self._keep_tempo_family(intent, project)
-        action = {"type": "propose", "intent": intent}
-        self.proposed = action
-        model_id = {value: key for key, value in vocab.get("sectionMap", {}).items()}
+        # The browser passes this to applyIntent, so a quoted lyric stays a
+        # local transcript search. It never goes into a tool result.
+        resolved = self._resolved_lyrics(intent, analyses, project)
+        action_out = {"type": "propose", "intent": intent, "resolved": resolved}
+        self.proposed = action_out
         bits: list[str] = []
-        for key in ("song", "stem"):
-            if intent.get(key):
-                bits.append(str(intent[key]))
-        if intent.get("section"):
-            bits.append(model_id.get(intent["section"], intent["section"]))
+        song = intent.get("song")
+        if song:
+            bits.append(f"song {song}")
+        if intent.get("stem"):
+            bits.append(str(intent["stem"]))
+        label = self._section_label(analyses, intent.get("section"))
+        if label:
+            bits.append(f"from {label}")
         elif intent.get("lyric"):
-            bits.append(f"“{intent['lyric']}”")
+            bits.append(f"for “{producer_brain._clean(intent['lyric'], 60)}”")
         if intent.get("bar") is not None:
             bits.append(f"at bar {intent['bar']:g}")
-        summary = f"idea ({intent['action']}): " + (" ".join(bits) or "an arrangement change")
+        if intent.get("speed") == "natural":
+            bits.append("at its own speed")
+        elif intent.get("speed") == "fit":
+            bits.append("fitted to tempo")
+        summary = f"Idea: " + (" ".join(bits) or "an arrangement change")
         return {"accepted": True, "intent": intent}, summary
 
     def _transport(self, _args: dict, op: str) -> tuple[dict, str]:
         if self.transport is not None:
             raise _ToolError("at most one play or stop per request")
+        if op == "play" and self.proposed is None and self.idea_refused:
+            # A refused idea leaves nothing to play. Play is not returned as an
+            # action, and the card gets a note it can say out loud instead of
+            # the model's claim that it placed something.
+            self.notes.append(f"the idea was refused: {self.idea_refused}")
+            raise _ToolError(
+                "the idea was refused, so playback was not started",
+                summary="Play skipped: the idea was refused",
+            )
         action = {"type": "transport", "op": op}
         self.transport = action
-        return {"accepted": True, "action": action}, f"{op} after the changes"
+        return ({"accepted": True, "action": action},
+                "play after the changes" if op == "play" else "stop playback")
 
     # ------------------------------------------------------------ result
+
+    def _standing_refusals(self) -> list[dict]:
+        """Refusals the model did not recover from.
+
+        A refused action is a tool error the model may correct on its next
+        round. Once a later idea was accepted, or the same group was brought
+        in after all, the earlier refusal is history (it stays in ``steps``),
+        not an outcome the card should report as a failure.
+        """
+        brought = {b.get("group") for b in self.brought}
+        standing = []
+        for entry in self.refused:
+            if entry["tool"] == "propose" and self.proposed is not None:
+                continue
+            if entry["tool"] == "bring_in" and entry.get("group") in brought:
+                continue
+            standing.append({"tool": entry["tool"], "error": entry["error"]})
+        return standing
 
     def result(self, reply: str) -> dict:
         actions = list(self.brought)
@@ -830,6 +1121,8 @@ class _Loop:
             "reply": _reply_text(reply),
             "steps": self.steps,
             "actions": actions,
+            "notes": list(self.notes),
+            "refused": self._standing_refusals(),
             "model": {
                 "provider": self.cfg["provider"],
                 "name": self.cfg["model"],
@@ -839,18 +1132,33 @@ class _Loop:
         }
 
 
-def _call_parts(call: Any) -> tuple[str | None, dict]:
+_UNREADABLE_ARGS = object()
+
+
+def _call_parts(call: Any) -> tuple[str | None, Any]:
+    """Name and arguments of one tool call.
+
+    An OMITTED ``arguments`` key means "no arguments" and stays ``{}``: play
+    and stop need none. An explicit ``null``, a list, a number, or a JSON
+    string that decodes to anything but an object is ``_UNREADABLE_ARGS``: a
+    model that wrote garbage must be told, not run with defaults.
+    """
     function = call.get("function") if isinstance(call, dict) else None
     if not isinstance(function, dict):
         return None, {}
     name = function.get("name")
+    safe_name = name if isinstance(name, str) else None
+    if "arguments" not in function:
+        return safe_name, {}
     args = function.get("arguments")
     if isinstance(args, str):
         try:
             args = json.loads(args)
         except json.JSONDecodeError:
-            args = {}
-    return (name if isinstance(name, str) else None), args if isinstance(args, dict) else {}
+            return safe_name, _UNREADABLE_ARGS
+    if not isinstance(args, dict):
+        return safe_name, _UNREADABLE_ARGS
+    return safe_name, args
 
 
 # ------------------------------------------------------------------ entry point

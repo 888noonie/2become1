@@ -264,6 +264,18 @@ function vocalEntrance(sentence, entrance, ctx) {
 }
 
 /**
+ * The Studio's own lyric search, if and only if it was made for this song and
+ * for the recording now on that song's lanes. `strict` (the Selector path, where
+ * the server names both) also refuses a result that names neither.
+ */
+function resolvedFor(resolved, song, group, strict) {
+  const r = resolved ?? {};
+  const names = r.song !== undefined || r.trackId !== undefined;
+  if (!names) return strict ? {} : r;
+  return r.song === song && group && r.trackId === group.trackId ? r : {};
+}
+
+/**
  * The model does not get the last word on the phrases it has already missed.
  * The raw sentence is what the musician typed.
  */
@@ -323,7 +335,7 @@ export function applyIntent(prev, intentIn, ctx) {
   if (read.say) return { say: read.say };
   if (read.spec) return { spec: read.spec };
   let intent = read.intent;
-  const { state, analyses = {}, groups = {}, resolved = {}, selectedClipId = null, pending = null } = ctx;
+  const { state, analyses = {}, groups = {}, resolved: resolvedIn = {}, selectedClipId = null, pending = null } = ctx;
   // The answer to our own question ("which part of song B?") completes what
   // the musician already said: song, stem and bar carry over.
   if (pending && (intent.action === 'propose' || intent.action === 'adjust' || intent.action === 'clarify') && (intent.section || intent.lyric)) {
@@ -370,6 +382,10 @@ export function applyIntent(prev, intentIn, ctx) {
     }
     const analysis = analyses[song];
     if (!analysis) return { say: `I haven't listened to song ${song} yet.` };
+    // Words heard in one recording are never read as another's: the match
+    // must name this song AND the track on this song's lanes, checked here
+    // because only now is the song final (after the sentence and any follow-up).
+    const resolved = resolvedFor(resolvedIn, song, groups[song], ctx.strictResolved === true);
     let passage = null;
     let heardNote = null;
     if (intent.section) {

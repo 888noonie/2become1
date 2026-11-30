@@ -378,7 +378,15 @@
 .daw__checked { margin-top: var(--space-1); font-size: var(--text-sm); }
 .daw__checked summary { cursor: pointer; min-height: 44px; display: flex; align-items: center; color: var(--color-muted); }
 .daw__checked ul { margin: 0; padding-left: 18px; display: grid; gap: var(--space-1); list-style: disc; }
-.daw__checked li { line-height: 1.4; padding: 0; border: 0; background: none; }
+.daw__checked li { line-height: 1.4; padding: 0; border: 0; background: none; overflow-wrap: anywhere; min-width: 0; }
+.daw__checked li.is-refused { color: var(--color-text); font-weight: 600; border-left: 2px solid currentColor; padding-left: var(--space-2); }
+.daw__checked ul { max-width: 100%; box-sizing: border-box; }
+/* The replace confirm: two real buttons that wrap at 390 px, long titles included. */
+.daw__confirm { display: flex; flex-wrap: wrap; gap: var(--space-2); margin-top: var(--space-2); align-items: flex-start; }
+.daw__confirm .button { white-space: normal; text-align: left; max-width: 100%; min-height: 44px; overflow-wrap: anywhere; height: auto; }
+.daw__confirm .button:focus-visible { outline: 2px solid var(--color-focus); outline-offset: 2px; }
+.daw__confirm-note { flex-basis: 100%; font-size: var(--text-sm); color: var(--color-muted); }
+.daw__confirm-note:empty { display: none; }
 .daw__heard-song + .daw__heard-song { margin-top: var(--space-2); }
 .daw__heard-list { margin: 0; padding-left: 18px; display: grid; gap: var(--space-1); }
 .daw__heard-list li { line-height: 1.4; }

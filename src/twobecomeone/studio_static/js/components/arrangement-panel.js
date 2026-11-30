@@ -1940,23 +1940,45 @@ export function mountArrangementPanel(opts) {
    * The one Bring in path. The buttons and the Producer's Selector both come
    * here: one undoable importGroup. Returns {ok, reason?, title?}; it also
    * announces, so a caller need not repeat the words.
+   *
+   * A request belongs to one project and one row. It captures the open project
+   * (`guard.engine`, else the one open now) and takes the row's next token
+   * before its first await. After every await it asks whether it is still the
+   * request that was wanted: the project is the same, the row has no newer
+   * import, and the caller's own `isCurrent` still holds. A retired request
+   * applies nothing, posts nothing, and leaves the row's button to whichever
+   * request now owns it.
    * @param {'A'|'B'} group
    * @param {{trackId: string, startSec?: number, seconds?: 30|60|90|'full'}} args
+   * @param {{signal?: AbortSignal, isCurrent?: () => boolean, engine?: object, expectedFingerprint?: string}} [guard]
    */
-  async function importTrack(group, { trackId, startSec = 0, seconds = 60 } = {}) {
+  async function importTrack(group, { trackId, startSec = 0, seconds = 60 } = {}, guard = {}) {
+    const row = importRows[group];
+    const engine = guard?.engine ?? session.edit;
+    row.token = (row.token ?? 0) + 1;
+    const mine = row.token;
+    const retired = () => session.edit !== engine || row.token !== mine || Boolean(guard?.isCurrent && !guard.isCurrent());
+    const cancelled = () => ({ ok: false, cancelled: true, reason: 'The request was overtaken, so nothing was placed.' });
     const fail = (code, reason, kind = 'notice') => { session.say(kind, code, reason); return { ok: false, reason }; };
+    const release = () => {
+      // Only the request that owns the row puts its button back.
+      if (row.token !== mine) return;
+      row.go.disabled = false;
+      row.go.textContent = `Bring in ${group}`;
+    };
     let track = ui.tracks.find((t) => t.id === trackId);
     if (!track && trackId) {
       try { track = await fetchJson(`/api/tracks/${encodeURIComponent(trackId)}`); } catch { track = null; }
       if (track && !track.id) track = { ...track, id: trackId };
     }
+    if (retired()) return cancelled();
     if (!track) return fail('CHOOSE_TRACK', `Choose a track for ${group} first.`);
-    const row = importRows[group];
     row.go.disabled = true;
     row.go.textContent = 'Decoding…';
     const name = track.name || track.display_name || track.id;
     try {
       const stems = await opts.listStems(track.id);
+      if (retired()) return cancelled();
       const quad = completeQuad(stems?.variants);
       if (!quad) {
         return fail('NO_STEMS', `${name} has no complete vocals/drums/bass/other set yet. Separate it on the Performance desk (Add / Process Track), then bring it in.`);
@@ -1964,7 +1986,7 @@ export function mountArrangementPanel(opts) {
       const choice = seconds === 'full' ? 'full' : String(seconds);
       const start = Math.max(0, Math.min(3600, Number(startSec) || 0));
       const section = choice === 'full' ? 'full' : { startSec: start, seconds: Number(choice) };
-      await session.importGroup(group, {
+      const outcome = await session.importGroup(group, {
         trackId: track.id,
         title: name,
         bpm: Number(track.bpm) || null,
@@ -1974,7 +1996,14 @@ export function mountArrangementPanel(opts) {
           url: choice === 'full' ? v.audio_url : withSection(v.audio_url, start, choice),
           method: v.method, modelName: v.model_name, stemSetId: v.stem_set_id,
         })),
-      });
+      }, { signal: guard?.signal, engine, expectedFingerprint: guard?.expectedFingerprint, isCurrent: () => !retired() });
+      if (outcome === null) return { ok: false, reason: 'The Studio was closed, so nothing was placed.' };
+      if (retired() || outcome.refused === 'cancelled' || outcome.refused === 'stale-project') return cancelled();
+      if (!outcome.ok) {
+        // A refused guard says why; an edit the DAW refused already announced itself.
+        if (outcome.refused) return fail('IMPORT_REFUSED', outcome.reason);
+        return { ok: false, reason: outcome.error?.message ?? 'The DAW refused the import.' };
+      }
       ui.selectedTrack = GROUP_BASE[group];
       ui.selectedClipId = null;
       row.select.value = track.id;
@@ -1984,20 +2013,21 @@ export function mountArrangementPanel(opts) {
       render();
       return { ok: true, title: name };
     } catch (err) {
+      if (retired()) return cancelled();
       return fail('IMPORT_FAILED', `${group}: ${err.message}`, 'error');
     } finally {
-      row.go.disabled = false;
-      row.go.textContent = `Bring in ${group}`;
+      release();
     }
   }
 
+  /** The musician's own button: the project is captured at the click. */
   async function bringIn(group) {
     const row = importRows[group];
     await importTrack(group, {
       trackId: row.select.value,
       startSec: row.start.value,
       seconds: row.section.value === 'full' ? 'full' : Number(row.section.value),
-    });
+    }, { engine: session.edit });
   }
 
   // ------------------------------------------------------------- place a stem
@@ -2302,7 +2332,7 @@ export function mountArrangementPanel(opts) {
   // through the same command path.
   // OPERATION THE LISTENING ROOM: the producer may also draw its idea on the
   // timeline (outlines of clips that are not playing yet).
-  producerHandle = opts.producer?.({ container: producerMount, session, onAnnounce, rerender: () => (ui.envDrag ? paintLiveEnvelope(ui.envDrag.trackIndex) : render()), selectedClipId: () => ui.selectedClipId, bringIn: (group, args) => importTrack(group, args) }) ?? null;
+  producerHandle = opts.producer?.({ container: producerMount, session, onAnnounce, rerender: () => (ui.envDrag ? paintLiveEnvelope(ui.envDrag.trackIndex) : render()), selectedClipId: () => ui.selectedClipId, bringIn: (group, args, guard) => importTrack(group, args, guard), play: () => play() }) ?? null;
   const producerDispose = typeof producerHandle === 'function' ? producerHandle : producerHandle?.dispose ?? null;
   producerPreview = typeof producerHandle?.preview === 'function' ? producerHandle.preview : () => [];
   producerEnvelopes = typeof producerHandle?.envelopes === 'function' ? producerHandle.envelopes : () => [];

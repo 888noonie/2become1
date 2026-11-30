@@ -25,8 +25,10 @@ The score is the weighted mean of a tempo component and a key component.
 * Tempo score is ``max(0, 1 - abs(stretch_pct) / 20)``: full credit within
   one percent, zero at twenty percent. A half-time or double-time family is
   a real edit rather than a small speed change, so its component is
-  multiplied by 0.9. The wording is always "tempo stretch needed"; this
-  module never claims a beat match.
+  multiplied by 0.9. Each reason names both measured BPMs and the family
+  (``half-time: 64.0 BPM against 128.0 BPM, no tempo stretch needed``); a 1x
+  pair that still needs a stretch is ``same tempo family``, and only an equal
+  pair is ``same tempo``. This module never claims a beat match.
 * Key score by relation: same 1.0, relative 0.9, adjacent 0.75,
   compatible-shift 0.5, clash 0.15.
 * ``score`` is rounded to three decimals. The result is deterministic: no
@@ -340,16 +342,29 @@ def compatibility(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
         tempo_score = max(0.0, 1.0 - abs(stretch) / 20.0)
         if family != 1.0:
             tempo_score *= 0.9
-        if abs(stretch) <= 0.5:
-            reasons.append(f"same tempo ({bpm_a:.1f} BPM)")
+        # Always name both measured tempos and the family. An exact half/double
+        # pair needs no stretch at all, and saying "same tempo" there is wrong.
+        # "Half-time" describes where the candidate sits (64 against 128), not
+        # the 2x rate that would be applied. A 1x pair that does need a stretch
+        # is "same tempo family", never "same tempo": 100 against 120 is one
+        # family and a 20 % speed change at the same time.
+        if family == 2.0:
+            label = "half-time"
+        elif family == 0.5:
+            label = "double-time"
+        elif abs(stretch) < 0.05:
+            label = "same tempo"
         else:
-            label = (
-                "double-time" if family == 2.0
-                else "half-time" if family == 0.5
-                else "same family"
-            )
+            label = "same tempo family"
+        if abs(stretch) < 0.05:
             reasons.append(
-                f"tempo stretch needed: {stretch:+.1f}% ({label})"
+                f"{label}: {bpm_b:.1f} BPM against {bpm_a:.1f} BPM, "
+                "no tempo stretch needed"
+            )
+        else:
+            reasons.append(
+                f"{label}: {bpm_b:.1f} BPM against {bpm_a:.1f} BPM, "
+                f"{stretch:+.1f}% tempo stretch needed"
             )
 
     # --- key -----------------------------------------------------------

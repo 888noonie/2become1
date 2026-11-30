@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import json
 import sqlite3
 import wave
@@ -10,6 +11,7 @@ import numpy as np
 import pytest
 
 from twobecomeone import cli, separator
+from twobecomeone.common import UserError
 from twobecomeone.rekey import rekey
 from twobecomeone.studio import StudioService
 from test_key_detection import MINOR_I_IV_V_I, MAJOR_I_IV_V_I, synth_progression
@@ -136,3 +138,121 @@ def test_rekey_cli_json_reports_the_changes(library, capsys):
     payload = json.loads(capsys.readouterr().out)
     assert {row["track_id"] for row in payload} == {track["id"] for track in tracks}
     assert {row["after"]["tonic"] for row in payload} == {"A", "D"}
+
+
+# ---------------------------------------------------------------------------
+# audit regression (2026-11-29): rekey must not touch a live library's jobs
+# ---------------------------------------------------------------------------
+
+def _add_live_jobs(data_dir) -> None:
+    conn = sqlite3.connect(data_dir / "studio.sqlite3")
+    try:
+        for job_id, status in (("job-queued", "queued"), ("job-running", "running")):
+            conn.execute(
+                "INSERT INTO jobs (id, kind, status, stage, progress, message,"
+                " request_json, created_at, updated_at)"
+                " VALUES (?, 'separate', ?, ?, 0, 'Waiting', '{}', 1.0, 1.0)",
+                (job_id, status, status),
+            )
+        conn.commit()
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    finally:
+        conn.close()
+
+
+def _job_statuses(data_dir) -> dict[str, str]:
+    conn = sqlite3.connect(data_dir / "studio.sqlite3")
+    try:
+        return {
+            row[0]: row[1]
+            for row in conn.execute("SELECT id, status FROM jobs ORDER BY id")
+        }
+    finally:
+        conn.close()
+
+
+def _listing(data_dir):
+    """Every entry in the data dir with the facts a write would disturb."""
+    out = {}
+    for path in sorted(data_dir.iterdir()):
+        stat = path.stat()
+        out[path.name] = (path.is_dir(), stat.st_size, stat.st_mtime_ns)
+    return out
+
+
+def test_a_dry_run_leaves_a_closed_library_directory_identical(library):
+    """Round one's mode=ro still created -wal/-shm on a closed WAL library."""
+    data_dir, tracks = library
+    # The fixture's helper connections are gone once there are no cycles left.
+    gc.collect()
+    assert (data_dir / "studio.sqlite3").exists()
+    assert not (data_dir / "studio.sqlite3-wal").exists()
+    assert not (data_dir / "studio.sqlite3-shm").exists()
+    before = _listing(data_dir)
+
+    rows = rekey(data_dir, dry_run=True)
+    assert {row["track_id"] for row in rows} == {track["id"] for track in tracks}
+    assert _listing(data_dir) == before
+
+
+def test_a_real_run_with_no_library_errors_and_creates_nothing(tmp_path):
+    """Never let sqlite create an empty database and then report a schema."""
+    data_dir = tmp_path / "empty"
+    data_dir.mkdir()
+
+    for dry_run in (False, True):
+        with pytest.raises(UserError) as caught:
+            rekey(data_dir, dry_run=dry_run)
+        assert "no library at" in str(caught.value)
+        assert "empty" in str(caught.value)
+        assert list(data_dir.iterdir()) == []
+
+
+def test_a_dry_run_reads_committed_rows_from_a_live_wal_library(library):
+    """A Studio holding the WAL open has committed rows rekey must still see."""
+    data_dir, tracks = library
+    db = data_dir / "studio.sqlite3"
+    writer = sqlite3.connect(db)
+    try:
+        writer.execute(
+            "UPDATE tracks SET tonic = 'F', mode = 'major', confidence = 0.95 "
+            "WHERE id = ?",
+            (tracks[1]["id"],),
+        )
+        writer.commit()
+        assert (data_dir / "studio.sqlite3-wal").exists()
+
+        rows = rekey(data_dir, dry_run=True)
+        by_id = {row["track_id"]: row for row in rows}
+        assert all("error" not in row for row in rows), rows
+        assert by_id[tracks[1]["id"]]["before"]["tonic"] == "F"
+        assert by_id[tracks[1]["id"]]["after"]["tonic"] == "D"
+        assert (data_dir / "studio.sqlite3-wal").exists()
+    finally:
+        writer.close()
+
+
+def test_rekey_never_marks_a_live_separation_interrupted(library):
+    """Constructing StudioService would run restart recovery on someone's jobs."""
+    data_dir, tracks = library
+    _add_live_jobs(data_dir)
+    db = data_dir / "studio.sqlite3"
+    before_bytes = db.read_bytes()
+    before_mtime = db.stat().st_mtime_ns
+
+    rows = rekey(data_dir, dry_run=True)
+    assert all("error" not in row for row in rows), rows
+    # A dry run writes nothing at all.
+    assert db.read_bytes() == before_bytes
+    assert db.stat().st_mtime_ns == before_mtime
+    assert _job_statuses(data_dir) == {
+        "job-queued": "queued", "job-running": "running",
+    }
+
+    rows = rekey(data_dir)
+    assert all("error" not in row for row in rows), rows
+    assert {row["after"]["tonic"] for row in rows} == {"A", "D"}
+    # A real run writes keys, never job recovery.
+    assert _job_statuses(data_dir) == {
+        "job-queued": "queued", "job-running": "running",
+    }

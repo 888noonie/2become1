@@ -262,6 +262,66 @@ def test_compatibility_reports_its_contract_fields():
     assert result["key"]["relation"] == "relative"
 
 
+def test_tempo_reasons_name_both_bpms_and_the_family():
+    """An exact half/double pair is not "same tempo"; neither claim beat matching."""
+    key = {"tonic": "A", "mode": "minor", "confidence": 0.9}
+    target = {"bpm": 128.0, "key": key}
+
+    half = matching.compatibility(target, {"bpm": 64.0, "key": key})
+    assert any(
+        "half-time: 64.0 BPM against 128.0 BPM, no tempo stretch needed" == reason
+        for reason in half["reasons"]
+    ), half["reasons"]
+
+    double = matching.compatibility(target, {"bpm": 256.0, "key": key})
+    assert any(
+        "double-time: 256.0 BPM against 128.0 BPM, no tempo stretch needed" == reason
+        for reason in double["reasons"]
+    ), double["reasons"]
+
+    same = matching.compatibility(target, {"bpm": 128.0, "key": key})
+    assert any(
+        "same tempo: 128.0 BPM against 128.0 BPM, no tempo stretch needed" == reason
+        for reason in same["reasons"]
+    ), same["reasons"]
+
+    # A small residual stretch still names both tempos and the family.
+    residual = matching.compatibility(
+        {"bpm": 137.6, "key": key}, {"bpm": 68.0, "key": key}
+    )
+    assert any(
+        "half-time: 68.0 BPM against 137.6 BPM, +1.2% tempo stretch needed" == reason
+        for reason in residual["reasons"]
+    ), residual["reasons"]
+
+    for result in (half, double, same, residual):
+        assert "beat matched" not in " ".join(result["reasons"]).lower()
+
+
+def test_a_one_times_match_with_a_stretch_is_a_tempo_family():
+    """100 against 120 BPM is one tempo family, but it is not "same tempo"."""
+    key = {"tonic": "A", "mode": "minor", "confidence": 0.9}
+    stretched = matching.compatibility(
+        {"bpm": 120.0, "key": key}, {"bpm": 100.0, "key": key}
+    )
+    assert any(
+        "same tempo family: 100.0 BPM against 120.0 BPM, "
+        "+20.0% tempo stretch needed" == reason
+        for reason in stretched["reasons"]
+    ), stretched["reasons"]
+    assert not any(
+        reason.startswith("same tempo:") for reason in stretched["reasons"]
+    ), stretched["reasons"]
+
+    exact = matching.compatibility(
+        {"bpm": 120.0, "key": key}, {"bpm": 120.0, "key": key}
+    )
+    assert any(
+        "same tempo: 120.0 BPM against 120.0 BPM, no tempo stretch needed" == reason
+        for reason in exact["reasons"]
+    ), exact["reasons"]
+
+
 # ---------------------------------------------------------------------------
 # media: genre/tags/categories survive sanitizing
 # ---------------------------------------------------------------------------

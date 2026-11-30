@@ -33,12 +33,22 @@ local Ollama daemon, the Studio never holds a key.
   "actions": [
     {"type": "bring_in", "group": "B", "track_id": "...", "title": "...", "bpm": 124.0,
      "start_sec": 30, "seconds": 60, "replace": false, "why": "..."},
-    {"type": "propose", "intent": { "...": "a converse intent, already validated" }},
+    {"type": "propose", "intent": { "...": "a converse intent, already validated" },
+     "resolved": {"song": "B", "trackId": "...", "lyricMatches": [], "lyricsAvailable": false}},
     {"type": "transport", "op": "play"}
   ],
+  "notes": ["the idea was refused: ..."],
+  "refused": [{"tool": "propose", "error": "fixed public sentence"}],
   "model": {"provider": "ollama", "name": "...", "local": false, "elapsedMs": 1234}
 }
 ```
+
+- `refused` lists only refusals the model did not recover from: a refused
+  idea followed by an accepted one, or a refused bring_in for a group that was
+  brought in after all, stays in `steps` but is not reported as a failure.
+- `resolved` is `{}` without a quoted lyric. The browser uses it only when its
+  `song` and `trackId` equal the reconciled intent's song and that group's
+  current recording.
 
 - `actions` may be empty (an answer only). Order is the order to carry out.
 - At most two `bring_in` (one per group), at most one `propose`, at most one
@@ -112,3 +122,75 @@ confidence is said.
   (1,668,812): the Selector turn in `arrangement-producer.js`, `importTrack`
   in `arrangement-panel.js`, and the "What I checked" CSS. Nothing minified.
 - No AI listened to any audio. The PM's listening check is still open.
+
+## Audit round (2026-11-29, Codex GPT 6.2 Sol)
+
+An independent audit found 11 defects; all were verified against the code and
+fixed, each with a regression test that failed on the earlier code.
+
+- `propose` carries `resolved` (the Studio's own lyric search, as converse
+  returns it). Transcript words never appear in a tool result sent to the model.
+- Tool errors sent to the model are fixed sentences; raw exception text (paths,
+  ffmpeg stderr) goes only to the server log. Malformed arguments become tool
+  errors, never a crash. A refused step has `ok: false` and `error`; the card
+  shows "Refused: <error>".
+- A bring_in that replaces a group removes that group's clips from the
+  vocabulary the idea is validated against.
+- The half-time safeguard resolves the group from the section, clip or lane id
+  when the intent has no `song`.
+- (Superseded in round two by the Replace / Keep confirm.) Replacing an occupied group needed the musician's sentence to ask for that
+  group (`replaceAuthorised`: a replace verb and the group or its title in the
+  same clause, no negation). "Replace A … leave B alone" swaps A only (checked
+  live).
+- `DawSession.importGroup` takes `{signal, isCurrent, expectedClipIds}` and
+  re-checks after the last decode: a cancelled turn, a different open project,
+  or lanes that changed since authorisation apply nothing.
+- The card carries out every action first and then writes the words. On any
+  failure it shows the Studio's own account, and Play does not run after a
+  refused idea. Selector Play goes through the panel's Play (exclusive-play).
+- `rekey` no longer constructs `StudioService` (whose startup marked running
+  jobs interrupted). A dry run opens the database read-only; a schema older
+  than this build is refused, not migrated.
+- Match reasons name both BPMs and the family ("half-time: 64.0 BPM against
+  128.0 BPM, no tempo stretch needed").
+- Tests: frontend 487/487; Python 79 passed / 5 skipped (agent, matching,
+  rekey, key detection, listening room). Static assets 1,682,447 bytes in 106
+  files (+6,762 over 1,675,685).
+- Live on 8799: Rocket Man A + best vocal match B (0.85, half-time, no
+  stretch); "Lay B's chorus vocals in at bar 9 as an idea and play it" became
+  an idea "at its own speed" and played through the panel's Play.
+
+## Audit round two (2026-11-30, Codex sweep of round one)
+
+The sweep found round one partial on six findings and three new blockers;
+all were fixed with fail-first tests.
+
+- **Replacing a song is confirmed with a button, never read from words.**
+  When an action would bring a song into a group whose lanes hold any clip,
+  nothing runs; the card says what it would do and offers
+  `Replace B (“old”) with “new”` and `Keep B` (one combined confirm when both
+  groups are occupied). Replace runs the whole action list as a new turn with
+  guards captured at the press; Keep runs nothing. The confirm expires on a
+  new message, Take over, a mode change, New/Open or any edit to that group's
+  lanes. The model's `replace` flag authorises nothing.
+- Turn, epoch and project identity are captured when Send (or the musician's
+  own Bring in) is pressed and re-checked after every await; a stale result
+  writes nothing, says nothing and changes no button (per-row request token).
+- `importGroup` compares a fingerprint of the group's clips (every field), so
+  a hand edit that keeps clip ids still stops a replacement.
+- The card's account lists every completed action in order and what failed;
+  the model's reply is shown only when nothing failed or was refused.
+- Bank membership on the server is by lane index (A 0-3, B 4-7) and the
+  vocabulary projects the post-import lane names.
+- The half-time safeguard applies only to a newly placed passage, never to a
+  gain/fade/move/trim edit.
+- `rekey`: a real run opens `mode=rw` and never creates a database; a dry run
+  causes no filesystem writes (`immutable=1` when no WAL file exists).
+- Tempo words: "same tempo" only without stretch, otherwise "same tempo
+  family"; explicit non-object tool arguments are refused.
+- Tests: frontend 506/506; Python 89 passed / 5 skipped. Static assets
+  1,691,066 bytes in 106 files (+15,381 over 5d57231's 1,675,685: the confirm
+  card, the action account and the fingerprint guard).
+- Live on 8799: empty lanes took Rocket Man and the best vocal match with no
+  prompt; "Swap B for NOKIA" changed nothing until Replace was pressed, then
+  replaced B as one Undo step.

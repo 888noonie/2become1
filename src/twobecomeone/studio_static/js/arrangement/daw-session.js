@@ -373,9 +373,20 @@ export class DawSession {
    * @param {'A'|'B'} group
    * @param {{trackId, title, bpm?, stems: Array<{role,url,method?,modelName?,stemSetId?}>,
    *          section: {startSec, seconds}|'full'}} source
+   * @param {{signal?: AbortSignal, isCurrent?: () => boolean, engine?: object, expectedFingerprint?: string}} [guard]
+   *   Commit-time guard. `isCurrent` is asked after every decode and again
+   *   after the last one; a false answer applies nothing. `engine` is the
+   *   project (`this.edit`) the request was made for: if New or Open replaced
+   *   it, nothing is applied (default: the project open when this call began).
+   *   `expectedFingerprint` is `groupFingerprint(group)` at the moment the
+   *   musician authorised the replace; if the lanes differ at all now (a clip
+   *   added, removed, moved, regained, refaded), the musician's clips are not
+   *   deleted. A refusal is `{ok:false, refused, reason}`; it edits nothing
+   *   and says nothing.
    */
-  async importGroup(group, source, { signal } = {}) {
+  async importGroup(group, source, { signal, isCurrent, engine: wantedEngine, expectedFingerprint } = {}) {
     const base = GROUP_BASE[group];
+    const engine = wantedEngine ?? this.edit;
     if (base === undefined) throw new RangeError('group must be A or B');
     const limits = source.section === 'full' ? DECODE_LIMITS.full : DECODE_LIMITS.section;
     const byRole = new Map(source.stems.map((s) => [s.role, s]));
@@ -386,6 +397,21 @@ export class DawSession {
       const stem = byRole.get(role);
       decoded.push([role, stem, await this.#decode(stem.url, limits, signal)]);
       if (this._disposed) return null;
+      if (isCurrent && !isCurrent()) {
+        return { ok: false, refused: 'cancelled', reason: 'The request was overtaken, so nothing was placed.' };
+      }
+      if (this.edit !== engine) {
+        return { ok: false, refused: 'stale-project', reason: 'The arrangement changed while the song decoded, so nothing was placed.' };
+      }
+    }
+    if (isCurrent && !isCurrent()) {
+      return { ok: false, refused: 'cancelled', reason: 'The request was overtaken, so nothing was placed.' };
+    }
+    if (this.edit !== engine) {
+      return { ok: false, refused: 'stale-project', reason: 'The arrangement changed while the song decoded, so nothing was placed.' };
+    }
+    if (expectedFingerprint !== undefined && this.groupFingerprint(group) !== expectedFingerprint) {
+      return { ok: false, refused: 'group-changed', reason: `Song ${group}'s lanes changed while the song decoded, so I have not replaced them.` };
     }
     const empty = this.edit.state.clips.length === 0;
     const bpm = Number.isFinite(source.bpm) && source.bpm > 0 ? source.bpm : null;
@@ -438,6 +464,23 @@ export class DawSession {
   async loadSource(url, { signal } = {}) {
     const usesFull = Object.values(this.edit.state.assets).some((a) => a.source?.section === 'full');
     return this.#decode(url, usesFull ? DECODE_LIMITS.full : DECODE_LIMITS.section, signal);
+  }
+
+  /**
+   * A stable serialisation of every clip on a bank's four lanes, all fields,
+   * ordered by id with sorted keys. Equal strings mean the lanes are exactly
+   * as they were; any edit (a gain, a trim, a move, a fade) changes it.
+   */
+  groupFingerprint(group) {
+    const base = GROUP_BASE[group];
+    if (base === undefined) throw new RangeError('group must be A or B');
+    const stable = (v) => (Array.isArray(v) ? v.map(stable)
+      : v && typeof v === 'object' ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, stable(v[k])]))
+        : v);
+    const clips = this.edit.state.clips
+      .filter((c) => c.trackIndex >= base && c.trackIndex < base + 4)
+      .sort((x, y) => (x.id < y.id ? -1 : x.id > y.id ? 1 : 0));
+    return JSON.stringify(stable(clips));
   }
 
   /** Which library track each bank holds, read from the clips on its lanes. */

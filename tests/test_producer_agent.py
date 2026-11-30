@@ -25,6 +25,7 @@ from pathlib import Path
 import pytest
 
 from twobecomeone import listening, producer_agent, producer_brain
+from twobecomeone.common import UserError
 from twobecomeone.studio import StudioService
 
 QUAD = ("vocals", "drums", "bass", "other")
@@ -188,6 +189,11 @@ def tool(name: str, **arguments) -> dict:
     return {"function": {"name": name, "arguments": arguments}}
 
 
+def raw_tool(name: str, arguments) -> dict:
+    """A tool call whose ``arguments`` is whatever the model wrote."""
+    return {"function": {"name": name, "arguments": arguments}}
+
+
 def calls(*items: dict) -> dict:
     return {"tool_calls": list(items)}
 
@@ -224,7 +230,7 @@ def test_search_then_bring_in_then_propose_then_reply(library):
         "search_library", "bring_in", "track_sections", "propose",
     ]
     assert all(step["ok"] for step in out["steps"]), out["steps"]
-    assert out["steps"][0]["summary"] == "2 tracks with vocals, 120-130 BPM"
+    assert out["steps"][0]["summary"] == "Found 2 songs with vocals, 120-130 BPM"
     assert [action["type"] for action in out["actions"]] == ["bring_in", "propose"]
     brought = out["actions"][0]
     assert brought["group"] == "B" and brought["track_id"] == alpha
@@ -515,12 +521,454 @@ def test_a_half_time_passage_keeps_its_own_speed_and_empty_lanes_take_the_first_
         keep = next(v for v in vars(producer_agent).values()
                     if isinstance(v, type) and hasattr(v, "_keep_tempo_family"))._keep_tempo_family
     project = {"bpm": 137.6, "groups": {"A": {"bpm": 137.6}, "B": {"bpm": 68.8}}}
-    half = {"action": "propose", "song": "B", "stem": "vocals"}
+    half = {"action": "propose", "song": "B", "stem": "vocals", "section": "B:chorus-1"}
     keep(half, project)
     assert half["speed"] == "natural"
-    chosen = {"action": "propose", "song": "B", "speed": "fit"}
+    chosen = {"action": "propose", "song": "B", "section": "B:chorus-1", "speed": "fit"}
     keep(chosen, project)
     assert chosen["speed"] == "fit", "the model's own choice stands"
-    near = {"action": "propose", "song": "B"}
+    near = {"action": "propose", "song": "B", "section": "B:chorus-1"}
     keep(near, {"bpm": 137.6, "groups": {"B": {"bpm": 120.0}}})
     assert "speed" not in near, "a same-family tempo still fits as before"
+
+
+# ---------------------------------------------------------------------------
+# audit regressions (2026-11-29)
+# ---------------------------------------------------------------------------
+
+def _eight_lanes(clips: dict[str, list[dict]] | None = None) -> list[dict]:
+    clips = clips or {}
+    return [
+        {"name": f"{group} {stem}", "clips": list(clips.get(f"{group} {stem}", []))}
+        for group in ("A", "B")
+        for stem in ("Vocals", "Drums", "Bass", "Other")
+    ]
+
+
+def test_a_failing_analysis_never_leaks_a_path_to_the_model(library, monkeypatch):
+    """A UserError from the analyzer may name a managed file; the model may not."""
+    def explode(*args, **kwargs):
+        raise UserError("no audio decoded from /home/x/secret.mp3")
+
+    monkeypatch.setattr(producer_agent.listening, "for_track", explode)
+    alpha = library["ids"]["alpha"]
+    project = {"bpm": 128, "groups": {"B": {"trackId": alpha, "title": "Alpha", "bpm": 128.0}},
+               "lanes": _eight_lanes()}
+    daemon = FakeDaemon(
+        calls(tool("track_sections", track_id=alpha)),
+        says("That recording could not be read."),
+    )
+    out = _run(library, daemon, "what parts does it have", project=project)
+
+    assert len(daemon.requests) == 2, "the request must survive the failure"
+    assert out["steps"][0]["ok"] is False
+    assert "could not be read" in out["steps"][0]["error"]
+    sent = json.dumps(daemon.requests[1])
+    returned = json.dumps(out, ensure_ascii=False)
+    for text in (sent, returned):
+        assert "/home" not in text
+        assert "secret" not in text
+
+
+def test_an_unexpected_tool_failure_is_a_fixed_tool_error(library, monkeypatch):
+    """One crashing tool must not crash the request or echo its exception text."""
+    def explode(*args, **kwargs):
+        raise RuntimeError("/home/x/secret.mp3 could not be opened")
+
+    monkeypatch.setattr(producer_agent.listening, "for_track", explode)
+    alpha = library["ids"]["alpha"]
+    project = {"bpm": 128, "groups": {"B": {"trackId": alpha, "title": "Alpha", "bpm": 128.0}},
+               "lanes": _eight_lanes()}
+    daemon = FakeDaemon(
+        calls(tool("track_sections", track_id=alpha)),
+        says("That recording could not be read."),
+    )
+    out = _run(library, daemon, "what parts does it have", project=project)
+
+    assert len(daemon.requests) == 2
+    assert out["steps"][0]["ok"] is False
+    assert "could not finish inside the Studio" in out["steps"][0]["error"]
+    for text in (json.dumps(daemon.requests[1]), json.dumps(out, ensure_ascii=False)):
+        assert "/home" not in text
+        assert "secret" not in text
+
+
+def test_malformed_tool_arguments_become_tool_errors_not_a_crash(library):
+    """Wrong-typed arguments are a correctable tool error, never a TypeError."""
+    alpha = library["ids"]["alpha"]
+    beta = library["ids"]["beta"]
+    project = {"bpm": 128, "groups": {"A": {"trackId": alpha, "title": "Alpha", "bpm": 128.0}},
+               "lanes": _eight_lanes()}
+    daemon = FakeDaemon(
+        # Optional filters with the wrong type are ignored.
+        calls(
+            tool("search_library", query={"q": 1}, role=["vocals"],
+                 stems=["demucs"], bpm_min=float("inf"), bpm_max=float("nan"),
+                 tempo_family="yes", key=["A minor"], key_match=["exact"],
+                 genre={"genre": "techno"}, limit=[3]),
+            tool("match_tracks", track_id=alpha, role=["vocals"]),
+            tool("compatibility", track_a=["alpha"], track_b=beta),
+            tool("track_sections", track_id=["alpha"]),
+        ),
+        # The model may send arguments that are not a JSON object at all.
+        calls(
+            raw_tool("search_library", "not json"),
+            raw_tool("search_library", '{"role": "vocals"}'),
+            raw_tool("search_library", ["vocals"]),
+        ),
+        calls(
+            tool("propose", action="propose", asks="choose_part", song="A",
+                 stem="vocals", bar=9, speed=["fit"]),
+            tool("bring_in", group="B", track_id=alpha, why="128, same key",
+                 start_sec=[30], seconds={"n": 1}, replace="yes"),
+        ),
+        calls(
+            tool("propose", action="propose", asks=["choose_part", "place_or_move"],
+                 song="A", stem="vocals", bar=9),
+            tool("play"),
+        ),
+        says("Done."),
+    )
+    out = _run(library, daemon, "show me and play", project=project)
+
+    assert [step["ok"] for step in out["steps"]] == [
+        True, True, False, False, False, True, False, False, True, True, True,
+    ], out["steps"]
+    # Optional filters were ignored, not guessed at.
+    assert out["steps"][0]["summary"] == "Found 3 songs in the library"
+    assert "arguments must be an object" in out["steps"][4]["error"]
+    assert "arguments must be an object" in out["steps"][6]["error"]
+    assert "not in this session" in out["steps"][7]["error"]
+    # The ignored start/seconds fall back to the documented defaults.
+    assert out["actions"][0]["start_sec"] == 30.0 and out["actions"][0]["seconds"] == 60
+    assert out["actions"][0]["replace"] is False
+    assert [action["type"] for action in out["actions"]] == [
+        "bring_in", "propose", "transport",
+    ]
+
+
+def test_a_brought_in_group_drops_the_clips_it_replaces_from_the_vocabulary(library):
+    """importGroup deletes the group's clips; an idea may not name a deleted one."""
+    alpha = library["ids"]["alpha"]
+    beta = library["ids"]["beta"]
+    project = {
+        "bpm": 128,
+        "groups": {
+            "A": {"trackId": alpha, "title": "Alpha", "bpm": 128.0},
+            "B": {"trackId": beta, "title": "Beta", "bpm": 124.0},
+        },
+        "lanes": _eight_lanes({
+            "A Vocals": [{"id": "clip-a1", "startBar": 1, "endBar": 5,
+                          "source": "Alpha vocals 0:10.0-0:20.0"}],
+            "B Vocals": [{"id": "clip-b1", "startBar": 1, "endBar": 5,
+                          "source": "Beta vocals 0:30.0-0:40.0"}],
+            "B Drums": [{"id": "clip-b2", "startBar": 1, "endBar": 5,
+                         "source": "Beta drums 0:30.0-0:40.0"}],
+        }),
+    }
+    daemon = FakeDaemon(
+        calls(tool("bring_in", group="B", track_id=alpha, replace=True,
+                   why="128 against 128, same key")),
+        calls(tool("propose", action="adjust", asks=["level"], clip="clip-b1", gain_db=-3)),
+        calls(tool("propose", action="adjust", asks=["level"], clip="clip-a1", gain_db=-3)),
+        says("Replaced B; the A vocal can still be quieter."),
+    )
+    out = _run(library, daemon, "swap B for Alpha, then turn that vocal down", project=project)
+
+    assert out["steps"][0]["ok"] is True
+    assert out["steps"][1]["ok"] is False
+    assert "not in this session" in out["steps"][1]["error"]
+    assert out["steps"][2]["ok"] is True
+    assert [action["type"] for action in out["actions"]] == ["bring_in", "propose"]
+    assert out["actions"][1]["intent"]["clip"] == "clip-a1"
+    assert out["actions"][1]["resolved"] == {}
+
+
+def test_the_speed_safeguard_only_defaults_a_new_passage(library):
+    """A gain, fade, move or trim edit never becomes a speed edit."""
+    keep = producer_agent._Loop._keep_tempo_family
+    project = {
+        "bpm": 137.6,
+        "groups": {"A": {"bpm": 137.6}, "B": {"bpm": 68.8}},
+        "lanes": _eight_lanes({
+            "B Vocals": [{"id": "clip-b9", "startBar": 1, "endBar": 5}],
+        }),
+    }
+    section_only = {"action": "propose", "stem": "vocals", "section": "B:chorus-1"}
+    keep(section_only, project)
+    assert section_only["speed"] == "natural", section_only
+
+    for edit in (
+        {"action": "propose", "clip": "clip-b9", "gain_db": -3},
+        {"action": "propose", "clip": "clip-b9", "gain_change_db": -3},
+        {"action": "propose", "clip": "clip-b9", "fade_in": 2},
+        {"action": "propose", "clip": "clip-b9", "bar": 9},
+        {"action": "propose", "clip": "clip-b9", "length_bars": 4},
+        {"action": "propose", "lane": "B Vocals", "mute": True},
+    ):
+        keep(edit, project)
+        assert "speed" not in edit, edit
+
+    same_family = {"action": "propose", "song": "A", "stem": "vocals"}
+    keep(same_family, project)
+    assert "speed" not in same_family
+
+    # Through the real loop: an adjust of an existing B clip keeps its rate.
+    beta = library["ids"]["beta"]
+    project = {
+        "bpm": 137.6,
+        "groups": {"B": {"trackId": beta, "title": "Beta", "bpm": 68.8}},
+        "lanes": _eight_lanes({
+            "B Vocals": [{"id": "clip-b1", "startBar": 1, "endBar": 5,
+                          "source": "Beta vocals 0:30.0-0:40.0"}],
+        }),
+    }
+    daemon = FakeDaemon(
+        calls(tool("propose", action="adjust", asks=["level"],
+                   clip="clip-b1", gain_db=-3)),
+        says("Turned that vocal down."),
+    )
+    out = _run(library, daemon, "turn that vocal down", project=project)
+    assert out["steps"][0]["ok"] is True, out["steps"]
+    intent = out["actions"][0]["intent"]
+    assert intent["clip"] == "clip-b1" and intent["gain_db"] == -3.0
+    assert "speed" not in intent, intent
+
+
+def test_a_lyric_idea_returns_the_local_transcript_search_but_sends_no_words(library, monkeypatch):
+    """The browser needs `resolved`; a cloud model still gets no transcript."""
+    analysis = {**library["analyses"]["alpha"]}
+    analysis["words"] = [
+        {"w": "running", "start": 24.0, "end": 24.2},
+        {"w": "home", "start": 24.2, "end": 24.4},
+        {"w": "in", "start": 24.4, "end": 24.5},
+        {"w": "the", "start": 24.5, "end": 24.6},
+        {"w": "rain", "start": 24.6, "end": 24.9},
+        {"w": "tonight", "start": 25.0, "end": 25.3},
+    ]
+    analysis["lyrics"] = {"available": True, "note": "test", "instrumental": False}
+    analysis["sections"] = [
+        {**section, "lyrics": {"text": "running home in the rain tonight"}}
+        for section in analysis["sections"]
+    ]
+    monkeypatch.setattr(producer_agent.listening, "for_track", lambda *a, **k: analysis)
+    alpha = library["ids"]["alpha"]
+    daemon = FakeDaemon(
+        calls(tool("bring_in", group="B", track_id=alpha, why="128, same key")),
+        calls(tool("propose", action="propose", asks=["choose_part"], song="B",
+                   stem="vocals", lyric="running home")),
+        says("Let me find where she sings that."),
+    )
+    out = _run(library, daemon, "use the bit where she sings 'running home'",
+               env={"TWOBECOMEONE_PRODUCER_MODEL": "gpt-oss:20b-cloud"})
+
+    proposed = next(action for action in out["actions"] if action["type"] == "propose")
+    resolved = proposed["resolved"]
+    assert resolved["lyricsAvailable"] is True
+    assert resolved["lyricMatches"], resolved
+    assert resolved["lyricMatches"][0]["heard"] == "running home"
+
+    # Words the musician did not quote stay on this machine.
+    for request in daemon.requests[1:]:
+        for message in request["messages"]:
+            if message.get("role") == "tool":
+                assert "rain" not in message["content"]
+                assert "tonight" not in message["content"]
+
+
+
+# ---------------------------------------------------------------------------
+# audit round two (2026-11-30)
+# ---------------------------------------------------------------------------
+
+def test_a_brought_in_group_drops_clips_by_lane_index_and_projects_import_names(library):
+    """The importer deletes lanes 4-7 whatever they are called."""
+    alpha = library["ids"]["alpha"]
+    beta = library["ids"]["beta"]
+    lanes = _eight_lanes({
+        "A Vocals": [{"id": "clip-a1", "startBar": 1, "endBar": 5,
+                      "source": "Alpha vocals 0:10.0-0:20.0"}],
+        "B Vocals": [{"id": "clip-b1", "startBar": 1, "endBar": 5,
+                      "source": "Beta vocals 0:30.0-0:40.0"}],
+    })
+    lanes[4]["name"] = "Lead Vocal"  # a saved B vocal lane, index 4
+    project = {
+        "bpm": 128,
+        "groups": {
+            "A": {"trackId": alpha, "title": "Alpha", "bpm": 128.0},
+            "B": {"trackId": beta, "title": "Beta", "bpm": 124.0},
+        },
+        "lanes": lanes,
+    }
+
+    loop = producer_agent._Loop(
+        service=library["service"], project=project,
+        cfg=producer_brain.config(AGENT_ENV), env=None, opener=None,
+    )
+    loop.brought.append({
+        "type": "bring_in", "group": "B", "track_id": alpha, "title": "Alpha",
+        "bpm": 128.0, "start_sec": 30.0, "seconds": 60, "replace": True, "why": "128, same key",
+    })
+    after = loop.project_after_bring_ins()
+    assert [lane["name"] for lane in after["lanes"][4:]] == [
+        "B Vocals", "B Drums", "B Bass", "B Other",
+    ], after["lanes"]
+    assert after["lanes"][4]["clips"] == []
+    assert after["lanes"][0]["clips"] == lanes[0]["clips"], "A is untouched"
+
+    daemon = FakeDaemon(
+        calls(tool("bring_in", group="B", track_id=alpha, replace=True,
+                   why="128 against 128, same key")),
+        # This clip was on the renamed lane the import just deleted.
+        calls(tool("propose", action="adjust", asks=["level"], clip="clip-b1", gain_db=-3)),
+        # The lane's old saved name is gone; the imported name is the id.
+        calls(tool("propose", action="adjust", asks=["mute_or_solo"],
+                   lane="Lead Vocal", mute=True)),
+        calls(tool("propose", action="adjust", asks=["mute_or_solo"],
+                   lane="B Vocals", mute=True)),
+        says("Replaced B; its vocal lane is muted."),
+    )
+    out = _run(library, daemon, "swap B for Alpha and mute its vocals", project=project)
+
+    assert [step["ok"] for step in out["steps"]] == [True, False, False, True], out["steps"]
+    assert "not in this session" in out["steps"][1]["error"]
+    assert "not in this session" in out["steps"][2]["error"]
+    assert out["actions"][-1]["intent"]["lane"] == "B Vocals"
+    assert out["actions"][-1]["intent"]["mute"] is True
+
+
+def test_resolved_lyrics_are_bound_to_their_song_and_track(library):
+    """A match computed on A must never be consumable as song B's match."""
+    alpha = library["ids"]["alpha"]
+    beta = library["ids"]["beta"]
+
+    def analysis_with(start: float, section_id: str) -> dict:
+        return {
+            "sections": [{"id": section_id, "name": "chorus 1", "startSec": 0.0,
+                          "endSec": 60.0}],
+            "words": [
+                {"w": "running", "start": start, "end": start + 0.2},
+                {"w": "home", "start": start + 0.2, "end": start + 0.4},
+            ],
+            "lyrics": {"available": True},
+        }
+
+    analyses = {"A": analysis_with(10.0, "s2"), "B": analysis_with(40.0, "s2")}
+    project = {
+        "bpm": 128,
+        "groups": {
+            "A": {"trackId": alpha, "title": "Alpha", "bpm": 128.0},
+            "B": {"trackId": beta, "title": "Beta", "bpm": 124.0},
+        },
+        "lanes": _eight_lanes(),
+    }
+    resolved = producer_agent._Loop._resolved_lyrics(
+        {"action": "propose", "song": "B", "stem": "vocals", "lyric": "running home"},
+        analyses, project,
+    )
+    assert resolved["song"] == "B"
+    assert resolved["trackId"] == beta
+    assert resolved["lyricsAvailable"] is True
+    assert resolved["lyricMatches"], resolved
+    assert all(match["sectionId"].startswith("B:") for match in resolved["lyricMatches"])
+    assert resolved["lyricMatches"][0]["startSec"] == 40.0
+
+    # And nothing is returned when that song has no analysis at all.
+    assert producer_agent._Loop._resolved_lyrics(
+        {"action": "propose", "song": "B", "lyric": "running home"}, {"A": analyses["A"]}, project,
+    ) == {}
+
+
+def test_a_refused_idea_is_never_followed_by_play(library):
+    alpha = library["ids"]["alpha"]
+    project = {
+        "bpm": 128,
+        "groups": {"A": {"trackId": alpha, "title": "Alpha", "bpm": 128.0}},
+        "lanes": _eight_lanes({
+            "A Vocals": [{"id": "clip-a1", "startBar": 1, "endBar": 5}],
+        }),
+    }
+    daemon = FakeDaemon(
+        calls(tool("propose", action="adjust", asks=["level"], clip="nope", gain_db=-3)),
+        calls(tool("play")),
+        says("I placed my idea and pressed play."),
+    )
+    out = _run(library, daemon, "turn that vocal down and play", project=project)
+
+    assert out["steps"][0]["ok"] is False
+    assert "not in this session" in out["steps"][0]["error"]
+    assert out["steps"][1]["ok"] is False
+    assert out["steps"][1]["summary"] == "Play skipped: the idea was refused"
+    assert out["actions"] == [], "a refused idea is never followed by a transport"
+    assert out["notes"] == [
+        "the idea was refused: these values are not in this session: clip. "
+        "Use ids that the SESSION or track_sections gave you."
+    ], out["notes"]
+    assert [entry["tool"] for entry in out["refused"]] == ["propose", "play"]
+    assert all(entry["error"] for entry in out["refused"])
+
+
+def test_a_refusal_the_model_recovered_from_is_not_reported_as_a_failure(library):
+    alpha = library["ids"]["alpha"]
+    project = {
+        "bpm": 128,
+        "groups": {"A": {"trackId": alpha, "title": "Alpha", "bpm": 128.0}},
+        "lanes": _eight_lanes({
+            "A Vocals": [{"id": "clip-a1", "startBar": 1, "endBar": 5}],
+        }),
+    }
+    daemon = FakeDaemon(
+        calls(tool("propose", action="adjust", asks=["level"], clip="nope", gain_db=-3)),
+        calls(tool("propose", action="adjust", asks=["level"], clip="clip-a1", gain_db=-3)),
+        calls(tool("play")),
+        says("I turned the vocal down and pressed play."),
+    )
+    out = _run(library, daemon, "turn that vocal down and play", project=project)
+
+    assert out["steps"][0]["ok"] is False, "the first try stays visible in What I checked"
+    assert [a["type"] for a in out["actions"]] == ["propose", "transport"]
+    assert out["refused"] == [], "a corrected idea is not a failure"
+    assert out["notes"] == []
+
+
+def test_a_clean_turn_has_empty_notes_and_refusals(library):
+    alpha = library["ids"]["alpha"]
+    daemon = FakeDaemon(
+        calls(tool("play")),
+        says("Playing."),
+    )
+    out = _run(library, daemon, "play", project={
+        "bpm": 128,
+        "groups": {"A": {"trackId": alpha, "title": "Alpha", "bpm": 128.0}},
+        "lanes": _eight_lanes(),
+    })
+    assert out["actions"] == [{"type": "transport", "op": "play"}]
+    assert out["notes"] == []
+    assert out["refused"] == []
+
+
+def test_explicit_non_object_arguments_are_refused_but_omitted_ones_are_not(library):
+    """`arguments: null`, a list or a scalar is not "no arguments"."""
+    daemon = FakeDaemon(
+        calls(
+            raw_tool("play", None),
+            raw_tool("stop", [1]),
+            raw_tool("search_library", 3),
+            raw_tool("search_library", "[1, 2]"),
+        ),
+        calls({"function": {"name": "play"}}),  # no arguments key at all
+        calls(raw_tool("stop", {})),             # an explicit empty object
+        says("Playing."),
+    )
+    out = _run(library, daemon, "play")
+
+    assert [step["ok"] for step in out["steps"]] == [
+        False, False, False, False, True, False,
+    ], out["steps"]
+    for step in out["steps"][:4]:
+        assert step["error"] == "arguments must be an object", step
+    assert out["steps"][4]["summary"] == "play after the changes"
+    assert "at most one play or stop" in out["steps"][5]["error"]
+    assert out["actions"] == [{"type": "transport", "op": "play"}]
+    # Read tools are not action tools, so only the transport refusals show here.
+    assert [entry["tool"] for entry in out["refused"]] == ["play", "stop", "stop"]
