@@ -35,11 +35,14 @@ Synthetic songs prove clip identity, timing, levels, and handoffs. They do not p
 - Export is 48 kHz, stereo, 24-bit, arrangement length plus the journey's tail.
 - On `cbe6984`, the Maestro journey measured peak −0.30 dBFS and 0 samples at or above 0.999. The Full House journey measured about −1.49 dBFS, under the −0.3 dBFS ceiling. Re-measure after any render change. Those numbers are evidence for that commit, not a permanent certificate.
 - The latest autonomous arrangement still needs the PM listening steps in `docs/the-maestro.md`. A green journey is not that acceptance.
+- A measured candidate (the unmerged First Hearing take) is measurement, not listening; it can rank fewer problems, never better music.
 - Analysis and deterministic planning are not hearing. A model call, when one runs, reads text. No audio is sent to it.
 - Live versus export on that Maestro run: 50 ms envelope correlation 0.963 at 115 ms lag, median level difference −0.12 dB.
 - One skipped frontend test, the saved bounce artifact, is skipped when `artifacts/living-daylights-bounce.wav` is absent. Do not add that wav to git.
 
 ## Procedure
+
+For First Hearing, use the [concurrency review and replay cases](../../docs/first-hearing-codex-review.md) to hold resume, Save and Open at the production boundary and check the resulting engine calls and evidence identity.
 
 1. Write the assertion against the broken behaviour and run it. Keep the failure output.
 2. Make the smallest code change that turns that assertion green.

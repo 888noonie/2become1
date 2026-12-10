@@ -142,4 +142,17 @@ Still true after the repair: a command that names a clip may replace it. A new T
 
 ## What not to do
 
-Do not invent a governance layer or a new project type. Do not treat a remembered spec as safe for fields the command still names. Do not leave the input disabled after control returns. Do not claim the Producer heard its candidates. Measuring candidates before commit is the next bottleneck recorded in `docs/the-maestro.md`.
+Do not invent a governance layer or a new project type. Do not treat a remembered spec as safe for fields the command still names. Do not leave the input disabled after control returns. Do not claim the Producer heard its candidates. Measuring candidates before commit is the next bottleneck recorded in `docs/the-maestro.md`; the section below records the unmerged attempt.
+
+## Measured takes (unmerged: `claude/first-hearing`)
+
+Not on `main`. Branch `claude/first-hearing`, checkpoint `dbc92e2`, independently accepted for its scope (stale-request authority for Play and audition completion). PM listening acceptance is outstanding; it is not merged or released. Read `docs/first-hearing.md` on that branch before reusing any of this.
+
+- Build the candidate on a scratch `EditEngine` from `session.edit.snapshot()`; the live project changes only through one validated batch.
+- Render the window through the export path (`compileRenderPlan` + `renderOffline`), never a second engine. Excerpt and export agree to about −120 dBFS, not bit-identically.
+- Measures are numbers, not listening, and the reply says so: drum continuity on one-beat smoothed energy, silence against an absolute floor and the excerpt's own level, vocal overlap, peak and clipping, level across the handoff, entrance timing with exact sample coverage.
+- A plan that declares a break reports its gap as chosen; the same gap elsewhere is a fault.
+- Comparison counts problems: the alternative (a drum crossfade) wins only with fewer problems and nothing worse; a tie keeps the requested take.
+- Every await can be overtaken by Take over, Stop, You play, Open, New, a same-recording reload or a hand edit. Capture identity at request time (turn and epoch, load snapshot, import generation, project generation, transport token, per-Play ticket) and re-check after every await and immediately before the write or Play. Guard the shared paths, not each caller.
+- Evidence is `pending` until the terminal reply and carries its request id and project generation; a cancelled take never counts.
+- Open: 15–30 s per measured take (render starts at frame 0), one repair type only, Jam and typed refinements unmeasured.
