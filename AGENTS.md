@@ -17,6 +17,8 @@ npm test
 The Studio listens on `127.0.0.1:8765` and stores media in
 `~/.local/share/2become1`. Do not bind `0.0.0.0` without `--allow-network`.
 A sync that omits `--extra demucs` uninstalls the local Demucs extra.
+For engineering work in a worktree, the lighter environment without Demucs
+and its recovery steps are in `docs/environments.md`.
 
 Verify UI against a second loopback port and a temporary `--data-dir`. Leave
 the process already bound to port 8765 running. The frontend is vanilla JS in
