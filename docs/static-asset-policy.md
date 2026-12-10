@@ -69,6 +69,7 @@ report.
 | --- | --- | --- | --- |
 | 2026-11-17 | `763e1d9` | 650,905 | preserved baseline; 905 B over the retired cap |
 | 2026-11-17 | `c88d64e` (`feature/stem-desk`) | 678,605 | +27,700 B (+4.26%) for the four-lane Stem Performance Desk |
+| 2026-12-10 | `integration/golden-ear-act1` over `0a79a04` | 1,890,593 (111 files) | +76,229 B (+4.20%, 2 new files) against main's 1,814,364 (109 files). Over the 50,000-byte trigger; investigated: the growth is First Hearing's measured take (`js/arrangement/audition.js`), First Encore's Compare-by-ear strip (`js/components/take-compare.js`) and their wiring in `arrangement-producer.js` (now 183,550 B, the largest file). Covered by the First Hearing Chromium journey (28/28) and `npm test` (1,367 pass). Nothing minified or removed. |
 
 The Stem Desk is eligible for reconsideration under this policy: its growth is
 measured, explained, and covered by the desktop and mobile journeys. On the
