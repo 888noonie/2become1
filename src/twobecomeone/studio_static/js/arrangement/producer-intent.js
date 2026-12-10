@@ -770,14 +770,26 @@ export function buildIdea(state, spec, { analyses = {}, groups = {}, records = {
   }
   spec.trimmedIds = [];
   const resumed = [];
+  // A bed clip the musician kept or changed is theirs: no trim touches it.
+  const ownBeds = new Set(spec.protect ?? []);
+  const spared = new Set();
   for (const trim of spec.trims ?? []) {
     const lane = laneIndex(trim.song, trim.stem);
     const endBeat = trim.atVocalEnd && vocalEnd != null ? vocalEnd
       : trim.atVocalStart && vocalStart != null ? vocalStart : trim.endBeat;
     // Every piece of the bed on that lane, so a split bed is trimmed as one.
+    // A measured repair may ask the outgoing bed to run on past the handoff
+    // and fade under the incoming part (a crossfade), never past its own end.
+    const overlap = NUMBER(trim.overlapBeats) && trim.overlapBeats > 0 ? trim.overlapBeats : 0;
     for (const clip of state.clips.filter((item) => item.trackIndex === lane && !String(item.id).startsWith('idea-'))) {
       if (clip.timelineStartBeat + clip.durationBeats <= endBeat + 0.05) continue;
-      const duration = rt(endBeat - clip.timelineStartBeat);
+      if (ownBeds.has(clip.id)) {
+        if (!spared.has(clip.id)) notes.push(`your ${state.tracks[lane].name} clip stays as you set it`);
+        spared.add(clip.id);
+        continue;
+      }
+      const until = Math.min(endBeat + overlap, clip.timelineStartBeat + clip.durationBeats);
+      const duration = rt(until - clip.timelineStartBeat);
       if (clip.timelineStartBeat >= endBeat - 1e-9 || !(duration >= MIN_CLIP_DURATION_BEATS)) {
         // Never deleted. A vocal piece that would sing during the new vocal
         // comes back where the new vocal ends; one wholly inside it is named.
@@ -792,7 +804,8 @@ export function buildIdea(state, spec, { analyses = {}, groups = {}, records = {
         }
         continue;
       }
-      spec.clips = { ...(spec.clips ?? {}), [clip.id]: { ...(spec.clips?.[clip.id] ?? {}), durationBeats: duration, fadeOut: duration >= 4 ? 2 : 0 } };
+      const fadeOut = overlap ? Math.min(rt(until - endBeat), duration) : duration >= 4 ? 2 : 0;
+      spec.clips = { ...(spec.clips ?? {}), [clip.id]: { ...(spec.clips?.[clip.id] ?? {}), durationBeats: duration, fadeOut } };
       spec.trimmedIds.push(clip.id);
     }
   }

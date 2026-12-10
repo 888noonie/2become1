@@ -107,6 +107,18 @@ export class DawSession {
     this.edit = new EditEngine();
     this.#watch(this.edit);
     this.buffers = {}; // ONE object for the whole session: the engine reads it live
+    // Counts project changes (Open, New) from the moment they BEGIN, before
+    // the edit engine is swapped, so a take measured or loaded across one is
+    // retired and a decode that started before one is not cached after it.
+    this.transitions = 0;
+    // How many Open/New calls are still in flight. While one is, the old
+    // project must not be written or played by anything automatic.
+    this.pendingTransitions = 0;
+    // Bumped on every successful bring-in of a group, including a reload of
+    // the same recording at another section, so an in-flight take can tell.
+    this.importGeneration = { A: 0, B: 0 };
+    // Aborted when Open or New begins, so a passage fetch for the old project stops.
+    this._sourceAbort = new AbortController();
     this.decodedBytes = 0;
     this.ctx = null;
     this.monitor = null;
@@ -124,6 +136,12 @@ export class DawSession {
     this._sync = Promise.resolve();
     this._disposed = false;
     this._playTicket = 0;
+    // Ownership of the transport (OPERATION IGNITION / BLOCKER 1). Each play
+    // mints a transport-operation id; only the operation that started the
+    // CURRENT playback may stop it. stop() retires that ownership, so a retired
+    // Producer callback can never stop a newer operation's Play.
+    this._transportOp = 0;
+    this._transportOwner = 0;
   }
 
   // ---------------------------------------------------------------- reading
@@ -459,6 +477,7 @@ export class DawSession {
   async #decode(url, limits, signal, token, { alive = null, stage = null } = {}) {
     if (this.buffers[url]) return this.buffers[url];
     if (stage?.has(url)) return stage.get(url);
+    const startedIn = this.transitions;
     const res = await this.deps.fetchImpl(url, { signal });
     if (!res.ok) throw new Error(`${url} answered ${res.status}`);
     const bytes = await res.arrayBuffer();
@@ -468,6 +487,10 @@ export class DawSession {
     const retired = () => (token && !this.current(token)) || (alive && !alive()) || this._disposed;
     const gone = () => ({ channels: [], durationSec: audio.length / SAMPLE_RATE, bytes: 0, retired: true });
     if (retired()) return gone(); // a retired operation holds nothing: no cache entry, no bytes charged
+    // A load cancelled while it decoded (Take over, You play), or one that an
+    // Open/New overtook, leaves nothing behind: no cached buffer, no bytes, no peaks.
+    if (signal?.aborted) throw new DOMException('the load was cancelled', 'AbortError');
+    if (this.transitions !== startedIn) throw new Error('the arrangement changed while this loaded');
     if (this.buffers[url]) return this.buffers[url]; // another decode of this URL settled first
     if (stage?.has(url)) return stage.get(url);
     if (audio.sampleRate !== SAMPLE_RATE) throw new Error(`decoded at ${audio.sampleRate} Hz, expected ${SAMPLE_RATE}`);
@@ -610,6 +633,7 @@ export class DawSession {
     }
     if (outcome.ok) {
       outcome.token = this.reclaim(token); // after our OWN commit
+      this.importGeneration[group] = (this.importGeneration[group] ?? 0) + 1;
       const tempoNote = commands[0]?.name === 'setMasterBpm'
         ? ` Project tempo set to ${commands[0].args.masterBpm} BPM from ${source.title}'s analysis.`
         : '';
@@ -623,7 +647,10 @@ export class DawSession {
    * per-stem and total budgets, before any edit refers to it. Makes no sound.
    */
   async loadSource(url, { signal, token, alive, stage = null } = {}) {
-    return this.#decode(url, this.#sourceLimits(), signal, token ?? this.claim([]), { alive, stage });
+    // The caller's cancel, or Open/New beginning, stops the fetch.
+    const project = this._sourceAbort.signal;
+    const both = !signal ? project : typeof AbortSignal.any === 'function' ? AbortSignal.any([signal, project]) : signal;
+    return this.#decode(url, this.#sourceLimits(), both, token ?? this.claim([]), { alive, stage });
   }
 
   #sourceLimits() {
@@ -724,36 +751,52 @@ export class DawSession {
   }
 
   /**
-   * @param {{token?: object, alive?: () => boolean}} [guard] the caller's
-   *   ownership and its own liveness (a turn id + project epoch). The project
-   *   and every claimed bank must still be current at each await, and `alive`
-   *   must still say yes immediately before the engine actually starts: a
-   *   Play asked for by a retired turn starts nothing.
+   * @param {{token?: object, alive?: () => boolean, transport?: number}} [guard]
+   *   `token` is the caller's ownership claim (project and claimed banks),
+   *   `alive` its own liveness (a turn id + project epoch, or a measured
+   *   take's request authority), and `transport` an operation id reserved with
+   *   `transportToken()` so the caller can later stop ONLY its own playback
+   *   (`stopOwned`). All are re-checked at each await and immediately before
+   *   the engine starts: a Play asked for by a retired request starts nothing.
    */
-  async play({ token, alive } = {}) {
+  async play({ token, alive, transport } = {}) {
     // The caller's FULL ownership (project and every claimed bank), not just
     // the project: an edit to a claimed bank while Play waited retires it.
-    // `alive` carries the turn's own retirement (Stop, a newer Send).
-    const mine = () => (!token || this.owns(token)) && (typeof alive !== 'function' || alive());
+    const mine = () => (!token || this.owns(token)) && (typeof alive !== 'function' || alive() !== false);
     if (!mine()) return false;
     if (!this.edit.state.clips.length) {
       this.say('notice', 'NOTHING_TO_PLAY', 'bring stems onto the lanes first');
       return false;
     }
     if (this.isPlaying()) return true;
-    const ticket = this._playTicket;
+    // REPAIR 003 / BLOCKER 1: EVERY genuinely new Play request claims a fresh
+    // authority generation by bumping _playTicket here (not only in stop()). A
+    // newer Play or a Stop supersedes every older request, so a deferred Play
+    // whose AudioContext.resume completes late loses authority before it can
+    // reach engine.play(). `alive` lets a caller (the Producer) withdraw its
+    // own request when its take is retired. Both are re-checked at each async
+    // boundary and immediately before deferred playback begins.
+    const authority = ++this._playTicket;
+    // The old owner's cleanup must also leave a newer, still-pending Play alone.
+    this._transportOwner = 0;
+    // Identify the transport operation entitled to own the playback this play
+    // starts. A caller may reserve a token beforehand so it can later stop ONLY
+    // its own transport; otherwise a fresh operation id is minted here.
+    const op = transport ?? ++this._transportOp;
+    const live = () => this._playTicket === authority && mine();
     try {
       const engine = await this.#ensureEngine();
-      if (!engine || ticket !== this._playTicket || !mine()) return false;
+      if (!engine || !live()) return false;
       // The installed plan must be the open project's: never start another's.
       if (this.engine !== engine || (this._engineEdit && this._engineEdit !== this.edit)) return false;
       await this._sync;
-      if (ticket !== this._playTicket || !mine()) return false;
+      if (!live()) return false;
       if (this.ctx.state !== 'running') await this.ctx.resume();
-      if (ticket !== this._playTicket || !mine()) return false;
+      if (!live()) return false; // request identity re-checked immediately before deferred playback begins
+      this._transportOwner = op;
       engine.play(this.cueFrame);
       this.#emit('transport');
-      return ACTIVE.has(engine.state().phase);
+      return live() && ACTIVE.has(engine.state().phase);
     } catch (err) {
       if (!mine()) return false; // a retired operation reports nothing
       this.say('error', 'PLAY_FAILED', errorText(err));
@@ -762,9 +805,26 @@ export class DawSession {
     }
   }
 
+  /** Mint a transport-operation token before a play that may later be stopped. */
+  transportToken() { return ++this._transportOp; }
+
+  /**
+   * Stop only the playback owned by `token`. This is the SECOND request-
+   * identity check (BLOCKER 1): a newer Play, a Stop, a takeover, or a
+   * withdrawn/retired request has already changed _transportOwner, so the
+   * retired operation's cleanup becomes a no-op instead of stopping the newer
+   * transport. Returns whether a stop was actually performed.
+   */
+  stopOwned(token) {
+    if (!token || token !== this._transportOwner) return false;
+    this.stop();
+    return true;
+  }
+
   /** Stop fades out and returns to the cue (where Play last started). */
   stop() {
     this._playTicket += 1;
+    this._transportOwner = 0;
     const e = this.engine;
     if (e && ACTIVE.has(e.state().phase)) e.stop();
     this.#emit('transport');
@@ -859,6 +919,13 @@ export class DawSession {
     const rand = this.deps.randomId ?? (() => Math.random().toString(36).slice(2, 8));
     const live = () => typeof alive !== 'function' || alive();
     const retired = () => Object.assign(new Error('you had moved on to a newer request'), { code: 'RETIRED_TURN' });
+    // FIRST HEARING BLOCKER 2: explicit initiating-project identity and
+    // operation generation. A save (including the save inside Export) may
+    // update active project metadata ONLY while the exact project it began for
+    // is still the active one and no Open/New has started. Checked when the
+    // response arrives, not inferred from callback completion order.
+    const initiatingEdit = this.edit;
+    const generation = this.transitions;
     let id;
     if (overwriteId) id = overwriteId;
     else if (newId) {
@@ -879,6 +946,12 @@ export class DawSession {
       const body = await res.json().catch(() => null);
       throw new Error(body?.error?.message || `save answered ${res.status}`);
     }
+    if (this.edit !== initiatingEdit || this.transitions !== generation) {
+      // A newer project owns this session. The stale response must not change
+      // its id, source bindings, arrangement, undo history or Save target;
+      // the export that depended on it fails clearly.
+      throw new Error('this save belongs to an arrangement that is no longer open');
+    }
     this.projectId = id;
     this.projectName = label;
     this.savedRevision = revision;
@@ -891,6 +964,22 @@ export class DawSession {
   async open(id) {
     this.generation += 1; // synchronously, before any await: every claim made so far is retired
     const token = this.claim([]);
+    this.#beginTransition();
+    try {
+      return await this.#openNow(id, token);
+    } finally {
+      this.pendingTransitions -= 1;
+    }
+  }
+
+  #beginTransition() {
+    this.transitions += 1;
+    this.pendingTransitions += 1;
+    this._sourceAbort.abort();
+    this._sourceAbort = new AbortController();
+  }
+
+  async #openNow(id, token) {
     const res = await this.deps.fetchImpl(`/api/arrangements/${encodeURIComponent(id)}`);
     if (!res.ok) throw new Error(`opening answered ${res.status}`);
     const envelope = await res.json();
@@ -927,6 +1016,15 @@ export class DawSession {
   async newProject() {
     this.generation += 1; // synchronously, before any await
     const token = this.claim([]);
+    this.#beginTransition();
+    try {
+      await this.#newNow(token);
+    } finally {
+      this.pendingTransitions -= 1;
+    }
+  }
+
+  async #newNow(token) {
     await this.#retireEngine();
     if (!this.current(token)) return;
     this.edit.onStateChange = null;
@@ -955,8 +1053,11 @@ export class DawSession {
     if (this.edit.state.clips.length > EXPORT_CLIP_LIMIT) {
       throw new Error(`the offline bounce renders at most ${EXPORT_CLIP_LIMIT} clips at once; this arrangement has ${this.edit.state.clips.length}`);
     }
-    const saved = await this.save();
+    // One state for both: save() serialises the project synchronously before
+    // its first await, so this snapshot is exactly what is saved. An edit made
+    // while the save is in flight is not bounced into a file named for it.
     const state = this.edit.snapshot();
+    const saved = await this.save();
     const tailFrames = Math.round(EXPORT_TAIL_SEC * SAMPLE_RATE);
     const plan = compileRenderPlan(state, { tailFrames });
     const { audioBuffer, limiterStats } = await this.deps.renderOffline(plan, this.buffers, {
@@ -994,6 +1095,35 @@ export class DawSession {
     this.say('notice', 'EXPORTED', `Exported “${saved.name}”: ${report.durationSec.toFixed(2)} s, ${report.channels} channels, ${SAMPLE_RATE} Hz, 24-bit, peak ${report.peakDbfs.toFixed(2)} dBFS.`);
     this.#emit('exported');
     return { wav, report, fileName: `${slug(saved.name)}.wav` };
+  }
+
+  /**
+   * OPERATION FIRST HEARING: bounce a CANDIDATE ProjectState (never this
+   * session's own state object, and nothing is written to it) through the
+   * export path — the same compileRenderPlan, renderOffline, Signalsmith and
+   * limiter — up to `endBeat`. Rendering always starts at arrangement frame 0
+   * and only the end is cut, so the excerpt agrees with the export over that
+   * span within render tolerance (the offline render is not bit-exact run to
+   * run; docs/first-hearing.md has the measured figure). `tracks` (lane indices) renders one lane group through the
+   * same chain, for measuring drums or vocals on their own.
+   */
+  async renderExcerpt(state, { endBeat, tracks = null } = {}) {
+    if (state === this.edit.state) throw new Error('render a candidate copy, not the live project');
+    if (!state.clips.length) throw new Error('there is nothing on the lanes to measure');
+    if (state.clips.length > EXPORT_CLIP_LIMIT) {
+      throw new Error(`the offline bounce renders at most ${EXPORT_CLIP_LIMIT} clips at once; this candidate has ${state.clips.length}`);
+    }
+    const plan = compileRenderPlan(state);
+    const bpm = state.transport.masterBpm;
+    const endFrame = Math.max(1, Math.round(endBeat * (60 / bpm) * plan.sampleRate));
+    plan.output = { ...plan.output, totalFrames: endFrame };
+    const keep = tracks ? new Set(tracks) : null;
+    const { audioBuffer, wallMs } = await this.deps.renderOffline(plan, this.buffers, {
+      ...this.deps.modules,
+      StretchFactory: this.deps.StretchFactory,
+      clipFilter: keep ? (clip) => keep.has(clip.trackIndex) : null,
+    });
+    return { l: audioBuffer.getChannelData(0), r: audioBuffer.getChannelData(1), sampleRate: plan.sampleRate, wallMs };
   }
 
   async dispose() {

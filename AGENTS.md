@@ -456,6 +456,34 @@ Contract, review record and known limits: `docs/selector-phase-1-5-contract.md`.
 - `js/arrangement/actions.json` is the one list of Producer controls. Tiers: free (one undo step), idea (propose, then Hear it / Keep), confirm (a two-button card), owner (the musician's own button, never pressed by the Producer). Every control runs the same `DawSession.apply` path as the musician's button.
 - The tool-using agent turn never sees heard words, and Producer replies are never sent to a cloud model.
 
+### The Producer measures its take (OPERATION FIRST HEARING)
+
+Evidence, measures and limits: `docs/first-hearing.md`.
+
+- Before `commitArrangement` writes a take, `auditionTake` builds the state
+  the write would produce on a scratch `EditEngine` from a snapshot, bounces
+  it with `DawSession.renderExcerpt` (the export's `compileRenderPlan` +
+  `renderOffline`, from frame 0, cut at the window end, optionally one lane
+  group) and measures it with `js/arrangement/audition.js`. It never renders
+  `session.edit.state` and writes nothing while measuring.
+- A drum dropout or level jump at the handoff triggers ONE alternative, the
+  drum crossfade (`trim.overlapBeats`). Fewer measured problems wins; a tie
+  keeps the take that was asked for. A plan's declared break (`drumBreak`)
+  is reported as chosen, not as a fault.
+- The audition opens `conv.loadBase` and `realise` inherits it with the
+  request's project and song stamps (`guard.inheritLoad`, `guard.engine`,
+  `guard.bank`). Every load and render re-checks turn, epoch, Take over, a
+  new arrangement and replaced songs. Lanes changed during the measurement:
+  the measurement is set aside and the reply says so.
+- Open and New count as a project change from the moment they begin
+  (`DawSession.transitions`, `pendingTransitions`). No Producer write or Play
+  happens while one is pending. A bed clip the musician changed after the
+  Producer wrote it is theirs for the project (`conv.handBeds`), and no later
+  take trims it. The measurement is published only after the write it
+  describes has landed.
+- The reply gives the numbers and says they are measurement, not listening.
+  Never say the Producer heard, liked or judged the music.
+
 ## Static assets
 
 - There is no byte ceiling. Record the total uncompressed bytes under

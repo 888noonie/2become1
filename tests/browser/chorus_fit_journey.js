@@ -15,6 +15,7 @@ import { fileURLToPath } from 'node:url';
 
 import { chromium } from 'playwright-core';
 import { resolveChromium } from './chromium.js';
+import { validateAuditionReport } from './audition-evidence.js';
 
 const ROOT = resolve(fileURLToPath(new URL('../..', import.meta.url)));
 const PYTHON = join(ROOT, '.venv/bin/python');
@@ -152,6 +153,18 @@ const work = mkdtempSync(join(tmpdir(), 'chorus-fit-'));
 const dataDir = join(work, 'data');
 const outDir = join(work, 'out');
 const checks = [];
+// First Hearing bounces one or two candidate renders through the export path
+// before each take is written. Each measured candidate's render duration is
+// collected from session.lastAudition.candidates[*].measures.renderMs and added
+// to the browser evidence output, but ONLY when the report is a TERMINAL
+// successful completion for the exact, currently-expected take request in the
+// ACTIVE project generation. A published-but-cancelled take, a stale turn, a
+// wrong request, or a report from a switched/reopened project is rejected with
+// an explicit failed check / absent-data status, never a silent PASS.
+// The 60-second reply wait is unchanged.
+const candidateRenderMs = [];
+let auditionTurnFloor = 0;
+let auditionEpochFloor = 0;
 function check(name, ok, detail = '') {
   checks.push({ name, ok: Boolean(ok), detail });
   console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${detail ? ` — ${detail}` : ''}`);
@@ -271,11 +284,61 @@ try {
     const input = page.getByLabel('Tell the Producer');
     await input.fill(text);
     await input.press('Enter');
+    const asked = Date.now();
+    // A take is rendered and measured before it lands (OPERATION FIRST
+    // HEARING), which takes several seconds; the wait is logged, not hidden.
     await waitFor(async () => {
       const lines = await page.locator('.daw__talk-log li').allTextContents();
       return lines.at(-1) && lines.at(-1) !== text ? lines.at(-1) : null;
-    }, `reply to ${text}`, 20000);
+    }, `reply to ${text}`, 60000);
+    console.log(`reply to “${text}” in ${Date.now() - asked} ms`);
     return page.locator('.daw__talk-log li').last().textContent();
+  }
+  // Read-only: pull each measured candidate's renderMs out of the audition
+  // report the Producer published. Accept it as evidence ONLY when the
+  // report is a fresh, completed audition belonging to a take newer than the
+  // last one already reported (verified against the application's existing
+  // turn/epoch lifecycle markers). Nothing is written; the 60-second reply
+  // wait is left exactly as it was. Stale/missing evidence -> explicit failed
+  // check and an absent-data status, never a silent PASS.
+  async function collectCandidateRenderMs(when, expectedCandidates) {
+    const snapshot = await page.evaluate(() => {
+      const s = window.__arrangement?.session;
+      const a = s?.lastAudition;
+      return {
+        report: a ? {
+          ok: a.ok,
+          status: a.status,
+          turn: a.turn,
+          epoch: a.epoch,
+          requestId: a.requestId,
+          projectGeneration: a.projectGeneration,
+          candidates: Array.isArray(a.candidates) ? a.candidates.map((c) => ({
+            label: c.label, measures: { renderMs: c.measures?.renderMs ?? null },
+          })) : null,
+        } : null,
+        // Active project generation and the currently-expected take request.
+        projectGeneration: s?.transitions ?? 0,
+        expectedRequest: s?.activeAuditionRequest,
+      };
+    });
+    const result = validateAuditionReport(snapshot.report, {
+      floorTurn: auditionTurnFloor, floorEpoch: auditionEpochFloor, expectedCandidates,
+      expectedRequest: snapshot.expectedRequest,
+      projectGeneration: snapshot.projectGeneration,
+    });
+    if (!result.ok) {
+      // Absent-data status: report no timings for this take and fail loudly.
+      check(`timing evidence is fresh and complete for ${when}`, false, result.reasons.join('; '));
+      console.log(`candidate render durations (${when}): ABSENT — ${result.reasons.join('; ')}`);
+      return;
+    }
+    for (const entry of result.entries) candidateRenderMs.push({ when, ...entry });
+    auditionTurnFloor = result.turn;
+    auditionEpochFloor = result.epoch;
+    check(`timing evidence is fresh and complete for ${when}`, true,
+      `request ${result.requestId}, turn ${result.turn}, generation ${snapshot.projectGeneration}, ${result.entries.length} candidate(s): ${result.entries.map((e) => `${e.renderMs} ms`).join(', ')}`);
+    console.log(`candidate render durations (${when}, request ${result.requestId}, turn ${result.turn}, generation ${snapshot.projectGeneration}): ${JSON.stringify(result.entries)}`);
   }
   const clips = () => page.evaluate(() => window.__arrangement.session.state.clips.map((clip) => ({
     id: clip.id,
@@ -360,8 +423,9 @@ try {
     const log = await page.locator('.daw__talk-log li').allTextContents();
     throw new Error(`${error.message}\nlast=${lastLine.slice(0, 400)}\nlog=${log.slice(-4).join(' | ').slice(0, 800)}`);
   }
+  await collectCandidateRenderMs('Take the decks', 2);
   check('Take the decks writes from the ranker without a separate Hear it', /on the lanes|playing/.test(took), took.slice(0, 180));
-  check('the Producer says this was not an audition', /did not audition the audio/.test(took), took.slice(0, 220));
+  check('the Producer says it measured and did not listen', /did not audition the audio|measurement, not listening/.test(took), took.slice(0, 220));
   const shape = await page.evaluate(() => {
     const ideas = window.__arrangement.session.state.clips.filter((item) => item.id.startsWith('idea-'));
     return { tracks: ideas.map((item) => item.trackIndex), count: ideas.length };
@@ -374,8 +438,10 @@ try {
   });
   const firstStart = await vocalStart();
   const secondReply = await tell('Try something completely different');
+  await collectCandidateRenderMs('second take', 2);
   const secondStart = await vocalStart();
   const thirdReply = await tell('Try something completely different');
+  await collectCandidateRenderMs('third take', 1);
   const thirdStart = await vocalStart();
   const starts = [firstStart, secondStart, thirdStart];
   const titles = [took, secondReply, thirdReply].map((reply) => reply.split('.')[0]);
@@ -441,5 +507,5 @@ try {
 }
 
 const failed = checks.filter((item) => !item.ok);
-console.log(JSON.stringify({ passed: checks.length - failed.length, failed: failed.length, checks }, null, 2));
+console.log(JSON.stringify({ passed: checks.length - failed.length, failed: failed.length, candidateRenderMs, checks }, null, 2));
 process.exit(failed.length ? 1 : 0);

@@ -496,3 +496,19 @@
 .daw__place .daw__import-row input { width: 5em; }
 .daw__place-what { margin: var(--space-1) 0 0; }
 .daw__ins-stem { color: var(--color-text); }
+
+/* OPERATION FIRST ENCORE: Compare by ear (A/B of the two measured takes). */
+.daw__compare { margin-top: var(--space-2); padding: var(--space-2); border: 1px solid var(--color-border); border-radius: 8px; background: var(--color-well); display: grid; gap: var(--space-2); }
+.daw__compare[hidden] { display: none; }
+.daw__compare-title { margin: 0; font-size: var(--text-sm); letter-spacing: 0.04em; text-transform: uppercase; color: var(--color-ghost); }
+.daw__compare-sub, .daw__compare-result { margin: 0; font-size: var(--text-sm); color: var(--color-muted); }
+.daw__compare-result:empty { display: none; }
+.daw__compare-result { color: var(--color-text); }
+.daw__compare-row { align-items: center; flex-wrap: wrap; }
+.daw__compare-takes { display: flex; gap: var(--space-1); flex-wrap: wrap; }
+.daw__compare-take.is-on { outline: 2px solid var(--color-lead); outline-offset: 1px; background: var(--color-anchor-bg); }
+.daw__compare-bar { position: relative; height: 6px; border-radius: 3px; background: var(--color-surface-raised); overflow: hidden; }
+.daw__compare-fill { position: absolute; inset: 0 auto 0 0; width: 0; background: var(--color-lead); opacity: 0.7; }
+.daw__compare-mark { position: absolute; top: -2px; bottom: -2px; width: 2px; background: var(--color-anchor); }
+.daw__compare-blind-label { display: inline-flex; gap: 6px; align-items: center; min-height: 44px; font-size: var(--text-sm); }
+.daw__compare-notes { margin: 0; padding-left: 18px; font-size: var(--text-sm); color: var(--color-muted); display: grid; gap: 2px; }
