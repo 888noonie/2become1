@@ -1,0 +1,113 @@
+{
+  "version": "abracadabra-0/v1",
+  "notes": [
+    "Shared wire shapes for Abracadabra-0. pytest asserts the server emits exactly these shapes; node --test asserts the browser accepts exactly these and rejects any object with an unknown field whole.",
+    "Ids below are placeholders. Tests substitute real ids from their own scratch Library but keep every key and type."
+  ],
+  "laneRoles": {
+    "A1": "vocals", "A2": "drums", "A3": "bass", "A4": "other",
+    "B1": "vocals", "B2": "drums", "B3": "bass", "B4": "other"
+  },
+  "maxParts": 3,
+  "request": {
+    "where": "POST /api/producer/agent body.project.sources (the project dict already sent each turn; no route change)",
+    "sources": [
+      { "handle": "S1", "trackId": "trk-vocal", "stemSetId": "set-vocal", "title": "Recording X",
+        "bpm": 120.0, "bpmSource": "measured", "key": "A minor",
+        "roles": { "vocals": true, "drums": true, "bass": true, "other": true },
+        "method": "demucs", "bank": "A" },
+      { "handle": "S2", "trackId": "trk-drums", "stemSetId": "set-drums", "title": "Recording Y",
+        "bpm": 124.0, "bpmSource": "measured", "key": null,
+        "roles": { "vocals": true, "drums": true, "bass": true, "other": true },
+        "method": "demucs", "bank": "B" },
+      { "handle": "S3", "trackId": "trk-bass", "stemSetId": "set-bass", "title": "Recording Z",
+        "bpm": 118.0, "bpmSource": "entered", "key": "C major",
+        "roles": { "vocals": false, "drums": true, "bass": true, "other": true },
+        "method": "imported", "bank": null }
+    ]
+  },
+  "modelView": {
+    "notes": "What the model may see of a source or passport. Never trackId, stemSetId, paths, hashes, fingerprints or URLs.",
+    "sourceKeys": ["handle", "title", "bpm", "bpmSource", "key", "roles", "bank"],
+    "passportKeys": ["passport", "source", "role", "section", "startSec", "endSec", "bars"]
+  },
+  "passport": {
+    "passport": "P1", "source": "S1", "role": "vocals",
+    "section": { "id": "s7", "name": "Chorus 2", "basis": "estimate", "confidence": 0.74 },
+    "startSec": 81.412, "endSec": 103.981, "bars": 8,
+    "fingerprint": "pf_0123456789ab"
+  },
+  "placePassagesArgs": {
+    "parts": [
+      { "passport": "P1", "lane": "A1", "bar": 9, "speed": "fit", "gainDb": 0, "fadeIn": 0.05, "fadeOut": 0.2 },
+      { "passport": "P2", "lane": "B2", "bar": 9, "speed": "fit", "gainDb": 0, "fadeIn": 0.0, "fadeOut": 0.2 },
+      { "passport": "P3", "lane": "A3", "bar": 9, "speed": "natural", "gainDb": -2, "fadeIn": 0.0, "fadeOut": 0.2 }
+    ],
+    "why": "Chorus 2 vocal from X over Y's drums and Z's bass."
+  },
+  "composeAction": {
+    "type": "compose",
+    "why": "Chorus 2 vocal from X over Y's drums and Z's bass.",
+    "parts": [
+      { "passport": "P1", "source": "S1", "trackId": "trk-vocal", "stemSetId": "set-vocal",
+        "title": "Recording X", "role": "vocals",
+        "section": { "id": "s7", "name": "Chorus 2", "basis": "estimate", "confidence": 0.74 },
+        "startSec": 81.412, "endSec": 103.981, "bars": 8,
+        "lane": "A1", "bar": 9, "speed": "fit", "gainDb": 0, "fadeIn": 0.05, "fadeOut": 0.2,
+        "bpm": 120.0, "bpmSource": "measured" },
+      { "passport": "P2", "source": "S2", "trackId": "trk-drums", "stemSetId": "set-drums",
+        "title": "Recording Y", "role": "drums",
+        "section": { "id": "s3", "name": "Verse 2", "basis": "corrected", "confidence": 1.0 },
+        "startSec": 40.0, "endSec": 55.484, "bars": 8,
+        "lane": "B2", "bar": 9, "speed": "fit", "gainDb": 0, "fadeIn": 0.0, "fadeOut": 0.2,
+        "bpm": 124.0, "bpmSource": "measured" },
+      { "passport": "P3", "source": "S3", "trackId": "trk-bass", "stemSetId": "set-bass",
+        "title": "Recording Z", "role": "bass",
+        "section": { "id": "s2", "name": "Chorus 1", "basis": "estimate", "confidence": 0.61 },
+        "startSec": 32.5, "endSec": 48.771, "bars": 8,
+        "lane": "A3", "bar": 9, "speed": "natural", "gainDb": -2, "fadeIn": 0.0, "fadeOut": 0.2,
+        "bpm": 118.0, "bpmSource": "entered" }
+    ]
+  },
+  "composeInvalid": [
+    { "why": "unknown field on a part (playbackRate): the whole action is rejected",
+      "patch": { "parts.0.playbackRate": 1.1 } },
+    { "why": "four parts", "patch": { "parts.3": "copy of parts.0 with lane B4" } },
+    { "why": "two parts on one lane", "patch": { "parts.1.lane": "A1" } },
+    { "why": "role does not match lane", "patch": { "parts.0.lane": "A2" } }
+  ],
+  "awaitAnalysisAction": {
+    "type": "await_analysis", "source": "S2", "trackId": "trk-drums", "title": "Recording Y"
+  },
+  "refusalShape": {
+    "where": "agent response refused[] (existing {tool, error}) gains a code",
+    "example": { "tool": "place_passages", "code": "PASSAGE_STALE",
+                 "error": "part 2 (drums from Recording Y): the section changed since it was found; ask again" }
+  },
+  "refusalCodes": {
+    "SOURCE_STALE":        { "side": "server",  "when": "the stem set behind a handle changed since the browser built the table" },
+    "SOURCE_UNKNOWN":      { "side": "server",  "when": "a handle that is not in this turn's table" },
+    "ROLE_UNAVAILABLE":    { "side": "server",  "when": "the stem set has no valid file for that role" },
+    "NOT_SEPARATED":       { "side": "server",  "when": "the recording has no complete stem set (center/sides is not stems)" },
+    "ANALYSIS_MISSING":    { "side": "server",  "when": "no cached analysis; ends the turn with await_analysis" },
+    "ANALYSIS_MISMATCH":   { "side": "server",  "when": "analysis stemSetId/contentSha256 differ from the stem set/track" },
+    "LYRIC_UNCERTAIN":     { "side": "server",  "when": "lyric score < 0.8: asked about, not placed" },
+    "PASSAGE_STALE":       { "side": "server",  "when": "fingerprint recomputed at place_passages differs" },
+    "LANE_ROLE_MISMATCH":  { "side": "both",    "when": "part role != laneRoles[lane]" },
+    "LANE_DUPLICATE":      { "side": "both",    "when": "two parts on one lane" },
+    "TOO_MANY_PARTS":      { "side": "both",    "when": "more than maxParts parts" },
+    "BUDGET_EXCEEDED":     { "side": "browser", "when": "staged decode would pass 40 MiB/stem or 320 MiB total" },
+    "AUTHORITY_LOST":      { "side": "browser", "when": "target lane, tempo, project or turn moved since Send" },
+    "ANALYSIS_FAILED":     { "side": "browser", "when": "POST /api/tracks/{id}/listening failed" },
+    "ANALYSIS_TIMEOUT":    { "side": "browser", "when": "wait passed ANALYSIS_WAIT_SEC" },
+    "CONFIRM_EXPIRED":     { "side": "browser", "when": "the bank changed while the Replace card was open" },
+    "REPLACE_HAND_OWNED":  { "side": "browser", "when": "Replace would remove a musician-owned clip; no card" }
+  },
+  "urgentPhrases": {
+    "stop": ["stop", "stop playing"],
+    "cancel": ["cancel", "never mind"],
+    "stopEverything": ["stop everything"]
+  },
+  "notSentLine": "Not sent: I'm still working on your last request. Say stop, cancel or stop everything, or send this when I've finished.",
+  "analyzingLine": "Analyzing {title}"
+}
