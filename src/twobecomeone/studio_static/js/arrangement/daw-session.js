@@ -17,6 +17,7 @@
 // saving and opening make no sound and open no audio device.
 
 import { EditEngine, InvalidEditError } from './edit-api.js';
+import { limiterLookaheadFrames } from './offline-render.js';
 import { compileRenderPlan, LIMITER_CEILING_DB } from './render-plan.js';
 import { encodeWav24 } from './wav.js';
 
@@ -1204,9 +1205,11 @@ export class DawSession {
    * and only the end is cut, so the excerpt agrees with the export over that
    * span within render tolerance (the offline render is not bit-exact run to
    * run; docs/first-hearing.md has the measured figure). `tracks` (lane indices) renders one lane group through the
-   * same chain, for measuring drums or vocals on their own.
+   * same chain, for measuring drums or vocals on their own. `maxRenderSeconds`
+   * optionally caps the frame-zero bounce, including limiter lookahead, before
+   * any offline output is allocated.
    */
-  async renderExcerpt(state, { endBeat, tracks = null, staged = null } = {}) {
+  async renderExcerpt(state, { endBeat, tracks = null, staged = null, maxRenderSeconds = null } = {}) {
     if (state === this.edit.state) throw new Error('render a candidate copy, not the live project');
     if (!state.clips.length) throw new Error('there is nothing on the lanes to measure');
     if (state.clips.length > EXPORT_CLIP_LIMIT) {
@@ -1215,6 +1218,12 @@ export class DawSession {
     const plan = compileRenderPlan(state);
     const bpm = state.transport.masterBpm;
     const endFrame = Math.max(1, Math.round(endBeat * (60 / bpm) * plan.sampleRate));
+    if (maxRenderSeconds !== null) {
+      const maxFrames = Math.floor(maxRenderSeconds * Math.min(SAMPLE_RATE, plan.sampleRate));
+      if (endFrame + limiterLookaheadFrames(plan) > maxFrames) {
+        throw new Error(`rendering from the arrangement start through this excerpt would exceed the ${maxRenderSeconds}-second render limit`);
+      }
+    }
     plan.output = { ...plan.output, totalFrames: endFrame };
     const keep = tracks ? new Set(tracks) : null;
     // `staged` (a Map url -> record, from loadSource with `stage`) lets a

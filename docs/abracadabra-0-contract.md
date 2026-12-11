@@ -44,6 +44,11 @@ Today the model names a recording only as `song: "A" | "B"`
 - The browser owns the table for the conversation: `conv.sources`, a list of
   `source-handle/v1` records, sent with every turn and rebuilt when the chat history
   resets.
+- `project.sourceHandleHighWater` (returned as `sourceHandleHighWater`) reserves
+  issued handle numbers even after their rows are dropped. Browser and server
+  allocate above it, never reuse a number within a conversation, and reset it
+  only with the conversation. An absent handle at or below it is retired, not
+  a new source. Direct API callers must round-trip it alongside `sources`.
 
 ```json
 { "handle": "S2", "trackId": "…", "stemSetId": "…", "title": "…",
@@ -86,11 +91,16 @@ A **stem passport** (`stem-passport/v1`) is what `stem_passages` returns and wha
   content-sha prefix + params hash incl. `ANALYSIS_VERSION`, bpm, downbeat, whisper)
   and `correctionsRev` hashes the owner's section corrections for that recording.
 - `place_passages` recomputes the fingerprint; any difference is
-  `PASSAGE_STALE` and the whole composition is refused.
+  `PASSAGE_STALE` and the whole composition is refused. It resolves the original
+  selector again against the current effective analysis: a cache rebuild can
+  move a section or lyric even when it uses the same cache key.
 - **Ownership is proved, not implied by the hash.** Before a passport is issued,
   the analysis document's own `stemSetId` and `contentSha256` (written by
   `listening.for_track`, `listening.py:803-806`) must equal the stem set's id and
   the track's content sha. Otherwise `ANALYSIS_MISMATCH`, and no passport.
+  The deliberate full-mix exception requires an explicit null analysis stem-set
+  ID, matching recording bytes, and no available vocals in the selected set. It
+  does not stand in for missing vocals or permit analysis owned by another set.
   Hashing them together into the fingerprint only detects later change.
 - Passports (`P1…`) are turn-scoped handles in the server's reply. The browser
   receives the resolved numbers, not the model's restatement of them.
@@ -100,15 +110,16 @@ A **stem passport** (`stem-passport/v1`) is what `stem_passages` returns and wha
 
 | Accuracy | What | Claim |
 |---|---|---|
-| Extraction | section start → integer sample index of the stem file at its own rate: `startFrame = round(startSec × sampleRate)` (one bar early, nonzero in-point; listening-room rule) | exact **relative to `startFrame`**: the first heard sample is `startFrame / sampleRate` to 1e-9 s. Against the analysis seconds the error is the rounding, at most 0.5 / sampleRate, and is reported, not hidden |
+| Extraction | section start → integer sample index of the stem file at its own rate: `startFrame = round(startSec × sampleRate)`. The fetch can start a bar early; the clip in-point skips that lead-in. | Exact source-frame address, not audible onset. Against the analysis seconds the rounding is at most 0.5 / sampleRate and is reported. |
 | Placement | bar → timeline seconds through `time-math.js` only; the engine starts on an output frame | the beat-to-seconds value is exact to 1e-9 s; the output-frame rounding (≤ 0.5 / 48 kHz) is reported the same way |
 | Processed PCM | after Fit-to-tempo / Signalsmith stretch | measured with First Hearing (§8), reported with tolerance, never called exact |
 
 ## 3. Stem-aware discovery
 
 - **`search_library` (extended, read).** Each row gains the already path-free
-  `match.stems` (`stem_set_id`, role, `display_name`, `available`), a `roles` map and
-  its S-handle. Stem matches never add to `total` (Record Sleeves rule).
+  stem matches, a `roles` map and its S-handle. Stem matches never add to `total`
+  (Record Sleeves rule). The model receives the legacy `track_id` on discovery
+  rows for existing Selector tools; this is not an opaque-ID boundary for search.
   Center/sides is never listed as vocals/stems.
 - **`stem_passages` (new, read).**
   - Args: `source`, `role`, and one of `section` (enum id), `label` ("chorus 2"), or
@@ -142,13 +153,18 @@ The musician never has to load a recording just to ask for one of its passages.
      server may still finish the analysis and cache it, and the reply says so
      honestly.
    - The analysis fails (`ANALYSIS_FAILED`).
-   - The wait passes `ANALYSIS_WAIT_SEC` (`ANALYSIS_TIMEOUT`). The value is set
-     from measured analysis times on the fixture recordings, with margin, and
-     recorded here before the build ends.
+   - The wait passes `ANALYSIS_WAIT_SEC` (`ANALYSIS_TIMEOUT`). The provisional
+     ceiling is 300 seconds. Three 8-second fixtures were too short to analyse;
+     repeated synthetic full mixes of 180 and 360 seconds took 0.48 and 0.97
+     seconds uncached on the development host. These timings do not validate a
+     production ceiling or measure real-song, vocal-stem or speech workloads.
    - The analysis comes back after the request went stale, through Stop
      everything, a newer request, Open or New (`AUTHORITY_LOST`).
 6. Only one analysis wait is active per request. A second missing recording in the
    same request is analysed in turn, with its own "Analyzing [title]" line.
+   The analysis wait begins after the model turn ends. An explicit new Send
+   during the wait supersedes it immediately; it is not queued. The urgent-only
+   input rule applies while the model turn is busy.
 
 ## 4. Three independently sourced passages in one composition
 
@@ -160,6 +176,7 @@ The musician never has to load a recording just to ask for one of its passages.
   "why": "…" }
 ```
 
+- `fadeIn` and `fadeOut` are measured in beats.
 - Size and validation:
   - 1–3 parts per Producer idea (PM decision 1). This caps one idea only, not what
     the musician can arrange. A fourth part is `TOO_MANY_PARTS`.
@@ -245,9 +262,9 @@ never run for a composition that may still be refused.
    - Undo of the idea writes back the old values of **the fields the idea
      wrote** and removes the clips it added. It never touches a field or clip the
      musician changed afterwards (existing Maestro/Selector rule).
-   - Byte-for-byte equality of the whole ProjectState is asserted only when no
-     edit came in between (A4). With a later musician edit, the test asserts that
-     edit survives and the idea's own fields are restored.
+   - Byte-for-byte equality, apart from retained assets, is asserted only when
+     no edit came in between (A4). With a later musician edit, the test asserts
+     that edit survives and the idea's own fields are restored.
    - No asset or buffer is removed by Undo. Reject and Hear mine return the
      captured mix.
 6. A field the musician moves after the idea arrives is theirs (existing rule).
@@ -296,7 +313,10 @@ Before this mission the chat input was disabled while busy. It now stays editabl
   `measureExcerpt` / `describeMeasures` (`audition.js:130`, `:412`).
 - The card reports measured facts: silence, clipping, entrance onset and
   vocal-over-vocal overlap. It says *"That is measurement, not listening."*
-- A failed measure never blocks Hear it. It is reported.
+- Overlap includes audible existing vocal lanes. If the frame-zero render
+  through the excerpt (including limiter lookahead) would exceed 40 seconds,
+  measurement is unavailable. This is reported as unmeasured; a failed or
+  skipped measurement never blocks Hear it.
 - Fit ratios are stated as measured or entered and *"not beat matched"*.
 - No alternative take is generated in Abracadabra-0, so there is no Compare-by-ear
   pair. That remains a follow-up.
@@ -328,13 +348,14 @@ Before this mission the chat input was disabled while busy. It now stays editabl
 - **A1.** Three distinct `(trackId, stemSetId)` appear in the `asset.source` of exactly
   three new clips, on role-matching lanes. Each `bufferReference` is exactly
   `/api/stems/{set}/audio?name={role}&start=…&duration=…`.
-- **A2.** First heard sample of the vocal is `startFrame / sampleRate` to 1e-9 s, at
-  the stem's own rate; its rounding against the passport start is ≤ 0.5 / sampleRate
-  and is reported.
+- **A2.** The vocal clip's addressed source frame is `startFrame` at the stem's
+  own rate; rounding against the passport start is ≤ 0.5 / sampleRate and is
+  reported. Audible onset after rendering is a separate measurement.
 - **A3.** A correction made after resolve gives `PASSAGE_STALE`. The corrected
   section wins on a fresh resolve.
-- **A4.** Exactly one batch. With no intervening edit, Undo is byte-equal. With a
-  musician edit after Keep, Undo keeps that edit. No asset is removed.
+- **A4.** Exactly one batch. With no intervening edit, Undo is byte-equal apart
+  from retained assets. With a musician edit after Keep, Undo keeps that edit.
+  No asset is removed.
 - **A4b.** A composition refused at dry run leaves `session.buffers` and
   `decodedBytes` unchanged.
 - **A5.** No separation job is created. A recording without the role gets
@@ -375,14 +396,16 @@ Before this mission the chat input was disabled while busy. It now stays editabl
 - **N4.** Rename a section after resolve: the name slug no longer resolves, and the
   passport id does.
 - **N5.** Corrupt `paths_json` for a role: it is not listed and placing it is refused.
-- **N6.** Drop `reuseAsset`: the decode-budget test double-charges.
+- **N6.** Drop `reuseAsset`: the repeat-placement check detects duplicate assets.
+  This does not demonstrate a double PCM charge.
 - **N7.** Restore `input.disabled = busy`: A9 goes red.
 - **N9.** Make the busy input queue its text and send it after the turn: A12 goes red.
 - **N10.** Skip the Send-time authority check on resume after analysis: A13's
   stale case places a clip and goes red.
 - **N11.** Let Replace remove hand-owned clips after confirmation: A11 goes red.
 
-PCM measurement is a gate. It does **not** replace the PM's real-song listening.
+PCM measurement is diagnostic, not an acceptance verdict. It does **not** replace
+the PM's real-song listening.
 
 ## Worker split
 

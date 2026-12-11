@@ -643,6 +643,78 @@ def test_a_role_without_a_file_is_role_unavailable(library):
 # §2: passports, corrections (A3) and ownership (N3)
 # ---------------------------------------------------------------------------
 
+@pytest.mark.parametrize("old_number", [1, 9999])
+def test_retired_handle_is_not_recycled_across_turns(library, old_number):
+    old_handle = f"S{old_number}"
+    project = _project([_source(old_handle, library["tracks"]["x"], "retired-set")])
+    retired = _run(library, FakeDaemon(
+        calls(tool("stem_passages", source=old_handle, role="vocals", section="s3")),
+        says("Stale"),
+    ), "Use X again", project)
+    assert retired["steps"][0]["code"] == "SOURCE_STALE"
+    assert retired["sources"] == []
+
+    def next_turn(answer):
+        return {**_project(answer["sources"]),
+                "sourceHandleHighWater": answer.get("sourceHandleHighWater", 0)}
+
+    discovered = _run(library, FakeDaemon(
+        calls(tool("search_library", query="Recording Y")), says("Found Y"),
+    ), "Find Y", next_turn(retired))
+    new_handle = f"S{old_number + 1}"
+    assert [(r["handle"], r["trackId"]) for r in discovered["sources"]] == [
+        (new_handle, library["ids"]["y"]),
+    ]
+    followup = _run(library, FakeDaemon(calls(
+        tool("stem_passages", source=old_handle, role="vocals", section="s3"),
+        tool("stem_passages", source=new_handle, role="vocals", section="s3"),
+    ), says("Ready")), "Use the old and new handles", next_turn(discovered))
+    assert followup["steps"][0]["code"] == "SOURCE_STALE"
+    assert followup["steps"][1]["ok"] is True
+
+
+@pytest.mark.parametrize("selector", ["section", "label", "lyric"])
+def test_rebuilt_analysis_under_same_key_revokes_passport(library, selector):
+    track, stem_set = library["tracks"]["x"], library["sets"]["x"]
+    service = library["service"]
+    store = listening.ListeningStore(Path(service.data_dir) / "listening")
+    key = store._key(service._track_content_hash(track["id"]), stem_set,
+                     service.get_track(track["id"]), None)
+    path = store.root / f"{key}.json"
+    original = path.read_bytes()
+
+    def rebuild(request_number, _daemon):
+        if request_number != 2:
+            return
+        doc = json.loads(original)
+        section = next(s for s in doc["sections"] if s["id"] == "s3")
+        if selector == "section":
+            section["startSec"] = 40.0
+        elif selector == "label":
+            section["endSec"] = 47.0
+        else:
+            for word in doc["words"]:
+                word["start"] += 1
+                word["end"] += 1
+        path.write_text(json.dumps(doc), "utf-8")
+
+    wanted = {"section": "s3", "label": "Chorus 2", "lyric": "paper lanterns"}[selector]
+    daemon = FakeDaemon(
+        calls(tool("stem_passages", source="S1", role="vocals", **{selector: wanted})),
+        calls(tool("place_passages", parts=[{"passport": "P1", "lane": "A1", "bar": 1}],
+                   why="Vocal entrance")),
+        says("Done"),
+        before=rebuild,
+    )
+    try:
+        out = _run(library, daemon, "Use that vocal", _project([_source("S1", track, stem_set)]))
+    finally:
+        path.write_bytes(original)
+    assert out["steps"][0]["ok"] is True
+    assert out["steps"][1].get("code") == "PASSAGE_STALE"
+    assert out["actions"] == []
+
+
 def test_a_correction_after_resolve_is_stale_and_a_fresh_resolve_wins(library):
     """A3: PASSAGE_STALE after the musician's correction; the correction wins."""
     service = library["service"]

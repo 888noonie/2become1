@@ -260,6 +260,16 @@ def _label_key(name: Any) -> str:
     return re.sub(r"\s+", " ", str(name or "")).strip().lower()
 
 
+_MAX_SOURCE_NUMBER = 2**53 - 1  # Browser Number.MAX_SAFE_INTEGER.
+
+
+def _source_number(handle: Any) -> int:
+    if not isinstance(handle, str) or not re.fullmatch(r"S[1-9][0-9]{0,15}", handle):
+        return 0
+    number = int(handle[1:])
+    return number if number <= _MAX_SOURCE_NUMBER else 0
+
+
 def _passage_fingerprint(stem_set_id: str, role: str, analysis_key: str,
                          corrections_rev: str, start_sec: float,
                          end_sec: float) -> str:
@@ -886,13 +896,14 @@ class _Loop:
         # against the Library on every turn. ``sources`` is what the next
         # turn's browser gets back; ``_source_by_handle`` is this turn's
         # validated table. A handle that no longer resolves is remembered in
-        # ``_stale`` so naming it again is SOURCE_STALE, never a silent
+        # the high-water mark so naming it again is SOURCE_STALE, never a silent
         # re-point, and it is left out of the returned table.
         self.sources: list[dict] = []
         self._source_by_handle: dict[str, dict] = {}
         self._source_by_track: dict[str, str] = {}
-        self._stale: set[str] = set()
-        self._handle_counter = 0
+        watermark = self.project.get("sourceHandleHighWater")
+        self._handle_counter = (watermark if type(watermark) is int
+                                and 0 <= watermark <= _MAX_SOURCE_NUMBER else 0)
         self._offers: dict[str, dict | None] = {}
         self._build_sources()
         # Passage passports (contract §2): turn-scoped handles. The full
@@ -1163,26 +1174,25 @@ class _Loop:
         table = self.project.get("sources")
         if not isinstance(table, list):
             return
+        seen: set[str] = set()
         for item in table:
             if not isinstance(item, dict):
                 continue
             handle = item.get("handle")
-            # A handle is opaque and shape-checked: S1, S2 ... Nothing else.
-            if not isinstance(handle, str) or not re.fullmatch(r"S[1-9][0-9]{0,3}", handle):
+            number = _source_number(handle)
+            if not number or handle in seen:
                 continue
-            if handle in self._source_by_handle or handle in self._stale:
-                continue
-            self._handle_counter = max(self._handle_counter, int(handle[1:]))
+            seen.add(handle)
+            # Even a discarded row reserves its number for the conversation.
+            self._handle_counter = max(self._handle_counter, number)
             track_id = item.get("trackId")
             stem_set_id = item.get("stemSetId")
             if not isinstance(track_id, str) or not isinstance(stem_set_id, str):
-                self._stale.add(handle)
                 continue
             offer = self._stem_offer(track_id)
             if offer is None or offer["stem_set_id"] != stem_set_id:
                 # The set behind this handle changed or vanished. It is never
                 # re-pointed at whatever is offered now.
-                self._stale.add(handle)
                 continue
             if track_id in self._source_by_track:
                 # The same recording twice is one source; keep the first handle.
@@ -1190,7 +1200,6 @@ class _Loop:
             try:
                 record = self._source_record(track_id, offer, handle)
             except (UserError, OSError):
-                self._stale.add(handle)
                 continue
             self._remember_source(record)
 
@@ -1200,14 +1209,14 @@ class _Loop:
         if existing is not None:
             return self._source_by_handle.get(existing)
         offer = self._stem_offer(track_id)
-        if offer is None:
+        if offer is None or self._handle_counter >= _MAX_SOURCE_NUMBER:
             return None
         try:
-            self._handle_counter += 1
-            handle = f"S{self._handle_counter}"
+            handle = f"S{self._handle_counter + 1}"
             record = self._source_record(track_id, offer, handle)
         except (UserError, OSError):
             return None
+        self._handle_counter += 1
         return self._remember_source(record)
 
     def source_handles(self) -> list[str]:
@@ -1242,10 +1251,9 @@ class _Loop:
         record = self._source_by_handle.get(value)
         if record is not None:
             return record
-        if value in self._stale:
+        if 0 < _source_number(value) <= self._handle_counter:
             raise _ToolError(
-                "that recording's stems changed since this conversation named it; "
-                "search the library again",
+                "that source handle is no longer active; search the library again",
                 code="SOURCE_STALE",
             )
         raise _ToolError("that source handle is not in this session",
@@ -1287,10 +1295,11 @@ class _Loop:
         owner = analysis.get("stemSetId")
         if owner == record["stemSetId"]:
             return True
-        vocals = record.get("vocals")
-        if vocals is None:
-            vocals = bool((record.get("roles") or {}).get("vocals"))
-        return owner is None and not vocals
+        if owner is not None or "stemSetId" not in analysis:
+            return False
+        offer = self._stem_offer(record["trackId"], fresh=True)
+        return (offer is not None and offer["stem_set_id"] == record["stemSetId"]
+                and not offer["roles"]["vocals"])
 
     @staticmethod
     def _section_view(section: dict) -> dict:
@@ -1371,12 +1380,48 @@ class _Loop:
                 code="ANALYSIS_MISMATCH",
             )
 
-        section: dict | None = None
-        start = end = None
-        bars = None
-        if selectors[0] == "lyric":
-            phrase = _text(args.get("lyric"), 120)
-            matches = listening.find_lyric(analysis, phrase) if phrase else []
+        selector = selectors[0]
+        wanted = _text(args.get(selector), 120 if selector == "lyric" else 80)
+        section, start, end, bars = self._select_passage(analysis, selector, wanted)
+
+        view = self._section_view(section)
+        analysis_key = self._analysis_key(track_id)
+        revision = listening.corrections_rev(self.service, track_id)
+        fingerprint = _passage_fingerprint(
+            stem_set_id, role, analysis_key, revision, start, end,
+        )
+        self._passport_seq += 1
+        passport = f"P{self._passport_seq}"
+        full = {
+            "passport": passport,
+            "source": record["handle"],
+            "role": role,
+            "section": view,
+            "startSec": round(start, _PASSPORT_PLACES),
+            "endSec": round(end, _PASSPORT_PLACES),
+            "bars": bars,
+            "fingerprint": fingerprint,
+            # Server-only context. Replay the selector, not the old coordinates.
+            "selection": (selector, wanted),
+            "trackId": track_id,
+            "stemSetId": stem_set_id,
+            "title": record["title"],
+            "bpm": record.get("bpm"),
+            "bpmSource": record.get("bpmSource"),
+        }
+        self.passports[passport] = full
+        visible = {key: full[key] for key in (
+            "passport", "source", "role", "section", "startSec", "endSec", "bars",
+        )}
+        summary = (f"Passage {passport}: {role} from “{record['title']}”, "
+                   f"{view['name'] or 'a section'}, {_mmss(full['startSec'])}-"
+                   f"{_mmss(full['endSec'])}")
+        return {"passages": [visible], "total": 1}, summary
+
+    def _select_passage(self, analysis: dict, selector: str, wanted: str) -> tuple[dict, float, float, int]:
+        """Locate the passage in the supplied effective analysis."""
+        if selector == "lyric":
+            matches = listening.find_lyric(analysis, wanted) if wanted else []
             if not matches:
                 raise _ToolError("those words were not found in that recording")
             best = matches[0]
@@ -1396,8 +1441,6 @@ class _Loop:
             if section is None:
                 raise _ToolError("that recording has no sections to place those words in")
         else:
-            wanted = _text(args.get("section") if selectors[0] == "section"
-                           else args.get("label"), 80)
             section = self._matching_section(analysis, wanted)
             if section is None:
                 raise _ToolError(
@@ -1407,6 +1450,7 @@ class _Loop:
             start = float(section["startSec"])
             end = float(section["endSec"])
 
+        bars = None
         if section.get("bars") is not None:
             try:
                 bars = int(section["bars"])
@@ -1416,39 +1460,7 @@ class _Loop:
             bar_sec = _number(analysis.get("barSec")) or 2.0
             bars = max(1, int(round((end - start) / bar_sec)))
 
-        view = self._section_view(section)
-        analysis_key = self._analysis_key(track_id)
-        revision = listening.corrections_rev(self.service, track_id)
-        fingerprint = _passage_fingerprint(
-            stem_set_id, role, analysis_key, revision, start, end,
-        )
-        self._passport_seq += 1
-        passport = f"P{self._passport_seq}"
-        full = {
-            "passport": passport,
-            "source": record["handle"],
-            "role": role,
-            "section": view,
-            "startSec": round(start, _PASSPORT_PLACES),
-            "endSec": round(end, _PASSPORT_PLACES),
-            "bars": bars,
-            "fingerprint": fingerprint,
-            # Server-only context: never rendered for the model or the browser.
-            "trackId": track_id,
-            "stemSetId": stem_set_id,
-            "vocals": bool(record.get("roles", {}).get("vocals")),
-            "title": record["title"],
-            "bpm": record.get("bpm"),
-            "bpmSource": record.get("bpmSource"),
-        }
-        self.passports[passport] = full
-        visible = {key: full[key] for key in (
-            "passport", "source", "role", "section", "startSec", "endSec", "bars",
-        )}
-        summary = (f"Passage {passport}: {role} from “{record['title']}”, "
-                   f"{view['name'] or 'a section'}, {_mmss(full['startSec'])}-"
-                   f"{_mmss(full['endSec'])}")
-        return {"passages": [visible], "total": 1}, summary
+        return section, start, end, bars
 
     @staticmethod
     def _enclosing_section(analysis: dict, start: float) -> dict | None:
@@ -1581,30 +1593,26 @@ class _Loop:
 
     def _fresh_fingerprint(self, record: dict, label: str) -> None:
         """Recompute the fingerprint from a fresh read; any change is stale."""
+        stale = _ToolError(f"{label}: the section changed since it was found; ask again",
+                           code="PASSAGE_STALE")
         analysis = listening.for_track(
             self.service, record["trackId"], compute=False, env=self.env,
         )
-        if not analysis:
-            raise _ToolError(
-                f"{label}: the section changed since it was found; ask again",
-                code="PASSAGE_STALE",
-            )
-        if not self._owns_analysis(analysis, record):
-            raise _ToolError(
-                f"{label}: the section changed since it was found; ask again",
-                code="PASSAGE_STALE",
-            )
+        if not analysis or not self._owns_analysis(analysis, record):
+            raise stale
+        try:
+            section, start, end, bars = self._select_passage(analysis, *record["selection"])
+        except (_ToolError, KeyError, TypeError, ValueError, OverflowError) as exc:
+            raise stale from exc
         analysis_key = self._analysis_key(record["trackId"])
         revision = listening.corrections_rev(self.service, record["trackId"])
         fresh = _passage_fingerprint(
             record["stemSetId"], record["role"], analysis_key, revision,
-            record["startSec"], record["endSec"],
+            start, end,
         )
-        if fresh != record["fingerprint"]:
-            raise _ToolError(
-                f"{label}: the section changed since it was found; ask again",
-                code="PASSAGE_STALE",
-            )
+        if (fresh != record["fingerprint"] or bars != record["bars"]
+                or self._section_view(section) != record["section"]):
+            raise stale
 
     def project_after_bring_ins(self) -> dict:
         project = dict(self.project)
@@ -2457,6 +2465,7 @@ class _Loop:
             "actions": actions,
             "sources": [dict(record) | {"roles": dict(record.get("roles") or {})}
                         for record in self.sources],
+            "sourceHandleHighWater": self._handle_counter,
             "notes": list(self.early_notes) + self._notes(standing),
             "refused": standing,
             "think": think_label,

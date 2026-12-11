@@ -588,7 +588,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
 
   /** Fields the musician changed since we last wrote them become theirs. */
   function noteHumanMoves() {
-    if (!idea) return;
+    if (!idea || conv.writing) return;
     const state = session.state;
     const drop = [];
     const touchedBefore = idea.touched.size;
@@ -599,7 +599,11 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
         if (tr && (tr.volumeDb !== f.anchorVolumeDb || !same(pointsNow, idea.last.get(f.key)))) drop.push(f);
         continue;
       }
-      if (!idea.touched.has(f.key) && !same(f.read(state), idea.last.get(f.key))) idea.touched.add(f.key);
+      if (!idea.touched.has(f.key) && !same(f.read(state), idea.last.get(f.key))) {
+        idea.touched.add(f.key);
+        const id = f.key.endsWith(':clip') ? f.key.slice(0, -5) : f.keptClip;
+        if (id?.startsWith('idea-')) conv.handIdeaClips.add(id);
+      }
     }
     if (drop.length || idea.touched.size > touchedBefore) {
       conv.yieldedTracks ??= new Set();
@@ -653,6 +657,11 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
       conv.writeError = built.error;
       return false;
     }
+    // Hear mine may restore our fields after a hand edit. Advance only the
+    // claims that still hold before this synchronous write, so the restore
+    // cannot grant re-Hear authority over an edited lane.
+    const auth = idea.compose?.auth;
+    const ownedLanes = auth ? auth.targets.filter((lane) => auth.lanesOwned([lane])) : [];
     // session.apply notifies synchronously: this write is not a hand edit.
     conv.writing = true;
     let applied;
@@ -664,6 +673,10 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
       conv.writing = false;
     }
     if (!applied.ok) { conv.writeError = applied.error; return false; }
+    if (ownedLanes.length && built.commands.length) {
+      const after = session.reclaim(auth.laneToken);
+      for (const lane of ownedLanes) auth.laneToken.lanes[lane] = after.lanes[lane];
+    }
     conv.writeError = null;
     // A Producer write (Hear it, Hear mine, Undo) during a load is not a hand edit.
     if (conv.loadBase) for (const f of ordered) conv.loadOwn.set(f.key, f.read(session.state));
@@ -702,6 +715,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     if (conv.engine) chat.clear();
     conv.engine = session.edit;
     conv.sources = null; // handles belong to one conversation
+    conv.sourceHandleHighWater = 0;
     retireWait('a different arrangement was opened');
     idea?.compose?.stage?.clear(); // a composition never heard is dropped, uncharged
     idea = null;
@@ -715,6 +729,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     conv.bedLast = new Map();
     conv.bedFirst = new Map();
     conv.handBeds = new Set();
+    conv.handIdeaClips = new Set();
     conv.bedWritten = new Set();
     rememberBeds();
     conv.musicianClips = new Set(session.state.clips.filter((clip) => String(clip.id).startsWith('idea-')).map((clip) => clip.id));
@@ -908,8 +923,12 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
       // with the authority re-checked and no await in between, they are
       // published and the ONE batch is written in this same tick.
       if (idea.compose && !commitComposition()) return false;
-      if (writeAll((f) => f.value)) idea.hearing = 'idea';
-      else if (idea.compose) { abandonComposition('The composition could not be applied as it stands, so nothing was placed.'); return false; }
+      if (writeAll((f) => f.value)) {
+        idea.hearing = 'idea';
+        // The published audio is now live. A later failed re-Hear must not
+        // take it away from clips the musician edited or copied.
+        if (idea.compose) idea.compose.published = [];
+      } else if (idea.compose) { abandonComposition('The composition could not be applied as it stands, so nothing was placed.'); return false; }
       else { say('The idea could not be applied as it stands; nothing changed.'); }
       if (idea.hearing === 'idea') say('Hearing the idea. Move anything you like; your moves stay yours.');
     }
@@ -949,6 +968,12 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
       conv.spec = null;
       say('Kept your version. The idea was set aside.');
     } else {
+      if (idea.compose && !idea.compose.auth.tempoOwned()) {
+        const text = 'AUTHORITY_LOST: the project tempo changed after you sent that, so I did not keep this fit. Use Hear mine or Reject to set it aside.';
+        line('producer', text, 'is-error');
+        say(text);
+        return false;
+      }
       const owned = ownedClipIds(idea.fields);
       conv.musicianClips = new Set([...(conv.musicianClips ?? []), ...owned]);
       conv.partIds = (conv.partIds ?? []).filter((id) => !conv.musicianClips.has(id));
@@ -1495,7 +1520,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     // While the preview is still theirs, Keep mine discards the idea. It must not apply it.
     if (kind === 'keep') {
       if (idea.hearing === 'mine') { keepOrUndo(); return 'Kept your version. The idea was set aside.'; }
-      if (idea.hearing === 'idea') { keepOrUndo(); return 'Kept it.'; }
+      if (idea.hearing === 'idea') return keepOrUndo() ? 'Kept it.' : '';
       return 'There is nothing new to keep.';
     }
     if (kind === 'reject') { return rejectIdea() ? 'Rejected. Your arrangement is as it was.' : restoreFailureText(); }
@@ -2675,8 +2700,8 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     try {
       answer = await json('/api/producer/agent', {
         method: 'POST', headers: { 'content-type': 'application/json' },
-        // `project.sources`: the handle table (S1, S2 ...), sent every turn.
-        body: JSON.stringify({ message, project: { ...project, sources: sourceTable() }, history: chat.history.forModel(), ...asked }),
+        // Send the source table and its allocation watermark on every turn.
+        body: JSON.stringify({ message, project: { ...project, ...sourceTable() }, history: chat.history.forModel(), ...asked }),
         signal: conv.turnAbort?.signal,
       });
     } catch (err) {
@@ -2691,7 +2716,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     }
     conv.asking = false;
     if (guard.status() === 'retired') return true;
-    adoptSources(answer?.sources); // the server may have minted handles for recordings it found
+    adoptSources(answer); // the server may have minted or retired handles
     // Which model answered, how it thought and how long it took: shown small under the turn.
     const answeredBy = typeof answer?.model === 'string' ? answer.model : (answer?.model?.name ?? pick.model);
     conv.turnMeta = { model: answeredBy || conv.model?.model || '', think: answer?.think ?? pick.think, seconds: answer?.seconds ?? (Date.now() - startedAt) / 1000 };
@@ -3024,7 +3049,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     if (mixedBanks.length) {
       const hand = displaced.filter((d) => d.hand);
       if (hand.length) {
-        show(`REPLACE_HAND_OWNED: replacing song ${mixedBanks.join(' and ')} would remove ${hand.map((d) => `${d.lane} (${d.title}, ${d.role})`).join(', ')}, which you placed or kept. `
+        show(`REPLACE_HAND_OWNED: replacing song ${mixedBanks.join(' and ')} would remove ${hand.map((d) => `${d.lane} (${d.title}, ${d.role})`).join(', ')}, which you placed, edited or kept. `
           + 'I have changed nothing and I am not offering a Replace. Edit the bank directly (move or delete those clips yourself), then ask again.', 'is-error');
         return;
       }
@@ -3206,7 +3231,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     if (!confirmStands(c) || conv.busy) { closeConfirm(c); return; }
     if (c.mixed && displacedBy(c.full).some((d) => d.hand)) {
       closeConfirm(c, 'keep');
-      const text = 'REPLACE_HAND_OWNED: that bank now holds clips you placed or kept, so I have not replaced it. Edit the bank directly.';
+      const text = 'REPLACE_HAND_OWNED: that bank now holds clips you placed, edited or kept, so I have not replaced it. Edit the bank directly.';
       line('producer', text, 'is-error');
       say(text);
       return;
@@ -3253,7 +3278,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     const state = session.state;
     const table = (conv.sources ??= []);
     const keyOf = (trackId, stemSetId) => `${trackId}|${stemSetId ?? ''}`;
-    const nextHandle = () => `S${1 + table.reduce((m, r) => Math.max(m, Number(/^S(\d+)$/.exec(r.handle)?.[1] ?? 0)), 0)}`;
+
     const bankOf = new Map();
     for (const [bank, base] of Object.entries(GROUP_BASE)) {
       const found = new Map();
@@ -3269,10 +3294,11 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
       for (const [key, got] of found) {
         if (!bankOf.has(key)) bankOf.set(key, bank);
         if (table.some((r) => keyOf(r.trackId, r.stemSetId) === key)) continue;
+        if (conv.sourceHandleHighWater >= Number.MAX_SAFE_INTEGER) continue;
         const { src, asset } = got;
         const bpm = Number.isFinite(asset.nativeBpm) && asset.nativeBpm > 0 ? asset.nativeBpm : null;
         table.push({
-          handle: nextHandle(),
+          handle: `S${++conv.sourceHandleHighWater}`,
           trackId: src.trackId,
           stemSetId: src.stemSetId ?? null,
           title: src.title ?? asset.name ?? 'a recording',
@@ -3287,15 +3313,24 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
       }
     }
     for (const r of table) r.bank = bankOf.get(keyOf(r.trackId, r.stemSetId)) ?? null;
-    return structuredClone(table);
+    return { sources: structuredClone(table), sourceHandleHighWater: conv.sourceHandleHighWater };
   }
 
-  /** The server's table after this turn replaces ours (it may have minted handles). */
-  function adoptSources(list) {
+  /** Replace the active table, but never rewind the conversation's allocation. */
+  function adoptSources(answer) {
+    const { sources: list, sourceHandleHighWater: watermark } = answer ?? {};
     if (!Array.isArray(list)) return;
-    const ok = list.every((r) => r && typeof r === 'object' && /^S\d+$/.test(String(r.handle)) && typeof r.trackId === 'string'
+    const ok = list.every((r) => r && typeof r.handle === 'string' && /^S[1-9][0-9]*$/.test(r.handle)
+      && Number.isSafeInteger(Number(r.handle.slice(1))) && typeof r.trackId === 'string'
       && (r.stemSetId === null || typeof r.stemSetId === 'string') && typeof r.title === 'string');
-    if (ok) conv.sources = structuredClone(list);
+    if (!ok) return;
+    if (Number.isSafeInteger(watermark) && watermark >= 0) {
+      conv.sourceHandleHighWater = Math.max(conv.sourceHandleHighWater, watermark);
+    }
+    for (const row of list) {
+      conv.sourceHandleHighWater = Math.max(conv.sourceHandleHighWater, Number(row.handle.slice(1)));
+    }
+    conv.sources = structuredClone(list);
   }
 
   // ---- the compose authority (contract section 5)
@@ -3349,14 +3384,15 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
    * The clips nothing of the Producer's may move, trim, delete or replace: a
    * kept idea, a bed clip changed by hand since it first appeared, and
    * anything placed by hand (a Library stem, a paste or a split). An `idea-*`
-   * clip that was never kept is the Producer's own.
+   * clip is the Producer's own only if it was neither kept nor edited by hand.
    */
   function handOwnedClips(state = session.state) {
     seeBeds();
+    noteHumanMoves();
     const kept = conv.musicianClips ?? new Set();
     return state.clips.filter((clip) => {
       const id = String(clip.id);
-      if (id.startsWith('idea-')) return kept.has(id);
+      if (id.startsWith('idea-')) return kept.has(id) || conv.handIdeaClips.has(id);
       const src = state.assets[clip.assetId]?.source;
       // An import bed carries the bank it came in as. Anything else was placed by hand.
       if (!src || src.origin === 'library-stem' || (src.group !== 'A' && src.group !== 'B')) return true;
@@ -3552,12 +3588,12 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
   async function measureComposition(scratchState, composed, stage) {
     if (typeof session.renderExcerpt !== 'function') throw new Error('rendering is not available here');
     const bpb = scratchState.transport.timeSignature[0];
-    const spb = 60 / scratchState.transport.masterBpm;
     const all = { drums: [laneIndex('A', 'drums'), laneIndex('B', 'drums')], vocalsA: [laneIndex('A', 'vocals')], vocalsB: [laneIndex('B', 'vocals')] };
     const anySolo = scratchState.tracks.some((t) => t.solo);
     const audible = (t) => (anySolo ? scratchState.tracks[t].solo : !scratchState.tracks[t].mute);
     const busOf = (c) => (c.role === 'drums' ? 'drums' : c.role === 'vocals' ? (c.trackIndex < 4 ? 'vocalsA' : 'vocalsB') : null);
-    const used = new Set(composed.map(busOf).filter(Boolean));
+    // Overlap measures the candidate mix, not just stems added by this idea.
+    const used = new Set(['vocalsA', 'vocalsB', ...composed.map(busOf).filter(Boolean)]);
     const buses = {};
     for (const name of used) {
       const lanes = all[name].filter(audible);
@@ -3576,13 +3612,15 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     if (!starts.length) throw new Error('the composition did not place a clip');
     const lastEnd = Math.max(...scratchState.clips.map((clip) => clip.timelineStartBeat + clip.durationBeats));
     const startBeat = Math.max(0, Math.min(...starts) - bpb);
-    let endBeat = Math.min(lastEnd, Math.max(...starts) + 2 * bpb);
-    const capBeats = 40 / spb;
-    if (endBeat - startBeat > capBeats) endBeat = startBeat + capBeats;
+    const endBeat = Math.min(lastEnd, Math.max(...starts) + 2 * bpb);
     const window = { startBeat, endBeat };
     const jobs = [['mix', null], ...Object.entries(buses)];
     const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
-    const settled = await Promise.allSettled(jobs.map(([, tracks]) => session.renderExcerpt(scratchState, { endBeat, tracks, staged: stage })));
+    // Keep the export's frame-zero history for fades, automation and DSP. If
+    // that prefix exceeds the budget, report no measurement, not a truncated one.
+    const settled = await Promise.allSettled(jobs.map(([, tracks]) => session.renderExcerpt(scratchState, {
+      endBeat, tracks, staged: stage, maxRenderSeconds: 40,
+    })));
     const failed = settled.find((r) => r.status === 'rejected');
     if (failed) throw failed.reason;
     const rendered = settled.map((r) => r.value);
@@ -3598,12 +3636,12 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
   /** The musician's Hear it on a composition: re-check, then publish and write in ONE tick. */
   function commitComposition() {
     const c = idea.compose;
-    if (c.committed) return true; // Hear it again after Hear mine: already published
     const lost = c.auth.status({ turnMatters: false });
     if (lost !== 'ok') {
       abandonComposition(lost === 'changed' ? `AUTHORITY_LOST: ${sentenceEnd(c.auth.why())}. ${COMPOSE_NOTHING}` : `AUTHORITY_LOST: the arrangement moved on after you sent that. ${COMPOSE_NOTHING}`);
       return false;
     }
+    if (c.committed) return true; // already published, but authority still matters
     const built = buildCommands(session.edit, idea.fields, (f) => f.value);
     const dry = built.ok && built.commands.length ? session.edit.propose({ name: 'batch', args: { commands: built.commands } }) : { status: built.ok ? 'pending' : 'refused', errors: [built.error] };
     if (dry.status !== 'pending') { abandonComposition(`The DAW refused the composition now: ${refusalText(dry.errors?.[0] ?? dry.error).replace(/[.\s]+$/, '')}. ${COMPOSE_NOTHING}`); return false; }
@@ -3930,7 +3968,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
       }
       if (local?.control) {
         const reply = await control(local.control);
-        answer(reply);
+        if (reply) answer(reply);
         return;
       }
       // A request that reaches the Producer's model replaces a composition that
