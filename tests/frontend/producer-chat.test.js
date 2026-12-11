@@ -287,8 +287,9 @@ test('Thinking names the model and Stop aborts the request and applies nothing',
   const thinking = m.prod.querySelector('.daw__chat-thinking');
   assert.equal(thinking.hidden, false);
   assert.match(thinking.textContent, /Thinking….*deep:cloud.*\d+ s/);
-  assert.equal(m.input().disabled, true);
-  assert.equal(m.prod.querySelector('.daw__talk button[type="submit"]').disabled, true);
+  // Abracadabra-0 (contract section 7): the box and Send stay usable while busy.
+  assert.equal(m.input().disabled, false);
+  assert.equal(m.prod.querySelector('.daw__talk button[type="submit"]').disabled, false);
   const stop = [...thinking.querySelectorAll('button')].find((b) => b.textContent === 'Stop');
   stop.click();
   assert.equal(agentCalls(m.calls)[0].signal.aborted, true);

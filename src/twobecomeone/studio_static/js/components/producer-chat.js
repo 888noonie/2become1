@@ -20,6 +20,25 @@ export const DISPLAY_TURNS = 100;
 export const SENT_TURNS = 8;
 export const TEXT_LIMIT = 600;
 
+export const NOT_SENT_LINE = "Not sent: I'm still working on your last request. Say stop, cancel or stop everything, or send this when I've finished.";
+
+const URGENT = new Map([
+  ['stop', 'stop'], ['stop playing', 'stop'],
+  ['cancel', 'cancel'], ['never mind', 'cancel'],
+  ['stop everything', 'stopEverything'],
+]);
+
+/**
+ * The three urgent commands (contract section 7): the WHOLE utterance, trimmed,
+ * case-insensitive, one trailing "." or "!" ignored. "stop the drums" is not one.
+ * @returns {'stop'|'cancel'|'stopEverything'|null}
+ */
+export function classifyUrgent(text) {
+  if (typeof text !== 'string') return null;
+  const t = text.trim().replace(/[.!]$/, '').trim().replace(/\s+/g, ' ').toLowerCase();
+  return URGENT.get(t) ?? null;
+}
+
 const MODEL_KEY = 'twobecomeone.producer.model';
 const THINK_KEY = 'twobecomeone.producer.think';
 
@@ -103,8 +122,10 @@ function recall(key) {
  * @param {(url: string) => Promise<any>} o.fetchJson  GET a JSON route (the model list)
  * @param {() => void} [o.onStop]  the Stop button
  * @param {(text: string) => void} [o.onAnnounce]
+ * @param {(text: string) => void} [o.onSubmit]  a non-urgent message sent while NOT busy. When given, the chat owns the form's submit.
+ * @param {(kind: 'stop'|'cancel'|'stopEverything') => void} [o.onUrgent]  an urgent command, busy or not, called synchronously
  */
-export function mountProducerChat({ fetchJson, onStop = () => {}, onAnnounce = () => {} }) {
+export function mountProducerChat({ fetchJson, onStop = () => {}, onAnnounce = () => {}, onSubmit = null, onUrgent = () => {} }) {
   const history = createChatHistory();
   const state = {
     models: null, // the server's list, or null while unknown
@@ -132,7 +153,10 @@ export function mountProducerChat({ fetchJson, onStop = () => {}, onAnnounce = (
     'aria-label': 'Tell the Producer', placeholder: 'e.g. find the second chorus in the other song and put its vocals at bar 17. Enter sends, Shift+Enter adds a line.',
   });
   const send = h('button', { type: 'submit', class: 'button button--primary', text: 'Send' });
-  const form = h('form', { class: 'daw__talk', 'aria-label': 'Talk to the Producer' }, [input, send]);
+  // Always present and never disabled: Stop playback (contract section 7). The
+  // thinking line's Stop above only stops waiting.
+  const urgentStop = h('button', { type: 'button', class: 'button daw__chat-urgent-stop', text: 'Stop', 'aria-label': 'Stop playback', title: 'Stop playback. The Producer keeps working on its idea.' });
+  const form = h('form', { class: 'daw__talk', 'aria-label': 'Talk to the Producer' }, [input, send, urgentStop]);
 
   const root = h('div', { class: 'daw__chat' }, [log, options, modelNote, thinking, form]);
 
@@ -142,10 +166,38 @@ export function mountProducerChat({ fetchJson, onStop = () => {}, onAnnounce = (
   input.addEventListener('keydown', (ev) => {
     if (ev.key !== 'Enter' || ev.shiftKey || ev.isComposing) return;
     ev.preventDefault();
-    if (state.busy || !input.value.trim()) return;
+    if (!input.value.trim()) return;
+    // A caller that still owns its own submit keeps the old rule: no Enter while busy.
+    if (state.busy && typeof onSubmit !== 'function') return;
     form.dispatchEvent(new input.ownerDocument.defaultView.Event('submit', { bubbles: true, cancelable: true }));
   });
   stop.addEventListener('click', () => onStop());
+  urgentStop.addEventListener('click', () => onUrgent('stop'));
+
+  // The chat routes the message BEFORE the busy check (contract section 7, A9/A12).
+  // Not owned (no onSubmit) means the caller's own submit listener runs untouched.
+  if (typeof onSubmit === 'function') {
+    form.addEventListener('submit', (ev) => {
+      ev.preventDefault();
+      ev.stopImmediatePropagation();
+      const text = input.value;
+      if (!text.trim()) return;
+      const kind = classifyUrgent(text);
+      if (kind) {
+        input.value = '';
+        api.line('you', text.trim());
+        onUrgent(kind);
+        return;
+      }
+      if (state.busy) {
+        // Not sent and not queued (N9): the text stays exactly as typed.
+        api.line('producer', NOT_SENT_LINE, 'is-local');
+        return;
+      }
+      input.value = '';
+      onSubmit(text);
+    });
+  }
 
   const chosenModel = () => (state.models ?? []).find((m) => m.name === state.model) ?? null;
 
@@ -192,8 +244,8 @@ export function mountProducerChat({ fetchJson, onStop = () => {}, onAnnounce = (
     thinkingText.textContent = `Thinking… ${state.thinkingModel ? `${state.thinkingModel} · ` : ''}${seconds} s`;
   }
 
-  return {
-    root, log, input, send, form, history,
+  const api = {
+    root, log, input, send, form, history, urgentStop,
     /** The model the next turn asks for, and its thinking level. An empty model means the server default. */
     selection() { return { model: state.model, think: thinkChoices(chosenModel()).some((c) => c.value === state.think) ? state.think : 'off' }; },
     /** The model list, fetched once the panel is first shown. A failure keeps the default usable. */
@@ -221,13 +273,12 @@ export function mountProducerChat({ fetchJson, onStop = () => {}, onAnnounce = (
       if (state.models) drawModels();
     },
     models: () => state.models,
-    /** While a turn runs: the Thinking line (model and elapsed seconds), Send and the input off. */
+    /** While a turn runs: the Thinking line (model and elapsed seconds). The input, Send and Stop stay on. */
     setBusy(busy, { model = '' } = {}) {
       if (busy === state.busy && model === state.thinkingModel) return;
       const was = state.busy;
       state.busy = busy;
-      send.disabled = busy;
-      input.disabled = busy;
+      // The input, Send and Stop stay enabled while busy so an urgent word can be typed.
       modelSelect.disabled = busy;
       thinkSelect.disabled = busy;
       thinking.hidden = !busy;
@@ -274,4 +325,5 @@ export function mountProducerChat({ fetchJson, onStop = () => {}, onAnnounce = (
     announce: onAnnounce,
     dispose() { if (state.timer) globalThis.clearInterval(state.timer); state.timer = null; },
   };
+  return api;
 }
