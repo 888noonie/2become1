@@ -93,3 +93,52 @@ test('Play pressed while New is pending starts nothing', async () => {
   assert.equal(played, false);
   assert.ok(Engine.all.every((e) => !e.played));
 });
+
+// Codex review of 74f353d.
+test('#3 work claimed while an Open is pending owns nothing in the outgoing arrangement', async () => {
+  const { s, release, reached } = await session('/api/arrangements/slow');
+  const opening = s.open('slow');
+  await reached;
+  const token = s.claim(['A']);
+  assert.equal(s.current(token), false, 'the outgoing project accepts no new work');
+  assert.equal(s.owns(token), false);
+  const stage = new Map([['/api/stems/setA/audio?name=vocals&start=0&duration=30', { bytes: 8, channels: [], sampleRate: SR, length: 0 }]]);
+  assert.equal(s.commitStaged(stage, token), false, 'a staged passage is not published');
+  release();
+  await opening;
+  assert.equal(s.owns(s.claim(['A'])), true, 'a claim after the Open owns the opened project');
+});
+
+test('#4 a superseded Open does not keep Play refused on the project that replaced it', async () => {
+  const { s, release } = await session('/api/arrangements/slow');
+  const snapshot = s.edit.snapshot();
+  const fetchSlow = s.deps.fetchImpl;
+  s.deps.fetchImpl = async (url, o) => (url === '/api/arrangements/fast'
+    ? reply(200, { id: 'fast', name: 'Fast', project: snapshot }) : fetchSlow(url, o));
+  const first = s.open('slow');
+  await s.open('fast');
+  assert.equal(s.projectId, 'fast');
+  assert.equal(await s.play(), true, 'B is open and playable while A still waits');
+  release();
+  assert.equal(await first, null, 'the superseded Open installs nothing');
+  assert.equal(s.projectId, 'fast');
+});
+
+test('#6 a Save As whose name lookup outlived a New writes nothing', async () => {
+  const { s } = await session(null);
+  let release;
+  const held = new Promise((r) => { release = r; });
+  const puts = [];
+  const base = s.deps.fetchImpl;
+  s.deps.fetchImpl = async (url, init = {}) => {
+    if ((init.method ?? 'GET') === 'PUT') { puts.push(url); return reply(200, {}); }
+    if (url === '/api/arrangements') { await held; return reply(200, { items: [] }); }
+    return base(url, init);
+  };
+  const saving = s.save('Copy of Recent', { newId: true });
+  await wait();
+  await s.newProject();
+  release();
+  await assert.rejects(saving, /no longer open/);
+  assert.deepEqual(puts, [], 'nothing was written under the old name');
+});

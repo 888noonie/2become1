@@ -254,7 +254,11 @@ export class DawSession {
 
   /** True while the same project (and the same EditEngine) is open. */
   current(token) {
-    return Boolean(token) && !this._disposed && token.generation === this.generation && token.engine === this.edit;
+    if (!token || this._disposed || token.generation !== this.generation || token.engine !== this.edit) return false;
+    // Golden Ear review #3: while an Open or New is loading, the outgoing
+    // project accepts no new work. Only the transition's own token (used to
+    // decode the incoming project) stays current through that interval.
+    return this.pendingTransitions === 0 || token.transition === this.transitions;
   }
 
   /**
@@ -946,6 +950,11 @@ export class DawSession {
       if (!live()) throw retired();
     } else id = this.projectId ?? `${slug(label)}-${rand()}`;
     if (!live()) throw retired();
+    // Golden Ear review #6: a Save As whose name lookup outlived a New or Open
+    // must not write the replacement project under the old request's name.
+    if (this.edit !== initiatingEdit || this.transitions !== generation || this.pendingTransitions > 0) {
+      throw new Error('this save belongs to an arrangement that is no longer open');
+    }
     const revision = this.edit.revision;
     const res = await this.deps.fetchImpl(`/api/arrangements/${id}`, {
       method: 'PUT',
@@ -973,20 +982,33 @@ export class DawSession {
   /** Reopen a saved arrangement: validated restore, then its stems decoded. */
   async open(id) {
     this.generation += 1; // synchronously, before any await: every claim made so far is retired
-    const token = this.claim([]);
-    this.#beginTransition();
+    const token = this.#beginTransition();
     try {
       return await this.#openNow(id, token);
     } finally {
-      this.pendingTransitions -= 1;
+      this.#endTransition(token);
     }
   }
 
+  /**
+   * Start an Open or New. `pendingTransitions` is 1 while the LATEST
+   * transition is loading and 0 otherwise (Golden Ear review #4): a superseded
+   * Open that is still waiting on its fetch can install nothing, so it must
+   * not keep Play refused on the project that replaced it. Returns the
+   * transition's own claim, the only token current while it is pending.
+   */
   #beginTransition() {
     this.transitions += 1;
-    this.pendingTransitions += 1;
+    this.pendingTransitions = 1;
     this._sourceAbort.abort();
     this._sourceAbort = new AbortController();
+    const token = this.claim([]);
+    token.transition = this.transitions;
+    return token;
+  }
+
+  #endTransition(token) {
+    if (token.transition === this.transitions) this.pendingTransitions = 0;
   }
 
   async #openNow(id, token) {
@@ -1025,12 +1047,11 @@ export class DawSession {
   /** Start a new, empty arrangement (the current one is left as saved). */
   async newProject() {
     this.generation += 1; // synchronously, before any await
-    const token = this.claim([]);
-    this.#beginTransition();
+    const token = this.#beginTransition();
     try {
       await this.#newNow(token);
     } finally {
-      this.pendingTransitions -= 1;
+      this.#endTransition(token);
     }
   }
 

@@ -615,3 +615,96 @@ test('New retires the comparison: its takes belong to the last arrangement', asy
   assert.equal(strip.hidden, true);
   assert.equal(ctxs[0].closed, true, 'the comparison stopped sounding');
 });
+
+// Golden Ear review (Codex, 2026-12-11) on 74f353d.
+const heldContexts = () => {
+  const ctxs = [];
+  const releases = [];
+  class Slow extends FakeContext {
+    constructor() { super(); this.state = 'suspended'; }
+    resume() { return new Promise((r) => { releases.push(() => { this.state = 'running'; r(); }); }); }
+  }
+  return { ctxs, release: () => releases.splice(0).forEach((f) => f()), make: () => { const c = new Slow(); ctxs.push(c); return c; } };
+};
+const playHandoff = (prod) => [...prod.querySelectorAll('.daw__compare button')].find((b) => b.textContent === 'Play the handoff').click();
+
+test('#1 another instrument starting retires a comparison still waiting on the audio device', async () => {
+  for (const owner of ['desk', 'preview', 'arrangement']) {
+    const { s, prod, tell } = await mounted();
+    const held = heldContexts();
+    s.deps.createContext = held.make;
+    await tell('Take the decks');
+    assert.equal(prod.querySelector('.daw__compare').hidden, false);
+    playHandoff(prod);
+    await new Promise((r) => setTimeout(r, 0));
+    window.dispatchEvent(new window.CustomEvent('twobecomeone:exclusive-play', { detail: { owner } }));
+    held.release();
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(held.ctxs[0].sources.length, 0, `${owner} started: the comparison scheduled nothing`);
+    assert.equal(held.ctxs[0].closed, true);
+    document.getElementById('main').replaceChildren();
+  }
+});
+
+test('#1 the comparison announces itself, so the desk and previews stop when it starts', async () => {
+  const { s, prod, tell } = await mounted();
+  s.deps.createContext = () => new FakeContext();
+  await tell('Take the decks');
+  const owners = [];
+  const seen = (ev) => owners.push(ev.detail?.owner);
+  window.addEventListener('twobecomeone:exclusive-play', seen);
+  try {
+    playHandoff(prod);
+    await new Promise((r) => setTimeout(r, 0));
+  } finally { window.removeEventListener('twobecomeone:exclusive-play', seen); }
+  assert.deepEqual(owners, ['compare']);
+});
+
+const holdOpen = (s) => {
+  let release;
+  const held = new Promise((r) => { release = r; });
+  const snapshot = s.edit.snapshot();
+  const original = s.deps.fetchImpl;
+  s.deps.fetchImpl = async (url, opts) => {
+    if (url === '/api/arrangements/held') { await held; return { ok: true, json: async () => ({ id: 'held', name: 'Held', project: snapshot }) }; }
+    return original(url, opts);
+  };
+  return { task: s.open('held'), release };
+};
+
+test('#1 the comparison cannot start while another arrangement is opening', async () => {
+  const { s, prod, tell } = await mounted();
+  const ctxs = [];
+  s.deps.createContext = () => { const c = new FakeContext(); ctxs.push(c); return c; };
+  await tell('Take the decks');
+  const strip = prod.querySelector('.daw__compare');
+  const button = [...strip.querySelectorAll('button')].find((b) => b.textContent === 'Play the handoff');
+  const { task, release } = holdOpen(s);
+  try {
+    button.click();
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(ctxs.reduce((n, c) => n + c.sources.length, 0), 0, 'nothing from the outgoing arrangement sounds');
+  } finally { release(); await task; }
+});
+
+test('#2 a Play refused while an arrangement is opening silences nothing else', async () => {
+  const { s } = await mounted();
+  const { task, release } = holdOpen(s);
+  const owners = [];
+  const seen = (ev) => owners.push(ev.detail?.owner);
+  window.addEventListener('twobecomeone:exclusive-play', seen);
+  try {
+    document.querySelector('.daw__play').click();
+    await new Promise((r) => setTimeout(r, 0));
+    assert.deepEqual(owners, [], 'no exclusive-play event for a Play that cannot start');
+  } finally { window.removeEventListener('twobecomeone:exclusive-play', seen); release(); await task; }
+});
+
+test('#5 the Producer\'s Play reaches the session with its own transport reservation', async () => {
+  const { s, tell } = await mounted();
+  const calls = [];
+  s.play = async (guard = {}) => { calls.push(guard); return true; };
+  await tell('play');
+  assert.ok(calls.length >= 1, 'the Producer asked the session to play');
+  assert.equal(typeof calls.at(-1).transport, 'number', 'the reserved transport id is forwarded');
+});

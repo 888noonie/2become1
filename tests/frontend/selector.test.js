@@ -1227,13 +1227,15 @@ test('R4.1 a Place Stem started during Open cannot land in the arrangement that 
     { stemSetId: 'setQ', role: 'vocals', audioUrl: base, trackId: 'tQ', trackName: 'Q' },
     { trackIndex: 0, startBeat: 0, section: { startSec: 0, seconds: 30 }, url: `${base}&start=0&duration=30` },
   );
-  for (let i = 0; i < 40 && m.gate.hits === 0; i += 1) await wait();
-  assert.ok(m.gate.hits);
+  // Golden Ear review #3: while the Open is pending the outgoing project
+  // accepts no new work, so the Place is refused before it decodes anything.
+  const out = await placing;
+  assert.equal(m.gate.hits, 0, 'nothing was decoded for the outgoing arrangement');
   openRelease();
   await opening;
   placeRelease();
-  const out = await placing;
   assert.equal(out.ok, false);
+  assert.equal(out.error.code, 'PLACE_STALE');
   assert.equal(m.s.state.clips.length, 0, 'nothing was placed in the opened arrangement');
 });
 

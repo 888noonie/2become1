@@ -2,21 +2,21 @@
 
 Repository skills in this directory were written by Grok against the published code on `main`. A local skill counts only after that agent's own file exists.
 
-`docs/golden-encore-opus` is a local branch and worktree at `/home/richardn/MISIX-worktrees/golden-encore`. It has no commit of its own. Claude Opus left uncommitted notes there. Those notes were checked against `time-math.js`, `automation.js`, `producer-intent.js`, `project-state.js`, `daw-session.js`, and `arrangement-producer.js`, then folded into `skills/black-tie-daw/SKILL.md`, `skills/clockwork-audio/SKILL.md`, `skills/autonomous-producer/SKILL.md`, and `skills/audio-validation/SKILL.md`. Claude Sonnet has no separate commit.
+`docs/golden-encore-opus` is a local branch and worktree (not published). It has no commit of its own. Claude Opus left uncommitted notes there. Those notes were checked against `time-math.js`, `automation.js`, `producer-intent.js`, `project-state.js`, `daw-session.js`, and `arrangement-producer.js`, then folded into `skills/black-tie-daw/SKILL.md`, `skills/clockwork-audio/SKILL.md`, `skills/autonomous-producer/SKILL.md`, and `skills/audio-validation/SKILL.md`. Claude Sonnet has no separate commit.
 
 ## Codex
 
-Codex maintains `~/.codex/skills/2become1-audio-review/SKILL.md`. See the [First Hearing concurrency review](../docs/first-hearing-codex-review.md) for the accepted checkpoint, the races that survived earlier repairs and the controls that exposed them. Use the [Producer skill](autonomous-producer/SKILL.md) for candidate construction and audio measurement.
+Codex keeps its own local skill, `2become1-audio-review` (not in this repository). See the [First Hearing concurrency review](../docs/first-hearing-codex-review.md) for the accepted checkpoint, the races that survived earlier repairs and the controls that exposed them. Use the [Producer skill](autonomous-producer/SKILL.md) for candidate construction and audio measurement.
 
 ## Claude Sonnet
 
-Pending. `~/.claude/skills` exists, and Sonnet has not written a file there.
+Pending. Sonnet has not written its own local skill.
 
-When Sonnet runs, save `~/.claude/skills/2become1-sonnet-craft/SKILL.md` for direct waveform editing, Draw Levels pointer and keyboard behaviour, focus staying on the selected point, and the musical flow of Black Tie. Source of truth: `skills/black-tie-daw/SKILL.md`, `skills/clockwork-audio/SKILL.md`, `tests/browser/final_movement_levels.js`, `tests/browser/black_tie_encore.js`. Write it from Sonnet's own session.
+When Sonnet runs, it saves a local `2become1-sonnet-craft` skill for direct waveform editing, Draw Levels pointer and keyboard behaviour, focus staying on the selected point, and the musical flow of Black Tie. Source of truth: `skills/black-tie-daw/SKILL.md`, `skills/clockwork-audio/SKILL.md`, `tests/browser/final_movement_levels.js`, `tests/browser/black_tie_encore.js`. Write it from Sonnet's own session.
 
 ## Claude Opus
 
-Saved by Claude Opus. Verified files: `~/.claude/skills/2become1-opus-craft/SKILL.md` (updated 2026-11-23 with the First Hearing lessons and the `dbc92e2` checkpoint) and `~/.claude/skills/opus-senior-workflow/SKILL.md`. Both point at the repository skills. There is still no Claude commit on `docs/golden-encore-opus`.
+Saved by Claude Opus as two local skills, `2become1-opus-craft` (updated 2026-11-23 with the First Hearing lessons and the `dbc92e2` checkpoint) and `opus-senior-workflow`, outside this repository. Both point at the repository skills. There is still no Claude commit on `docs/golden-encore-opus`.
 
 ## Working pattern that held up
 

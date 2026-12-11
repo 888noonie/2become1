@@ -22,6 +22,9 @@ import { mountProducerChat } from './producer-chat.js';
 import { EditEngine } from '../arrangement/edit-api.js';
 import { compareCandidates, describeMeasures, measureExcerpt } from '../arrangement/audition.js';
 import { compareSpan, mountTakeCompare } from './take-compare.js';
+
+// The one-sound-at-a-time handshake shared with the panel, desk and previews.
+const EXCLUSIVE_PLAY_EVENT = 'twobecomeone:exclusive-play';
 import { DECK_REVISIONS, arrangementBeatForSource, arrangementPlans, bedDipPoints, chorusUtterance, creativeDirection, deckChoice, descriptorFrom, entrancePoints, explainCandidate, measurePlan, pickPlan, pitchFor, playbackSpeed, scoredRows, stylePlan, targetSection } from '../arrangement/chorus-fit.js';
 
 /**
@@ -527,8 +530,19 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
   // OPERATION FIRST ENCORE: both measured takes, side by side for the ear.
   const compare = mountTakeCompare({
     createContext: () => (session.deps?.createContext ? session.deps.createContext() : new AudioContext({ sampleRate: SAMPLE_RATE })),
-    // Pressing Play here is the musician's gesture: the transport stops.
-    beforePlay: () => { if (session.isPlaying?.()) session.stop(); },
+    // Pressing Play here is the musician's gesture. The comparison joins the
+    // exclusive-play handshake (Golden Ear review #1): the Arrangement (its
+    // pending Play too), the Performance desk and any preview stop. A bare
+    // session without the panel is stopped directly.
+    beforePlay: () => {
+      const view = container.ownerDocument.defaultView;
+      view.dispatchEvent(new view.CustomEvent(EXCLUSIVE_PLAY_EVENT, { detail: { owner: 'compare' } }));
+      if (typeof play !== 'function') session.stop();
+    },
+    // Never while another arrangement is opening, and never for takes that
+    // belong to a project that has since been replaced.
+    canStart: () => (session.pendingTransitions ?? 0) === 0
+      && (!compare.offered || compare.offered.projectGeneration === (session.transitions ?? 0)),
     onAnnounce: (text) => onAnnounce(text),
     // Listening is kept apart from the measurement it may disagree with.
     onPrefer: (verdict) => {
@@ -692,11 +706,18 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     if (conv.mode === 'decks') { conv.mode = 'jam'; conv.epoch += 1; }
   }
 
+  // Another instrument started (the Arrangement, its pending Play, the desk or
+  // a preview): the comparison stops, including a start still waiting on the
+  // audio device, so the two never sound together (Golden Ear review #1).
+  const onExclusivePlay = (ev) => { if (ev.detail?.owner !== 'compare') compare.stop(); };
+  container.ownerDocument.defaultView.addEventListener(EXCLUSIVE_PLAY_EVENT, onExclusivePlay);
+
   function sync() {
     // The session transport and the comparison never sound together.
     if (compare.playing && session.isPlaying?.()) compare.stop();
-    // Another project is open: these takes belong to the last one.
-    if (compare.offered && compare.offered.projectGeneration !== (session.transitions ?? 0)) compare.clear();
+    // Another project is open or opening: these takes belong to the last one.
+    if (compare.offered && (compare.offered.projectGeneration !== (session.transitions ?? 0)
+      || (session.pendingTransitions ?? 0) > 0)) compare.clear();
     followArrangement();
     if (idea && ideaBankExpired()) dropBankExpiredIdea();
     noteHumanMoves();
@@ -3376,6 +3397,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
   }, 500);
   return {
     dispose: () => {
+      container.ownerDocument.defaultView.removeEventListener(EXCLUSIVE_PLAY_EVENT, onExclusivePlay);
       compare.clear();
       conv.epoch += 1;
       container.ownerDocument.defaultView.clearInterval(timer);

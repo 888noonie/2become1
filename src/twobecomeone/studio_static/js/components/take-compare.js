@@ -65,7 +65,9 @@ export function blindOrder(n, rand = Math.random) {
  * @param {(verdict: object) => void} [o.onPrefer] records the listening verdict.
  * @param {() => number} [o.rand]
  */
-export function mountTakeCompare({ createContext, beforePlay = () => {}, onAnnounce = () => {}, onPrefer = () => {}, rand = Math.random } = {}) {
+// `canStart` is asked before and after the audio device resumes: false (for
+// example while another arrangement is opening) means nothing starts.
+export function mountTakeCompare({ createContext, beforePlay = () => {}, canStart = () => true, onAnnounce = () => {}, onPrefer = () => {}, rand = Math.random } = {}) {
   let pair = null;          // { requestId, takes:[{label,l,r,summary}], onLanes, span, sampleRate, measuredChoice, reason }
   let order = [0, 1];       // display slot -> take index
   let blind = false;
@@ -156,7 +158,7 @@ export function mountTakeCompare({ createContext, beforePlay = () => {}, onAnnou
   }
 
   async function start() {
-    if (!pair || audio || starting) return;
+    if (!pair || audio || starting || !canStart()) return;
     beforePlay();
     const ctx = createContext();
     // A Stop, clear or new offer while resume() is pending retires this start
@@ -171,7 +173,11 @@ export function mountTakeCompare({ createContext, beforePlay = () => {}, onAnnou
       closeQuietly(ctx);
       throw err;
     }
-    if (ticket !== startTicket || !pair) { closeQuietly(ctx); return; }
+    if (ticket !== startTicket || !pair || !canStart()) {
+      if (ticket === startTicket) { starting = null; render(); }
+      closeQuietly(ctx);
+      return;
+    }
     starting = null;
     const at = ctx.currentTime + 0.05;
     const gains = [];

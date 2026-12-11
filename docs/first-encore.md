@@ -97,3 +97,35 @@ them, four `bounce-artifact` tests fail with ENOENT.
 - Playback is not loudness-matched. The takes differ by about 0.2 dB at the
   handoff here, and the measured levels are shown. A louder take tends to win
   by ear, so that is worth knowing on real songs.
+
+## Golden Ear integration review (2026-12-11)
+
+Two independent read-only reviews of the integration (`integration/golden-ear-act1`)
+found playback-authority defects, now fixed with tests that go red on the code
+before each fix:
+
+- Hermes on `2d7fc9e`: Stop during a slow `AudioContext.resume()`; Play during a
+  pending Open. Fixed in `74f353d`.
+- Codex on `74f353d`. The fixes:
+  - The comparison joins `twobecomeone:exclusive-play` (owner `compare`), so the
+    Arrangement (its pending Play too), the Performance desk and previews stop when
+    it starts, and any of them starting retires the comparison's pending start.
+  - It cannot start while an Open or New is pending, or for a replaced project.
+  - A Play refused during Open dispatches no exclusive-play.
+  - While a transition is pending, only that transition's own token is `current`,
+    so Selector claims and staged commits cannot act on the outgoing project.
+  - Only the latest Open/New clears the pending state.
+  - The panel forwards the Producer's `transport` reservation.
+  - Save As re-checks the project before its PUT.
+
+Known limits, recorded rather than patched (contrived races, no normal-use
+reproduction):
+
+- A hand edit, bank replacement or Undo that lands while the Producer's own Play
+  is preparing, after its measured write, can leave the comparison offering the
+  earlier PCM labelled as the take on the lanes. Completion and Compare publication
+  check request and project identity, not the sound-affecting state. Fix when
+  "apply the other take" is built, on one request-authority object.
+- `compareSpan` floors its frame bounds while measurement rounds them, so the
+  comparison may start one sample before the measured boundary. Reuse the measured
+  frame bounds when this code is next touched.

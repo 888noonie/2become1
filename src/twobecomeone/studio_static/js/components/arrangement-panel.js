@@ -1798,11 +1798,17 @@ export function mountArrangementPanel(opts) {
   // operation that no longer owns its project and banks starts nothing and
   // silences nothing. `alive` carries the turn's own retirement. DawSession.play
   // asks both again after every await and immediately before the engine starts.
-  const play = ({ token, alive } = {}) => {
+  // `transport` is the Producer's reserved operation id, forwarded so its
+  // later `stopOwned` stops only its own playback (Golden Ear review #5).
+  const play = ({ token, alive, transport } = {}) => {
     if (token && !session.owns(token)) return Promise.resolve(false);
     if (typeof alive === 'function' && !alive()) return Promise.resolve(false);
+    // A Play refused because an arrangement is opening must not silence the
+    // desk, a preview or the comparison first (Golden Ear review #2): the
+    // session says why and starts nothing.
+    if ((session.pendingTransitions ?? 0) > 0) return session.play({ token, alive, transport });
     win.dispatchEvent(new win.CustomEvent(EXCLUSIVE_PLAY_EVENT, { detail: { owner: 'arrangement' } }));
-    return session.play({ token, alive });
+    return session.play({ token, alive, transport });
   };
   on(win, EXCLUSIVE_PLAY_EVENT, (ev) => { if (ev.detail?.owner !== 'arrangement') session.stop(); });
   playBtn.addEventListener('click', () => { void play(); });
