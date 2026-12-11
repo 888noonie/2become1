@@ -83,6 +83,7 @@ function errorText(err) {
 }
 
 const ACTIVE = new Set(['starting', 'playing', 'seeking']);
+const LANE_COUNT = 8;
 
 export class DawSession {
   /**
@@ -100,6 +101,11 @@ export class DawSession {
     this.generation = 0;
     this.bankRevision = { A: 0, B: 0 };
     this._bankDigest = { A: '', B: '' };
+    // ABRACADABRA-0: the same idea per LANE. A composition chooses its lanes
+    // only after the model answers, so Send records all eight and the answer
+    // asks only about the lanes it writes. Bumped wherever bankRevision is.
+    this.laneRevision = Array.from({ length: LANE_COUNT }, () => 0);
+    this._laneDigest = Array.from({ length: LANE_COUNT }, () => '');
     // The shared tempo and meter are NOT bank material: they move when the
     // first song is brought in. Only a plan that depends on them claims them.
     this.tempoRevision = 0;
@@ -198,14 +204,19 @@ export class DawSession {
    */
   #bankDigest(group) {
     const base = GROUP_BASE[group];
+    return this.#laneDigest(base, 4);
+  }
+
+  /** The digest of `count` lanes from `base`: their tracks, clips and referenced assets. */
+  #laneDigest(base, count) {
     const state = this.edit.state;
     const stable = (v) => (Array.isArray(v) ? v.map(stable)
       : v && typeof v === 'object' ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, stable(v[k])]))
         : v);
-    const clips = state.clips.filter((c) => c.trackIndex >= base && c.trackIndex < base + 4);
+    const clips = state.clips.filter((c) => c.trackIndex >= base && c.trackIndex < base + count);
     const assetIds = [...new Set(clips.map((c) => c.assetId))].sort();
     return JSON.stringify(stable([
-      state.tracks.slice(base, base + 4), clips, assetIds.map((id) => state.assets[id] ?? null),
+      state.tracks.slice(base, base + count), clips, assetIds.map((id) => state.assets[id] ?? null),
     ]));
   }
 
@@ -218,11 +229,22 @@ export class DawSession {
         this.bankRevision[group] += 1;
       }
     }
+    for (let lane = 0; lane < LANE_COUNT; lane += 1) {
+      const digest = this.#laneDigest(lane, 1);
+      if (digest !== this._laneDigest[lane]) {
+        this._laneDigest[lane] = digest;
+        this.laneRevision[lane] += 1;
+      }
+    }
     const tempo = JSON.stringify([this.edit.state.transport.masterBpm, this.edit.state.transport.timeSignature]);
     if (tempo !== this._tempoDigest) {
       this._tempoDigest = tempo;
       this.tempoRevision += 1;
     }
+  }
+
+  #bumpLanes() {
+    for (let lane = 0; lane < LANE_COUNT; lane += 1) this.laneRevision[lane] += 1;
   }
 
   /** Watch one EditEngine: every committed edit, undo and redo passes here. */
@@ -239,7 +261,7 @@ export class DawSession {
    * revision now. `tempo: true` also records the shared tempo and meter, for
    * a plan whose result depends on them.
    */
-  claim(banks = [], { tempo = false } = {}) {
+  claim(banks = [], { tempo = false, lanes = null } = {}) {
     this.#refreshBanks();
     const list = typeof banks === 'string' ? [banks] : [...banks];
     const revisions = {};
@@ -249,6 +271,10 @@ export class DawSession {
     }
     const token = { generation: this.generation, engine: this.edit, revisions };
     if (tempo) token.tempo = this.tempoRevision;
+    // `lanes: 'all'` records every lane's revision (a composition's Send-time
+    // snapshot); `owns(token, { onlyLanes })` then asks only about its targets.
+    if (lanes === 'all') token.lanes = [...this.laneRevision];
+    else if (lanes !== null) throw new RangeError("lanes must be 'all'");
     return token;
   }
 
@@ -268,17 +294,27 @@ export class DawSession {
    * shared tempo is asked): a Selector answer only needs the banks its
    * actions touch.
    */
-  owns(token, { only = null, tempo = null } = {}) {
+  owns(token, { only = null, tempo = null, onlyLanes = null } = {}) {
     if (!this.current(token)) return false;
     this.#refreshBanks();
     const banks = Object.entries(token.revisions ?? {}).filter(([g]) => !only || only.includes(g));
     if (!banks.every(([g, rev]) => this.bankRevision[g] === rev)) return false;
+    // ABRACADABRA-0: only the lanes a composition writes. A token that never
+    // recorded lanes cannot prove them, so it owns none.
+    if (onlyLanes) {
+      if (!Array.isArray(token.lanes)) return false;
+      if (!onlyLanes.every((i) => Number.isInteger(i) && i >= 0 && i < LANE_COUNT && this.laneRevision[i] === token.lanes[i])) return false;
+    }
     const askTempo = tempo ?? token.tempo !== undefined;
     return !askTempo || token.tempo === undefined || this.tempoRevision === token.tempo;
   }
 
   /** A new token for the same banks, taken after an operation's own commit. */
-  reclaim(token) { return this.claim(Object.keys(token?.revisions ?? {}), { tempo: token?.tempo !== undefined }); }
+  reclaim(token) {
+    return this.claim(Object.keys(token?.revisions ?? {}), {
+      tempo: token?.tempo !== undefined, ...(Array.isArray(token?.lanes) ? { lanes: 'all' } : {}),
+    });
+  }
 
   // ---------------------------------------------------------------- editing
 
@@ -501,12 +537,12 @@ export class DawSession {
     if (audio.numberOfChannels > 2) throw new Error('only mono or stereo stems are supported');
     const decoded = audio.length * audio.numberOfChannels * 4;
     if (decoded > limits.perStem) {
-      throw new Error(`decodes to ${(decoded / MIB).toFixed(1)} MiB, over the ${limits.perStem / MIB} MiB per-stem limit; choose a shorter section`);
+      throw Object.assign(new Error(`decodes to ${(decoded / MIB).toFixed(1)} MiB, over the ${limits.perStem / MIB} MiB per-stem limit; choose a shorter section`), { code: 'BUDGET_EXCEEDED' });
     }
     let held = this.decodedBytes;
     if (stage) for (const [u, r] of stage) if (!this.buffers[u]) held += r.bytes;
     if (held + decoded > limits.total) {
-      throw new Error(`would hold ${((held + decoded) / MIB).toFixed(1)} MiB of decoded audio, over the ${limits.total / MIB} MiB limit`);
+      throw Object.assign(new Error(`would hold ${((held + decoded) / MIB).toFixed(1)} MiB of decoded audio, over the ${limits.total / MIB} MiB limit`), { code: 'BUDGET_EXCEEDED' });
     }
     const channels = [];
     for (let c = 0; c < audio.numberOfChannels; c += 1) channels.push(audio.getChannelData(c));
@@ -678,17 +714,47 @@ export class DawSession {
     return true;
   }
 
-  /** Which library track each bank holds, read from the clips on its lanes. */
+  /**
+   * Take back PCM that `commitStaged` just published for a composition whose
+   * batch was then refused: it leaves the cache and the byte budget as if it
+   * had never been published. Only the URLs the caller itself published.
+   */
+  unpublish(urls) {
+    for (const url of urls) {
+      const record = this.buffers[url];
+      if (!record) continue;
+      this.decodedBytes -= record.bytes;
+      delete this.buffers[url];
+      peakCache.delete(url);
+    }
+  }
+
+  /**
+   * Which library track each bank holds, read from the clips on its lanes.
+   * The first recording found names the bank (as always). A bank that holds
+   * clips from more than one recording also says `mixed: true` and lists
+   * every recording in `sources` (ABRACADABRA-0: a composition puts three
+   * recordings on one bank's lanes), so nothing reads the first as the whole.
+   */
   groups() {
     const out = {};
+    const state = this.edit.state;
     for (const [group, base] of Object.entries(GROUP_BASE)) {
-      const clip = this.edit.state.clips.find((c) => c.trackIndex >= base && c.trackIndex < base + 4
-        && this.edit.state.assets[c.assetId]?.source?.trackId);
-      const src = clip ? this.edit.state.assets[clip.assetId].source : null;
-      if (src) {
-        out[group] = { trackId: src.trackId, title: src.title, stemSetId: src.stemSetId ?? null,
-          bpm: this.edit.state.assets[clip.assetId].nativeBpm ?? null };
+      const clips = state.clips.filter((c) => c.trackIndex >= base && c.trackIndex < base + 4
+        && state.assets[c.assetId]?.source?.trackId);
+      const clip = clips[0];
+      const src = clip ? state.assets[clip.assetId].source : null;
+      if (!src) continue;
+      out[group] = { trackId: src.trackId, title: src.title, stemSetId: src.stemSetId ?? null,
+        bpm: state.assets[clip.assetId].nativeBpm ?? null };
+      const seen = new Map();
+      for (const c of clips) {
+        const s2 = state.assets[c.assetId].source;
+        const key = `${s2.trackId}|${s2.stemSetId ?? ''}`;
+        if (!seen.has(key)) seen.set(key, { trackId: s2.trackId, title: s2.title ?? null, stemSetId: s2.stemSetId ?? null, clipIds: [] });
+        seen.get(key).clipIds.push(c.id);
       }
+      if (seen.size > 1) { out[group].mixed = true; out[group].sources = [...seen.values()]; }
     }
     return out;
   }
@@ -1034,6 +1100,7 @@ export class DawSession {
     this.#watch(restored);
     this.bankRevision.A += 1; // a claim taken while this Open was loading owns nothing now
     this.bankRevision.B += 1;
+    this.#bumpLanes();
     this.projectId = envelope.id;
     this.projectName = envelope.name;
     this.savedRevision = this.edit.revision;
@@ -1063,6 +1130,7 @@ export class DawSession {
     this.#watch(this.edit);
     this.bankRevision.A += 1;
     this.bankRevision.B += 1;
+    this.#bumpLanes();
     this.projectId = null;
     this.projectName = 'Untitled arrangement';
     this.savedRevision = null;
@@ -1138,7 +1206,7 @@ export class DawSession {
    * run; docs/first-hearing.md has the measured figure). `tracks` (lane indices) renders one lane group through the
    * same chain, for measuring drums or vocals on their own.
    */
-  async renderExcerpt(state, { endBeat, tracks = null } = {}) {
+  async renderExcerpt(state, { endBeat, tracks = null, staged = null } = {}) {
     if (state === this.edit.state) throw new Error('render a candidate copy, not the live project');
     if (!state.clips.length) throw new Error('there is nothing on the lanes to measure');
     if (state.clips.length > EXPORT_CLIP_LIMIT) {
@@ -1149,7 +1217,10 @@ export class DawSession {
     const endFrame = Math.max(1, Math.round(endBeat * (60 / bpm) * plan.sampleRate));
     plan.output = { ...plan.output, totalFrames: endFrame };
     const keep = tracks ? new Set(tracks) : null;
-    const { audioBuffer, wallMs } = await this.deps.renderOffline(plan, this.buffers, {
+    // `staged` (a Map url -> record, from loadSource with `stage`) lets a
+    // composition be measured BEFORE its PCM is published or charged.
+    const buffers = staged && staged.size ? { ...this.buffers, ...Object.fromEntries(staged) } : this.buffers;
+    const { audioBuffer, wallMs } = await this.deps.renderOffline(plan, buffers, {
       ...this.deps.modules,
       StretchFactory: this.deps.StretchFactory,
       clipFilter: keep ? (clip) => keep.has(clip.trackIndex) : null,

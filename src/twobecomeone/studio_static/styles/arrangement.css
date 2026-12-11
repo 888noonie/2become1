@@ -417,6 +417,13 @@
 .daw__confirm .button:focus-visible { outline: 2px solid var(--color-focus); outline-offset: 2px; }
 .daw__confirm-note { flex-basis: 100%; font-size: var(--text-sm); color: var(--color-muted); }
 .daw__confirm-note:empty { display: none; }
+/* ABRACADABRA-0: the composition card, the displaced-clips list and the analysis wait. */
+.daw__compose { margin-top: var(--space-2); display: grid; gap: var(--space-1); }
+.daw__compose-parts, .daw__confirm-list { margin: 0; padding-left: 18px; display: grid; gap: var(--space-1); }
+.daw__compose-parts li, .daw__confirm-list li { line-height: 1.4; overflow-wrap: anywhere; }
+.daw__compose-measure { margin: 0; font-size: var(--text-sm); color: var(--color-muted); }
+.daw__analyzing { align-items: center; }
+.daw__confirm-list { flex-basis: 100%; font-size: var(--text-sm); }
 .daw__heard-song + .daw__heard-song { margin-top: var(--space-2); }
 .daw__heard-list { margin: 0; padding-left: 18px; display: grid; gap: var(--space-1); }
 .daw__heard-list li { line-height: 1.4; }

@@ -602,7 +602,7 @@ function clipCommands(state, clipId, want, load) {
  * Where a passage lives as a Studio source: the stem cut (a sample-exact
  * start in the stem file), the in-point inside it and the source length.
  */
-export function passageSource(analysis, group, stem, passage, { lengthBars = null } = {}) {
+export function passageSource(analysis, group, stem, passage, { lengthBars = null, exact = false } = {}) {
   const rate = analysis.stemSampleRate;
   if (!Number.isInteger(rate) || rate <= 0) return { refusal: "I can't place that exactly: the stem's sample rate is unknown." };
   const stemSetId = group.stemSetId ?? analysis.stemSetId;
@@ -613,12 +613,21 @@ export function passageSource(analysis, group, stem, passage, { lengthBars = nul
   const cutStart = startFrame / rate;
   let lengthSec = passage.endSec - passage.startSec;
   if (NUMBER(lengthBars) && lengthBars > 0) lengthSec = Math.min(lengthSec, lengthBars * bar);
-  const inPoint = passage.startSec - cutStart;
+  // `exact` (a composition): the passage itself starts on a whole sample of the
+  // stem file. The in-point is the distance, in whole samples, from the cut's
+  // first sample to that one, so the first heard sample is passageFrame / rate
+  // to 1e-9 s. Against the analysis seconds the error is only the rounding to
+  // that sample, at most 0.5 / rate, and it is reported (`roundingSec`).
+  const passageFrame = Math.round(passage.startSec * rate);
+  const inPoint = exact ? (passageFrame - startFrame) / rate : passage.startSec - cutStart;
   const need = inPoint + lengthSec + 0.25 * bar;
   const seconds = SECTION_CHOICES.find((s) => s >= need) ?? SECTION_CHOICES[SECTION_CHOICES.length - 1];
   lengthSec = Math.min(lengthSec, seconds - inPoint - 0.01);
   const url = `/api/stems/${encodeURIComponent(stemSetId)}/audio?name=${encodeURIComponent(stem)}&start=${cutStart}&duration=${seconds}`;
-  return { url, rate, startFrame, cutStart, seconds, inPoint, lengthSec, stemSetId };
+  return {
+    url, rate, startFrame, cutStart, seconds, inPoint, lengthSec, stemSetId,
+    passageFrame, firstHeardSec: passageFrame / rate, roundingSec: Math.abs(passageFrame / rate - passage.startSec),
+  };
 }
 
 function trackFieldFor(index, key, value) {
@@ -653,24 +662,35 @@ export function buildIdea(state, spec, { analyses = {}, groups = {}, records = {
   const fields = [];
   const notes = [];
   const passages = [];
+  const composed = [];
+  let composedAt = 0; // a composition's part notes stay in the order its parts were given
   if (spec.main && spec.main.startBeat !== null) passages.push(spec.main);
   for (const part of spec.parts ?? []) if (part && part.startBeat !== null) passages.push(part);
   let vocalEnd = null;
   let vocalStart = null;
   for (const m of passages) {
-    const analysis = analyses[m.song];
-    const group = groups[m.song];
-    if (!analysis || !group) return { refusal: `Song ${m.song} is no longer on the lanes.`, fields: [] };
-    const src = passageSource(analysis, group, m.stem, m.passage, { lengthBars: m.lengthBars });
+    // ABRACADABRA-0: a part may name its recording (`m.source`, a source
+    // record) instead of a bank letter. Its analysis is keyed by track id.
+    const from = m.source ?? null;
+    const analysis = from ? analyses[from.trackId] : analyses[m.song];
+    const group = from ?? groups[m.song];
+    if (!group) return { refusal: `Song ${m.song} is no longer on the lanes.`, fields: [] };
+    if (!analysis) return { refusal: `The listening for “${group.title}” is not loaded, so I cannot place its passage.`, fields: [] };
+    if (from && analysis.stemSetId && analysis.stemSetId !== from.stemSetId) {
+      return { refusal: `The listening for “${group.title}” belongs to a different stem set, so I did not place its passage.`, fields: [] };
+    }
+    const tag = from ? from.title : m.song;
+    const src = passageSource(analysis, group, m.stem, m.passage, { lengthBars: m.lengthBars, exact: Boolean(from) });
     if (src.refusal) return { refusal: src.refusal, fields: [] };
     const record = records[src.url];
     if (!record) return { needsSource: src.url, fields: [] };
-    const nativeBpm = Number(group.bpm) || analysis.bpm;
+    const nativeBpm = from ? (NUMBER(m.nativeBpm) && m.nativeBpm > 0 ? m.nativeBpm : null) : (Number(group.bpm) || analysis.bpm);
     // A remembered in-point (a slip, or a half-beat nudge) is the clip's own.
     // Rebuilding it from the passage lead would slip the lyric.
     const inPoint = NUMBER(m.sourceOffsetSec) ? m.sourceOffsetSec : src.inPoint;
     const asset = { nativeBpm, durationSec: record.durationSec };
     const fake = { stretchMode: m.speed === 'fit' ? 'beat_sync' : 'manual', customStretchRatio: m.speed === 'fit' ? null : 1 };
+    if (m.speed === 'fit' && nativeBpm == null) return { refusal: `“${group.title}” has no tempo to fit to, so its ${ROLE_LABEL[m.stem].toLowerCase()} cannot be fitted. Ask for it at its own speed.`, fields: [] };
     const rate = sourceAdvanceRate(fake, asset, bpm);
     let durationBeats;
     if (NUMBER(m.sourceOffsetSec) && NUMBER(m.durationBeats) && !NUMBER(m.lengthBars)) {
@@ -686,7 +706,7 @@ export function buildIdea(state, spec, { analyses = {}, groups = {}, records = {
       if (durationBeats - Math.floor(durationBeats) < 1e-3) durationBeats = Math.floor(durationBeats);
       durationBeats = Math.max(MIN_CLIP_DURATION_BEATS, durationBeats);
     }
-    const trackIndex = laneIndex(m.song, m.stem);
+    const trackIndex = Number.isInteger(m.laneIndex) ? m.laneIndex : laneIndex(m.song, m.stem);
     // A clip the musician kept owns its time on its lane. A new part never
     // plays on top of it: it comes in where the kept clip ends.
     const clear = clearOfKept(state, spec.kept, trackIndex, m.afterVocal && vocalEnd != null ? vocalEnd : m.startBeat, durationBeats);
@@ -703,9 +723,9 @@ export function buildIdea(state, spec, { analyses = {}, groups = {}, records = {
       durationSec: record.durationSec,
       bufferReference: src.url,
       nativeBpm,
-      nativeBpmSource: 'analysis',
+      nativeBpmSource: from?.bpmSource === 'entered' ? 'owner' : 'analysis',
       source: {
-        trackId: group.trackId, title: group.title, role: m.stem, group: m.song, stemSetId: src.stemSetId,
+        trackId: group.trackId, title: group.title, role: m.stem, ...(from ? { origin: 'composition' } : { group: m.song }), stemSetId: src.stemSetId,
         section: { startSec: src.cutStart, seconds: src.seconds, startFrame: src.startFrame, sampleRate: src.rate },
         passage: { name: m.passage.name, startSec: m.passage.startSec, endSec: m.passage.endSec, basis: m.passage.basis, confidence: m.passage.confidence },
       },
@@ -746,12 +766,26 @@ export function buildIdea(state, spec, { analyses = {}, groups = {}, records = {
     }
     fields.push({
       key: `${m.clipId}:clip`, value: want, main: Boolean(spec.main && m.clipId === spec.main.clipId),
-      label: () => `${m.song} ${ROLE_LABEL[m.stem]} idea`,
+      label: () => `${tag} ${ROLE_LABEL[m.stem]} idea`,
       read: (st) => clipObject(st, m.clipId),
       command: (st, v) => clipCommands(st, m.clipId, v, load),
       show: showClip(bpb),
-      preview: { trackIndex, startBeat: want.startBeat, durationBeats: want.durationBeats, label: `${m.song} ${ROLE_LABEL[m.stem]} · ${m.passage.name}`, clipId: m.clipId },
+      preview: { trackIndex, startBeat: want.startBeat, durationBeats: want.durationBeats, label: `${tag} ${ROLE_LABEL[m.stem]} · ${m.passage.name}`, clipId: m.clipId },
     });
+    if (from) {
+      composed.push({
+        clipId: m.clipId, trackIndex, role: m.stem, title: group.title, trackId: group.trackId, stemSetId: src.stemSetId, passage: m.passage.name,
+        speed: m.speed, rate, nativeBpm, bpmSource: from.bpmSource ?? null, projectBpm: bpm, startBeat: want.startBeat, durationBeats: want.durationBeats,
+        url: src.url, cutFrame: src.startFrame, passageFrame: src.passageFrame, sampleRate: src.rate, inPointSec: want.sourceOffsetSec,
+        firstHeardSec: src.firstHeardSec, roundingSec: src.roundingSec, moved: clear.moved,
+      });
+    }
+    if (from) {
+      notes.splice(composedAt++, 0, `${group.title} — ${ROLE_LABEL[m.stem].toLowerCase()}: ${m.passage.name} (${mmss(m.passage.startSec)}–${mmss(m.passage.endSec)}, ${m.passage.basis === 'corrected' ? 'as you named it' : 'estimated'}) at ${fmtPos(want.startBeat, bpb)}`
+        + `${m.speed === 'fit' ? `, fitted at ratio ${r3(rate)} (${from.bpmSource === 'entered' ? 'entered' : 'measured'} tempo ${nativeBpm} to ${bpm} BPM; not beat matched)` : ', at its own speed'}`
+        + `${m.gainDb ? `, ${signed(m.gainDb)} dB` : ''}`);
+      continue;
+    }
     const evidence = m.passage.basis === 'musician' ? 'as you named it' : `estimated: ${m.passage.evidence.slice(0, 2).join(', ') || 'from the audio'}`;
     const fit = m.speed === 'fit' && Math.abs(nativeBpm - bpm) > 1e-6 ? `, fitted from ${nativeBpm} to ${bpm} BPM` : m.speed === 'natural' ? ', at its own speed' : '';
     const extras = [m.pitch ? `${signed(m.pitch)} semitones` : null, m.fadeIn ? `fade in ${plural(r3(m.fadeIn), 'beat')}` : null,
@@ -863,7 +897,7 @@ export function buildIdea(state, spec, { analyses = {}, groups = {}, records = {
     });
     notes.push(`${track.name} rises from ${Math.abs(points[0].db)} dB under its fader at ${fmtPos(points[0].beat, bpb)} to the fader by ${fmtPos(end.beat, bpb)}. The fader stays at ${track.volumeDb} dB`);
   }
-  return { fields, rationale: notes.join('; '), clipId: spec.main?.clipId };
+  return { fields, rationale: notes.join('; '), clipId: spec.main?.clipId, ...(composed.length ? { composed } : {}) };
 }
 
 /** A refused dry-run, in the musician's words. */
@@ -874,4 +908,141 @@ export function refusalText(error) {
   if (/BEYOND_ASSET|runs past the end/.test(msg)) return 'There is not enough of that recording left for it.';
   if (/startBeat|newStartBeat/.test(msg)) return 'That would start before bar 1.';
   return `The DAW refused it: ${msg}.`;
+}
+
+// ------------------------------------------------------------------ ABRACADABRA-0
+//
+// Three independently sourced passages in ONE composition. The server resolves
+// the musician's words into a `compose` action (fixture composeAction); the
+// browser accepts exactly that shape, never an unknown field, and turns it into
+// the same fields the rest of the Producer uses.
+
+export const COMPOSE_MAX_PARTS = 3;
+/** Lane ids the server speaks (fixture laneRoles): A1..A4 are lanes 0..3, B1..B4 lanes 4..7. */
+export const COMPOSE_LANE_ROLES = Object.freeze({
+  A1: 'vocals', A2: 'drums', A3: 'bass', A4: 'other', B1: 'vocals', B2: 'drums', B3: 'bass', B4: 'other',
+});
+const COMPOSE_ACTION_KEYS = ['type', 'why', 'parts'];
+const COMPOSE_REQUIRED = ['passport', 'source', 'trackId', 'stemSetId', 'title', 'role', 'section', 'startSec', 'endSec', 'bars', 'lane', 'bar', 'speed'];
+const COMPOSE_OPTIONAL = ['gainDb', 'fadeIn', 'fadeOut', 'bpm', 'bpmSource'];
+const COMPOSE_SECTION_KEYS = ['id', 'name', 'basis', 'confidence'];
+const AWAIT_KEYS = ['type', 'source', 'trackId', 'title'];
+const nonEmpty = (v) => typeof v === 'string' && v.trim().length > 0;
+
+export function composeLaneIndex(lane) {
+  const m = /^([AB])([1-4])$/.exec(String(lane));
+  return m ? GROUP_BASE[m[1]] + Number(m[2]) - 1 : -1;
+}
+
+const invalid = (error, extra = {}) => ({ ok: false, code: 'COMPOSE_INVALID', error, ...extra });
+
+/**
+ * Accept an action exactly shaped like the fixture's `composeAction`, or
+ * refuse the WHOLE action. One bad part, an unknown field anywhere, more than
+ * three parts, two parts on one lane, or a role that is not the lane's role
+ * refuses everything: no partial list is ever placed.
+ */
+export function validateComposeAction(action) {
+  if (!action || typeof action !== 'object' || Array.isArray(action)) return invalid('the composition is not an object');
+  const stray = Object.keys(action).find((k) => !COMPOSE_ACTION_KEYS.includes(k));
+  if (stray) return invalid(`the composition has an unknown field “${stray}”`);
+  if (action.type !== 'compose') return invalid('this is not a composition');
+  if (action.why !== undefined && typeof action.why !== 'string') return invalid('the composition’s reason is not text');
+  if (!Array.isArray(action.parts) || action.parts.length === 0) return invalid('the composition has no parts');
+  if (action.parts.length > COMPOSE_MAX_PARTS) {
+    return { ok: false, code: 'TOO_MANY_PARTS', error: `a composition holds at most ${COMPOSE_MAX_PARTS} parts, and this has ${action.parts.length}` };
+  }
+  const lanes = new Set();
+  const parts = [];
+  for (const [i, raw] of action.parts.entries()) {
+    const at = i + 1;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return invalid(`part ${at} is not an object`, { part: at });
+    const stray2 = Object.keys(raw).find((k) => !COMPOSE_REQUIRED.includes(k) && !COMPOSE_OPTIONAL.includes(k));
+    if (stray2) return invalid(`part ${at} has an unknown field “${stray2}”`, { part: at });
+    for (const k of COMPOSE_REQUIRED) if (raw[k] === undefined) return invalid(`part ${at} has no ${k}`, { part: at });
+    for (const k of ['passport', 'source', 'trackId', 'stemSetId', 'title']) if (!nonEmpty(raw[k])) return invalid(`part ${at}: ${k} is empty`, { part: at });
+    if (!ROLES.includes(raw.role)) return invalid(`part ${at}: “${raw.role}” is not a stem role`, { part: at });
+    const sec = raw.section;
+    if (!sec || typeof sec !== 'object' || Array.isArray(sec) || Object.keys(sec).some((k) => !COMPOSE_SECTION_KEYS.includes(k))
+      || !nonEmpty(sec.id) || !nonEmpty(sec.name) || !['estimate', 'corrected'].includes(sec.basis)
+      || !(NUMBER(sec.confidence) && sec.confidence >= 0 && sec.confidence <= 1)) {
+      return invalid(`part ${at}: the section is not valid`, { part: at });
+    }
+    if (!(NUMBER(raw.startSec) && NUMBER(raw.endSec) && raw.startSec >= 0 && raw.endSec > raw.startSec)) return invalid(`part ${at}: the passage times are not valid`, { part: at });
+    if (!(Number.isInteger(raw.bars) && raw.bars >= 1)) return invalid(`part ${at}: bars must be a whole number`, { part: at });
+    if (!(Number.isInteger(raw.bar) && raw.bar >= 1)) return invalid(`part ${at}: bar must be a whole number from 1`, { part: at });
+    if (!['fit', 'natural'].includes(raw.speed)) return invalid(`part ${at}: speed must be fit or natural`, { part: at });
+    const gainDb = raw.gainDb ?? 0;
+    const fadeIn = raw.fadeIn ?? 0;
+    const fadeOut = raw.fadeOut ?? 0;
+    if (!(NUMBER(gainDb) && gainDb >= -24 && gainDb <= 24)) return invalid(`part ${at}: gain must be within ±24 dB`, { part: at });
+    for (const [k, v] of [['fadeIn', fadeIn], ['fadeOut', fadeOut]]) if (!(NUMBER(v) && v >= 0 && v <= 64)) return invalid(`part ${at}: ${k} is not valid`, { part: at });
+    const bpm = raw.bpm ?? null;
+    const bpmSource = raw.bpmSource ?? null;
+    if (bpm !== null && !(NUMBER(bpm) && bpm > 0)) return invalid(`part ${at}: bpm is not valid`, { part: at });
+    if (bpmSource !== null && !['measured', 'entered'].includes(bpmSource)) return invalid(`part ${at}: bpmSource is not valid`, { part: at });
+    if (raw.speed === 'fit' && bpm === null) return invalid(`part ${at}: a fit needs the recording's tempo`, { part: at });
+    if (!(raw.lane in COMPOSE_LANE_ROLES)) return invalid(`part ${at}: “${raw.lane}” is not a lane`, { part: at });
+    if (lanes.has(raw.lane)) return { ok: false, code: 'LANE_DUPLICATE', error: `two parts are on lane ${raw.lane}`, part: at };
+    lanes.add(raw.lane);
+    parts.push({ ...structuredClone(raw), gainDb, fadeIn, fadeOut, bpm, bpmSource });
+  }
+  // The role check comes after every part has been read, so a shape error is never hidden by it.
+  for (const [i, part] of parts.entries()) {
+    if (COMPOSE_LANE_ROLES[part.lane] !== part.role) {
+      return { ok: false, code: 'LANE_ROLE_MISMATCH', error: `${part.role} from “${part.title}” cannot go on lane ${part.lane}, which is a ${COMPOSE_LANE_ROLES[part.lane]} lane`, part: i + 1 };
+    }
+  }
+  return { ok: true, why: typeof action.why === 'string' ? action.why : '', parts };
+}
+
+/** The `await_analysis` action, exactly (fixture awaitAnalysisAction). */
+export function validateAwaitAnalysis(action) {
+  if (!action || typeof action !== 'object' || Array.isArray(action)) return invalid('the wait request is not an object');
+  const stray = Object.keys(action).find((k) => !AWAIT_KEYS.includes(k));
+  if (stray) return invalid(`the wait request has an unknown field “${stray}”`);
+  if (action.type !== 'await_analysis') return invalid('this is not a wait request');
+  if (!nonEmpty(action.trackId) || !nonEmpty(action.source) || !nonEmpty(action.title)) return invalid('the wait request does not name a recording');
+  return { ok: true, source: action.source, trackId: action.trackId, title: action.title };
+}
+
+/** `idea-N` ids that are free in `state`, `count` of them. */
+export function composeClipIds(state, count) {
+  const ids = [];
+  for (let i = 0; i < count; i += 1) ids.push(nextClipId(state, ids));
+  return ids;
+}
+
+/**
+ * The spec buildIdea reads for a composition. Every part names its source
+ * record; `protect` / `kept` are the clips that are the musician's, which
+ * nothing moves, trims or deletes (a part that would sound over one starts
+ * where it ends).
+ */
+export function composeSpec(parts, { bpb, clipIds, hand = [] }) {
+  return {
+    parts: parts.map((part, i) => ({
+      clipId: clipIds[i],
+      song: part.lane.startsWith('A') ? 'A' : 'B',
+      stem: part.role,
+      source: {
+        handle: part.source, trackId: part.trackId, stemSetId: part.stemSetId, title: part.title, bpmSource: part.bpmSource,
+      },
+      nativeBpm: part.bpm,
+      laneIndex: composeLaneIndex(part.lane),
+      passage: {
+        name: part.section.name, startSec: part.startSec, endSec: part.endSec, startBar: null, bars: part.bars,
+        basis: part.section.basis, confidence: part.section.confidence, evidence: [],
+      },
+      lengthBars: part.bars,
+      startBeat: (part.bar - 1) * bpb,
+      pitch: 0,
+      fadeIn: part.fadeIn,
+      fadeOut: part.fadeOut,
+      gainDb: part.gainDb,
+      speed: part.speed,
+    })),
+    kept: [...hand],
+    protect: [...hand],
+  };
 }

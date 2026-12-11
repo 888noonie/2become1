@@ -17,7 +17,7 @@ import { createElement as h, replaceChildren } from '../dom.js';
 import { GROUP_BASE, ROLES, SAMPLE_RATE, peaksFor } from '../arrangement/daw-session.js';
 import { beatsToSourceSeconds, sourceAdvanceRate } from '../arrangement/time-math.js';
 import { MIN_CLIP_DURATION_BEATS } from '../arrangement/time-math.js';
-import { applyIntent, buildIdea, clipObject, entranceRequest, fmtPos, keptOnLane, halfBeatOnly, laneIndex, localCommand, mmss, projectSummary, refusalText } from '../arrangement/producer-intent.js';
+import { applyIntent, buildIdea, clipObject, composeClipIds, composeLaneIndex, composeSpec, entranceRequest, fmtPos, keptOnLane, halfBeatOnly, laneIndex, localCommand, mmss, passageSource, projectSummary, refusalText, validateAwaitAnalysis, validateComposeAction } from '../arrangement/producer-intent.js';
 import { mountProducerChat } from './producer-chat.js';
 import { EditEngine } from '../arrangement/edit-api.js';
 import { compareCandidates, describeMeasures, measureExcerpt } from '../arrangement/audition.js';
@@ -25,6 +25,13 @@ import { compareSpan, mountTakeCompare } from './take-compare.js';
 
 // The one-sound-at-a-time handshake shared with the panel, desk and previews.
 const EXCLUSIVE_PLAY_EVENT = 'twobecomeone:exclusive-play';
+/**
+ * ABRACADABRA-0: how long the Producer waits for the analysis of a recording
+ * the musician named before it gives up (ANALYSIS_TIMEOUT) and places nothing.
+ * Default 300 s; the PM sets the measured value later. A test passes
+ * `analysisWaitSec` to mountArrangementProducer instead of waiting this long.
+ */
+export const ANALYSIS_WAIT_SEC = 300;
 import { DECK_REVISIONS, arrangementBeatForSource, arrangementPlans, bedDipPoints, chorusUtterance, creativeDirection, deckChoice, descriptorFrom, entrancePoints, explainCandidate, measurePlan, pickPlan, pitchFor, playbackSpeed, scoredRows, stylePlan, targetSection } from '../arrangement/chorus-fit.js';
 
 /**
@@ -447,7 +454,7 @@ const MOVE_WORDS = {
   'previous-vocal': 'the previous vocal', 'take-over': 'you taking over', surprise: 'a surprise',
 };
 
-export function mountArrangementProducer({ container, session, onAnnounce = () => {}, rerender = () => {}, selectedClipId = () => null, fetchImpl = null, bringIn = null, play = null, registry = null, panel: panelHooks = null, producerHooks = null }) {
+export function mountArrangementProducer({ container, session, onAnnounce = () => {}, rerender = () => {}, selectedClipId = () => null, fetchImpl = null, bringIn = null, play = null, registry = null, panel: panelHooks = null, producerHooks = null, analysisWaitSec = ANALYSIS_WAIT_SEC, mountChat = mountProducerChat }) {
   // The Arrangement panel hands its Export and Full length hooks over as producerHooks.
   const panel = panelHooks ?? producerHooks;
   // The Studio's control registry (js/arrangement/action-registry.js). Loaded on
@@ -465,7 +472,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
   /** idea: { fields, before: Map, last: Map, touched: Set, hearing: 'idea'|'mine'|'kept', spec? } */
   let idea = null;
   const fetcher = fetchImpl ?? session.deps?.fetchImpl ?? ((...a) => fetch(...a));
-  const conv = { spec: null, analyses: {}, busy: false, model: null, absorbed: null, pending: null, mode: 'jam', harmony: null, decks: null, epoch: 0, turn: 0, loadAbort: null, confirm: null, cards: new Set(), statusOwner: null, turnAbort: null, turnMeta: null, thinkingModel: '', writeError: null };
+  const conv = { spec: null, analyses: {}, sources: null, wait: null, busy: false, model: null, absorbed: null, pending: null, mode: 'jam', harmony: null, decks: null, epoch: 0, turn: 0, loadAbort: null, confirm: null, cards: new Set(), statusOwner: null, turnAbort: null, turnMeta: null, thinkingModel: '', writeError: null };
 
   function captureAuthority() {
     const { turn, epoch, mode } = conv;
@@ -523,7 +530,12 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
   // The chat panel (producer-chat.js) is the one conversation view: transcript,
   // model and thinking choices, input, Thinking / Stop. The Producer below owns
   // the turn; the panel owns only what is drawn and remembered per project.
-  const chat = mountProducerChat({ fetchJson: (url) => json(url), onStop: () => stopTurn(), onAnnounce });
+  // onSubmit / onUrgent: the chat owns the form and the urgent phrases (stop,
+  // cancel, stop everything); these two are what it calls. Both are declared below.
+  const chat = mountChat({
+    fetchJson: (url) => json(url), onStop: () => stopTurn(), onAnnounce,
+    onSubmit: (text) => submitText(text), onUrgent: (kind) => onUrgent(kind),
+  });
   const { input, send, form: talk, log } = chat;
   const modelLine = h('p', { class: 'daw__hint daw__talk-model', text: 'Checking the Producer’s model…' });
   const heardBox = h('details', { class: 'daw__heard' }, [h('summary', { text: 'What I heard in the songs' })]);
@@ -689,6 +701,9 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     // New or Open: a different project, a new conversation (history is per project).
     if (conv.engine) chat.clear();
     conv.engine = session.edit;
+    conv.sources = null; // handles belong to one conversation
+    retireWait('a different arrangement was opened');
+    idea?.compose?.stage?.clear(); // a composition never heard is dropped, uncharged
     idea = null;
     conv.spec = null;
     conv.decks = null;
@@ -889,7 +904,12 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
         return false;
       }
     } else {
+      // ABRACADABRA-0: a composition's decoded passages were only STAGED. Now,
+      // with the authority re-checked and no await in between, they are
+      // published and the ONE batch is written in this same tick.
+      if (idea.compose && !commitComposition()) return false;
       if (writeAll((f) => f.value)) idea.hearing = 'idea';
+      else if (idea.compose) { abandonComposition('The composition could not be applied as it stands, so nothing was placed.'); return false; }
       else { say('The idea could not be applied as it stands; nothing changed.'); }
       if (idea.hearing === 'idea') say('Hearing the idea. Move anything you like; your moves stay yours.');
     }
@@ -961,6 +981,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
       rerender();
       return false;
     }
+    idea.compose?.stage.clear(); // never heard: nothing was published or charged
     idea = null;
     conv.spec = null;
     say('Idea rejected. Your arrangement is as it was.');
@@ -1069,7 +1090,9 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
       if (got) conv.analyses[g] = got; else delete conv.analyses[g];
     }
     const live = session.groups();
-    for (const g of Object.keys(conv.analyses)) if (!live[g]) delete conv.analyses[g];
+    // Only the bank keys follow the lanes. An analysis keyed by track id (a
+    // composition's recordings) belongs to that recording, wherever it sits.
+    for (const g of Object.keys(conv.analyses)) if (GROUP_BASE[g] !== undefined && !live[g]) delete conv.analyses[g];
     renderHeard(live);
     return conv.analyses;
   }
@@ -2632,10 +2655,10 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     return guard;
   }
 
-  async function selectorTurn({ message, project, intentCtx, live, spec, token }) {
+  async function selectorTurn({ message, project, intentCtx, live, spec, token, compose = null }) {
     const guard = captureGuard(live, token);
     try {
-      return await selectorBody({ message, project, intentCtx, spec, guard });
+      return await selectorBody({ message, project, intentCtx, spec, guard, compose });
     } finally {
       guard.done();
       // Only the operation that wrote "Searching…" may take it away.
@@ -2643,7 +2666,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     }
   }
 
-  async function selectorBody({ message, project, intentCtx, spec, guard }) {
+  async function selectorBody({ message, project, intentCtx, spec, guard, compose = null }) {
     if (guard.status() !== 'retired') say(SEARCHING, guard);
     let answer;
     const pick = chat.selection();
@@ -2652,7 +2675,8 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     try {
       answer = await json('/api/producer/agent', {
         method: 'POST', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ message, project, history: chat.history.forModel(), ...asked }),
+        // `project.sources`: the handle table (S1, S2 ...), sent every turn.
+        body: JSON.stringify({ message, project: { ...project, sources: sourceTable() }, history: chat.history.forModel(), ...asked }),
         signal: conv.turnAbort?.signal,
       });
     } catch (err) {
@@ -2667,6 +2691,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     }
     conv.asking = false;
     if (guard.status() === 'retired') return true;
+    adoptSources(answer?.sources); // the server may have minted handles for recordings it found
     // Which model answered, how it thought and how long it took: shown small under the turn.
     const answeredBy = typeof answer?.model === 'string' ? answer.model : (answer?.model?.name ?? pick.model);
     conv.turnMeta = { model: answeredBy || conv.model?.model || '', think: answer?.think ?? pick.think, seconds: answer?.seconds ?? (Date.now() - startedAt) / 1000 };
@@ -2684,6 +2709,11 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     const show = showFor(plan);
     if (conv.mode === 'you-play' && plan.actions.length > 0) {
       show(`${plan.reply} You play is on, so I have not placed or changed anything.`.trim(), 'is-agent');
+      return true;
+    }
+    // A composition, or a wait for an analysis, is the whole answer.
+    if (plan.actions.some((a) => a?.type === 'compose' || a?.type === 'await_analysis')) {
+      await composeFlow(plan, { guard, auth: compose, show, message, token: guard.token });
       return true;
     }
     const imports = plan.actions.filter((a) => a?.type === 'bring_in' && (a.group === 'A' || a.group === 'B'));
@@ -2923,7 +2953,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     for (const r of plan.refused) {
       failed = true;
       const what = TOOL_WORDS[r.tool] ?? `run ${String(r.tool ?? 'that step')}`;
-      account.push(`I could not ${what}${r.error ? `: ${String(r.error).replace(/[.\s]+$/, '')}` : ''}.`);
+      account.push(`I could not ${what}${r.error ? `: ${r.code ? `${r.code}: ` : ''}${String(r.error).replace(/[.\s]+$/, '')}` : ''}.`);
     }
     if (!failed) {
       // What the Studio DID is said by the Studio, from what actually happened.
@@ -2964,9 +2994,41 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
    * touch (the occupied ones it replaces AND the empty ones it fills): the
    * claim is taken now and checked at the press.
    */
+  /** Every clip a bank import would displace, with its recording and whether it is the musician's. */
+  function displacedBy(banks) {
+    const state = session.state;
+    const owned = new Set(handOwnedClips(state).map((clip) => clip.id));
+    const out = [];
+    for (const bank of banks) {
+      const base = GROUP_BASE[bank];
+      for (const clip of state.clips) {
+        if (clip.trackIndex < base || clip.trackIndex >= base + 4) continue;
+        const src = state.assets[clip.assetId]?.source;
+        out.push({
+          clipId: clip.id, bank, lane: state.tracks[clip.trackIndex].name,
+          title: src?.title ?? state.assets[clip.assetId]?.name ?? 'a recording', role: src?.role ?? ROLES[clip.trackIndex - base],
+          hand: owned.has(clip.id),
+        });
+      }
+    }
+    return out;
+  }
+
   function offerReplace(plan, imports, full, show) {
     expireConfirm();
     const held = session.groups();
+    // ABRACADABRA-0: a bank that holds more than one recording is replaced only
+    // after the musician has seen every clip it would displace.
+    const mixedBanks = full.filter((g) => held[g]?.mixed);
+    const displaced = mixedBanks.length ? displacedBy(full) : [];
+    if (mixedBanks.length) {
+      const hand = displaced.filter((d) => d.hand);
+      if (hand.length) {
+        show(`REPLACE_HAND_OWNED: replacing song ${mixedBanks.join(' and ')} would remove ${hand.map((d) => `${d.lane} (${d.title}, ${d.role})`).join(', ')}, which you placed or kept. `
+          + 'I have changed nothing and I am not offering a Replace. Edit the bank directly (move or delete those clips yourself), then ask again.', 'is-error');
+        return;
+      }
+    }
     const wasOn = (g) => quote(held[g]?.title || 'your clips');
     const incoming = (g) => quote(imports.find((a) => a.group === g)?.title || 'that song');
     const verbs = plan.actions.map((a) => {
@@ -2978,20 +3040,37 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     const holds = full.map((g) => `song ${g} already holds ${wasOn(g)}`).join(' and ');
     const sentence = `I would ${verbs.join(', then ')}, but ${holds}, so I have changed nothing yet.`;
     const replaceLabel = `Replace ${full.map((g) => `${g} (${wasOn(g)}) with ${incoming(g)}`).join(' and ')}`;
-    const keepLabel = `Keep ${full.join(' and ')}`;
-    const li = show(sentence, 'is-local is-confirm');
-    const replaceBtn = h('button', { type: 'button', class: 'button button--primary', text: replaceLabel, 'aria-label': replaceLabel });
-    const keepBtn = h('button', { type: 'button', class: 'button', text: keepLabel, 'aria-label': keepLabel });
+    const mixed = mixedBanks.length > 0;
+    // A mixed bank: "Keep current bank" is the default (first, focused, and
+    // what Escape does); Replace is the second button.
+    const keepLabel = mixed ? 'Keep current bank' : `Keep ${full.join(' and ')}`;
+    const li = show(mixed
+      ? `${sentence} Replacing ${full.length > 1 ? 'those banks' : `song ${full[0]}`} would displace: ${displaced.map((d) => `${d.lane} (${d.title}, ${d.role})`).join('; ')}.`
+      : sentence, 'is-local is-confirm');
+    const replaceBtn = h('button', { type: 'button', class: mixed ? 'button' : 'button button--primary', text: replaceLabel, 'aria-label': replaceLabel });
+    const keepBtn = h('button', { type: 'button', class: mixed ? 'button button--primary' : 'button', text: keepLabel, 'aria-label': keepLabel });
     const note = h('span', { class: 'daw__confirm-note', role: 'status' });
-    const group = h('div', { class: 'daw__confirm', role: 'group', 'aria-label': `Replace or keep song ${full.join(' and ')}` }, [replaceBtn, keepBtn, note]);
+    const list = mixed
+      ? h('ul', { class: 'daw__confirm-list', 'aria-label': 'Clips that Replace would displace' }, displaced.map((d) => h('li', {
+        dataset: { clip: d.clipId, recording: d.title }, text: `${d.lane}: ${d.title} (${d.role})`,
+      })))
+      : null;
+    const buttons = mixed ? [keepBtn, replaceBtn, note] : [replaceBtn, keepBtn, note];
+    const group = h('div', { class: 'daw__confirm', role: 'group', 'aria-label': `Replace or keep song ${full.join(' and ')}` }, buttons);
+    if (list) li?.append(list);
     li?.append(group);
     const c = {
-      open: true, plan, full, group, replaceBtn, keepBtn, note, epoch: conv.epoch,
+      open: true, plan, full, group, replaceBtn, keepBtn, note, epoch: conv.epoch, mixed, displaced,
       token: session.claim(banksOf(plan), { tempo: needsTempo(plan) }),
     };
     conv.confirm = c;
     replaceBtn.addEventListener('click', () => { void pressReplace(c); });
     keepBtn.addEventListener('click', () => pressKeep(c));
+    if (mixed) {
+      // Escape is Keep: nothing is replaced unless Replace is pressed.
+      group.addEventListener('keydown', (ev) => { if (ev.key === 'Escape') { ev.preventDefault(); pressKeep(c); } });
+      keepBtn.focus?.();
+    }
   }
 
   /** True while the project, the banks and the turn are what the offer was made for. */
@@ -3005,7 +3084,9 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     c.replaceBtn.disabled = true;
     c.keepBtn.disabled = true;
     // A press is the musician's answer, not an expiry: say which one they chose.
-    c.note.textContent = chose === 'replace' ? 'You chose Replace.' : chose === 'keep' ? 'You chose Keep.' : 'This request has expired';
+    c.note.textContent = chose === 'replace' ? 'You chose Replace.' : chose === 'keep' ? 'You chose Keep.'
+      : c.mixed ? 'CONFIRM_EXPIRED: the bank changed while this was open, so nothing was replaced.' : 'This request has expired';
+    if (!chose && c.mixed) say('CONFIRM_EXPIRED: the bank changed while the Replace question was open, so nothing was replaced.');
     if (conv.confirm === c) conv.confirm = null;
   }
   function expireConfirm() {
@@ -3123,6 +3204,13 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     if (!c.open) return;
     // Ownership is checked at the press, and the same token runs the plan.
     if (!confirmStands(c) || conv.busy) { closeConfirm(c); return; }
+    if (c.mixed && displacedBy(c.full).some((d) => d.hand)) {
+      closeConfirm(c, 'keep');
+      const text = 'REPLACE_HAND_OWNED: that bank now holds clips you placed or kept, so I have not replaced it. Edit the bank directly.';
+      line('producer', text, 'is-error');
+      say(text);
+      return;
+    }
     closeConfirm(c, 'replace');
     // A new turn with guards captured now: its own turn number and epoch, the offer's claim.
     conv.cancelled = false;
@@ -3142,6 +3230,607 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     }
   }
 
+  // ============================================================ ABRACADABRA-0
+  //
+  // Three independently sourced passages in ONE composition. See
+  // docs/abracadabra-0-contract.md. Nothing here adds an engine, a transport,
+  // an AudioContext or a ProjectState field: the composition is ordinary
+  // loadStemToTrack commands in one batch, through the same Hear it / Keep path.
+
+  const COMPOSE_NOTHING = 'I have placed nothing.';
+  const SOURCE_ROLES = ['vocals', 'drums', 'bass', 'other'];
+
+  // ---- the handle table (contract section 1)
+
+  /**
+   * conv.sources: the `source-handle/v1` records for this conversation. Seeded
+   * from the banked recordings, kept across turns, replaced by the server's
+   * `sources` when it sends them, and rebuilt when the conversation restarts
+   * (New, Open). Handles never enter ProjectState, a saved arrangement or history.
+   */
+  function sourceTable() {
+    followArrangement();
+    const state = session.state;
+    const table = (conv.sources ??= []);
+    const keyOf = (trackId, stemSetId) => `${trackId}|${stemSetId ?? ''}`;
+    const nextHandle = () => `S${1 + table.reduce((m, r) => Math.max(m, Number(/^S(\d+)$/.exec(r.handle)?.[1] ?? 0)), 0)}`;
+    const bankOf = new Map();
+    for (const [bank, base] of Object.entries(GROUP_BASE)) {
+      const found = new Map();
+      for (const clip of state.clips) {
+        if (clip.trackIndex < base || clip.trackIndex >= base + 4) continue;
+        const asset = state.assets[clip.assetId];
+        const src = asset?.source;
+        if (!src?.trackId) continue;
+        const key = keyOf(src.trackId, src.stemSetId);
+        if (!found.has(key)) found.set(key, { src, asset, roles: new Set() });
+        found.get(key).roles.add(src.role);
+      }
+      for (const [key, got] of found) {
+        if (!bankOf.has(key)) bankOf.set(key, bank);
+        if (table.some((r) => keyOf(r.trackId, r.stemSetId) === key)) continue;
+        const { src, asset } = got;
+        const bpm = Number.isFinite(asset.nativeBpm) && asset.nativeBpm > 0 ? asset.nativeBpm : null;
+        table.push({
+          handle: nextHandle(),
+          trackId: src.trackId,
+          stemSetId: src.stemSetId ?? null,
+          title: src.title ?? asset.name ?? 'a recording',
+          bpm,
+          bpmSource: bpm === null ? null : (asset.nativeBpmSource === 'owner' ? 'entered' : 'measured'),
+          key: conv.analyses[src.trackId]?.key ?? conv.analyses[bank]?.key ?? null,
+          roles: Object.fromEntries(SOURCE_ROLES.map((role) => [role, got.roles.has(role)])),
+          // The Studio only separates with Demucs, or takes the owner's own stems.
+          method: src.method === 'imported' ? 'imported' : 'demucs',
+          bank,
+        });
+      }
+    }
+    for (const r of table) r.bank = bankOf.get(keyOf(r.trackId, r.stemSetId)) ?? null;
+    return structuredClone(table);
+  }
+
+  /** The server's table after this turn replaces ours (it may have minted handles). */
+  function adoptSources(list) {
+    if (!Array.isArray(list)) return;
+    const ok = list.every((r) => r && typeof r === 'object' && /^S\d+$/.test(String(r.handle)) && typeof r.trackId === 'string'
+      && (r.stemSetId === null || typeof r.stemSetId === 'string') && typeof r.title === 'string');
+    if (ok) conv.sources = structuredClone(list);
+  }
+
+  // ---- the compose authority (contract section 5)
+
+  /**
+   * ONE value captured at Send and re-checked after every await and right
+   * before the stage commit, propose and the Hear-it batch. Built from the
+   * existing pieces: captureAuthority (turn, epoch, mode, project), projectMoved,
+   * the session's claim / owns for the lanes and the tempo. The old guards are
+   * not touched.
+   */
+  function captureCompose(abort) {
+    const base = captureAuthority();
+    const auth = {
+      turn: base.turn,
+      epoch: base.epoch,
+      transitions: base.projectGeneration,
+      engine: base.engine,
+      laneToken: session.claim([], { lanes: 'all' }), // every lane, now: the model chooses its lanes later
+      tempoToken: session.claim([], { tempo: true }),
+      signal: abort.signal,
+      abort,
+      targets: null, // the lanes a composition writes, known when the answer arrives
+      fit: false,
+      analysed: new Set(),
+      /** The project, epoch and (while the turn runs) the turn are still the ones captured at Send. */
+      alive({ turnMatters = true } = {}) {
+        if (conv.epoch !== auth.epoch || conv.mode !== base.mode || conv.cancelled || projectMoved(auth.engine, auth.transitions)) return false;
+        return !turnMatters || (conv.turn === auth.turn && !auth.signal.aborted);
+      },
+      lanesOwned: (lanes = auth.targets) => !lanes || session.owns(auth.laneToken, { onlyLanes: lanes }),
+      tempoOwned: () => !auth.fit || session.owns(auth.tempoToken, { tempo: true }),
+      /** 'retired' (Stop, a newer turn, Open, New), 'changed' (a lane or the tempo moved) or 'ok'. */
+      status(options) {
+        if (!auth.alive(options) || !session.current(auth.laneToken)) return 'retired';
+        return auth.lanesOwned() && auth.tempoOwned() ? 'ok' : 'changed';
+      },
+      /** Which hand edit made the status 'changed', in words. */
+      why() {
+        const lane = (auth.targets ?? []).find((i) => !session.owns(auth.laneToken, { onlyLanes: [i] }));
+        if (lane !== undefined) return `${session.state.tracks[lane]?.name ?? `Lane ${lane + 1}`} changed after you sent that`;
+        return 'The project tempo changed after you sent that, and a fit depends on it';
+      },
+    };
+    return auth;
+  }
+
+  // ---- which clips are the musician's
+
+  /**
+   * The clips nothing of the Producer's may move, trim, delete or replace: a
+   * kept idea, a bed clip changed by hand since it first appeared, and
+   * anything placed by hand (a Library stem, a paste or a split). An `idea-*`
+   * clip that was never kept is the Producer's own.
+   */
+  function handOwnedClips(state = session.state) {
+    seeBeds();
+    const kept = conv.musicianClips ?? new Set();
+    return state.clips.filter((clip) => {
+      const id = String(clip.id);
+      if (id.startsWith('idea-')) return kept.has(id);
+      const src = state.assets[clip.assetId]?.source;
+      // An import bed carries the bank it came in as. Anything else was placed by hand.
+      if (!src || src.origin === 'library-stem' || (src.group !== 'A' && src.group !== 'B')) return true;
+      if (conv.handBeds?.has(id)) return true;
+      return conv.bedFirst?.get(id) !== JSON.stringify(clip);
+    });
+  }
+
+  // ---- the compose turn (contract sections 4, 6, 8)
+
+  const roleWord = (role) => String(role).toLowerCase();
+  const partWords = (part) => `the ${roleWord(part.role)} from “${part.title}” (${part.section.name})`;
+
+  /** A reply the Studio writes itself, from what validated. Every refusal says what was not placed. */
+  function composeRefusal(show, code, text) {
+    show(`${code ? `${code}: ` : ''}${sentenceEnd(text)} ${COMPOSE_NOTHING}`, 'is-error');
+  }
+
+  /**
+   * `await_analysis` and `compose` end the model's turn. A composition is
+   * staged, dry-run, measured and offered; nothing is published or charged
+   * until Hear it.
+   */
+  async function composeFlow(plan, { guard, auth, show, message, token }) {
+    const asked = plan.actions.filter((a) => a?.type === 'compose' || a?.type === 'await_analysis');
+    if (plan.actions.length !== 1 || asked.length !== 1) {
+      composeRefusal(show, 'COMPOSE_INVALID', 'a composition or a wait for an analysis must be the whole answer, not one step among others');
+      return;
+    }
+    if (!auth) {
+      composeRefusal(show, null, 'compositions are not available here');
+      return;
+    }
+    const action = asked[0];
+    if (action.type === 'await_analysis') { startWait(action, { auth, show, message, token }); return; }
+    await composeTurn(plan, action, { guard, auth, show });
+  }
+
+  async function composeTurn(plan, action, { guard, auth, show }) {
+    const checked = validateComposeAction(action);
+    if (!checked.ok) { composeRefusal(show, checked.code, checked.part ? `${checked.error} (part ${checked.part})` : checked.error); return; }
+    if (plan.refused.length) { composeRefusal(show, 'COMPOSE_INVALID', 'part of the request was refused, and a composition is placed whole or not at all'); return; }
+    const { parts } = checked;
+    auth.targets = parts.map((p) => composeLaneIndex(p.lane));
+    auth.fit = parts.some((p) => p.speed === 'fit');
+    if (conv.mode === 'you-play') { show('You play is on, so I have not placed anything.', 'is-local'); return; }
+    if ((session.pendingTransitions ?? 0) > 0) { show('An arrangement is opening, so I have placed nothing.', 'is-local'); return; }
+    if (idea?.hearing === 'idea') {
+      show('An idea is on the lanes right now. Keep it or press Hear mine, then ask again; I have not placed this one.', 'is-local');
+      return;
+    }
+    const stage = new Map(); // decoded passages, held HERE until Hear it
+    const stageAbort = new AbortController();
+    if (auth.signal.aborted) stageAbort.abort();
+    else auth.signal.addEventListener('abort', () => stageAbort.abort(), { once: true });
+    conv.loadAbort = stageAbort;
+    const release = () => { if (conv.loadAbort === stageAbort) conv.loadAbort = null; };
+    // Checked after every await. 'changed' is said; 'retired' was already said (Stop, Cancel) or is nothing to say.
+    const stop = () => {
+      const st = auth.status();
+      if (st === 'ok') return false;
+      stage.clear(); // dropped, uncharged
+      release();
+      if (st === 'changed') composeRefusal(show, 'AUTHORITY_LOST', auth.why());
+      return true;
+    };
+    try {
+      // 1. The listening of each recording (cached by the server; never computed here).
+      for (const part of parts) {
+        if (conv.analyses[part.trackId]?.stemSetId === part.stemSetId && conv.analyses[part.trackId]?.trackId === part.trackId) continue;
+        let doc = null;
+        try {
+          doc = await json(`/api/tracks/${encodeURIComponent(part.trackId)}/listening`, { signal: stageAbort.signal });
+        } catch (err) {
+          if (stop()) return;
+          if (err.status !== 404) { stage.clear(); composeRefusal(show, 'ANALYSIS_FAILED', `I could not read the listening for “${part.title}”: ${err.message}`); return; }
+        }
+        if (stop()) return;
+        if (!doc) { stage.clear(); composeRefusal(show, 'ANALYSIS_MISSING', `“${part.title}” has not been analysed`); return; }
+        if (doc.stemSetId && doc.stemSetId !== part.stemSetId) {
+          stage.clear();
+          composeRefusal(show, 'ANALYSIS_MISMATCH', `the listening for “${part.title}” belongs to a different stem set`);
+          return;
+        }
+        conv.analyses[part.trackId] = doc;
+      }
+      if (stop()) return;
+      // 2. The parts as a spec: the lane clips that are the musician's stay where they are.
+      const state0 = session.state;
+      const bpb = state0.transport.timeSignature[0];
+      const hand = handOwnedClips(state0).map((clip) => clip.id);
+      const clipIds = composeClipIds(state0, parts.length);
+      const spec = composeSpec(parts, { bpb, clipIds, hand });
+      const urls = [];
+      for (const [i, m] of spec.parts.entries()) {
+        const src = passageSource(conv.analyses[parts[i].trackId], m.source, m.stem, m.passage, { lengthBars: m.lengthBars, exact: true });
+        if (src.refusal) { stage.clear(); composeRefusal(show, null, `${src.refusal} (${partWords(parts[i])})`); return; }
+        urls.push(src.url);
+      }
+      // 3. Stage every section decode. The budget is checked on the SUM, against
+      //    what is already committed; any failure drops the stage and names the part.
+      for (const [i, url] of urls.entries()) {
+        say(`Fetching ${partWords(parts[i])}…`);
+        let record;
+        try {
+          record = await session.loadSource(url, { signal: stageAbort.signal, token: auth.laneToken, alive: () => auth.status() === 'ok', stage });
+        } catch (err) {
+          if (stop() || auth.status() !== 'ok') return;
+          stage.clear();
+          release();
+          if (err?.name === 'AbortError') return;
+          composeRefusal(show, err?.code === 'BUDGET_EXCEEDED' ? 'BUDGET_EXCEEDED' : null, `I could not load ${partWords(parts[i])}: ${String(err?.message ?? err).replace(/[.\s]+$/, '')}`);
+          return;
+        }
+        if (record?.retired || stop()) { stage.clear(); release(); return; }
+      }
+      release();
+      const records = Object.create(session.buffers);
+      for (const [url, record] of stage) records[url] = record;
+      const built = buildIdea(session.state, spec, { analyses: conv.analyses, groups: {}, records });
+      if (built.refusal || built.needsSource || !built.fields.length) {
+        stage.clear();
+        composeRefusal(show, null, built.refusal ?? 'a passage did not load');
+        return;
+      }
+      const batch = buildCommands(session.edit, built.fields, (f) => f.value);
+      if (!batch.ok) { stage.clear(); composeRefusal(show, null, refusalText(batch.error)); return; }
+      // 4. The dry run of the WHOLE composition. A refusal drops the stage, charged nothing.
+      if (stop()) return;
+      const dry = batch.commands.length ? session.edit.propose({ name: 'batch', args: { commands: batch.commands } }) : { status: 'pending' };
+      if (dry.status !== 'pending') {
+        stage.clear();
+        composeRefusal(show, null, refusalText(dry.errors?.[0] ?? dry.error));
+        return;
+      }
+      // 5. Measurement of the scratch project (never the live one; nothing written).
+      let measured = null;
+      let measureNote = '';
+      try {
+        const scratch = new EditEngine({ project: session.edit.snapshot() });
+        scratch.run({ name: 'batch', args: { commands: batch.commands } });
+        measured = await measureComposition(scratch.snapshot(), built.composed, stage);
+      } catch (err) {
+        measured = null;
+        measureNote = ` I could not render it to measure it (${String(err?.message ?? err).replace(/[.\s]+$/, '')}), so I did not measure the audio. Hear it still works.`;
+      }
+      if (stop()) return;
+      // 6. Offer it: ONE idea, Hear it / Hear mine / Keep / Reject / Undo as always.
+      const before = idea;
+      conv.spec = null;
+      if (!offer({ fields: built.fields, rationale: built.rationale }, 'Nothing to change.', null)) {
+        stage.clear();
+        show(`${status.textContent || 'The composition did not validate.'} ${COMPOSE_NOTHING}`.trim(), 'is-error');
+        return;
+      }
+      if (before?.compose && before !== idea) before.compose.stage.clear();
+      idea.identity = null; // the lanes may hold several recordings now; the compose authority owns this idea
+      idea.generation = session.generation;
+      idea.compose = { stage, auth, parts, composed: built.composed, committed: false, published: [] };
+      composeCard(show, built, parts, measured, measureNote, guard);
+    } finally {
+      release();
+    }
+  }
+
+  /** The reply and the card: what validated, then what was measured. Never what it sounds like. */
+  function composeCard(show, built, parts, measured, measureNote) {
+    const rounding = Math.max(...built.composed.map((c) => c.roundingSec));
+    const halfSample = Math.min(...built.composed.map((c) => 0.5 / c.sampleRate));
+    const fit = built.composed.filter((c) => c.speed === 'fit');
+    const head = `A composition of ${built.composed.length} part${built.composed.length === 1 ? '' : 's'} is ready: ${built.rationale}.`;
+    const timing = ` Each passage starts on a whole sample of its own stem; against the analysis time the largest rounding is ${(rounding * 1e6).toFixed(1)} µs (at most ${(halfSample * 1e6).toFixed(1)} µs for the stem's rate).`;
+    const fitted = fit.length ? ` ${fit.length === 1 ? 'The fit is' : 'The fits are'} a tempo fit of the whole clip only, using ${fit.every((c) => c.bpmSource === 'entered') ? 'an entered' : fit.some((c) => c.bpmSource === 'entered') ? 'measured and entered' : 'a measured'} tempo; it is not beat matched.` : '';
+    const kept = built.composed.some((c) => c.moved) ? ' A part that would have played over a clip of yours comes in after it instead; your clip is untouched.' : '';
+    const m = measured;
+    const measureLine = m
+      ? ` I rendered ${fmtPos(m.window.startBeat, session.state.transport.timeSignature[0])} to ${fmtPos(m.window.endBeat, session.state.transport.timeSignature[0])} (${m.window.seconds} s) through the export engine and measured the signal. That is measurement, not listening: ${describeMeasures(m)}.`
+        + `${m.findings.filter((f) => f.kind === 'problem').length ? ` Still measured: ${m.findings.filter((f) => f.kind === 'problem').map((f) => f.text).join('; ')}.` : ''}`
+      : '';
+    const li = show(`${head}${timing}${fitted}${kept}${measureLine}${measureNote} Nothing is placed until you press Hear it.`, 'is-agent is-compose');
+    if (li) {
+      li.append(h('div', { class: 'daw__compose', role: 'group', 'aria-label': 'The composition' }, [
+        h('ul', { class: 'daw__compose-parts' }, built.composed.map((c) => h('li', {
+          dataset: { role: c.role, lane: String(c.trackIndex) },
+          text: `${c.title} · ${c.role} · ${c.passage} · ${session.state.tracks[c.trackIndex].name}, ${fmtPos(c.startBeat, session.state.transport.timeSignature[0])} · ${c.speed === 'fit' ? `fit, ratio ${Math.round(c.rate * 1000) / 1000} (${c.bpmSource === 'entered' ? 'entered' : 'measured'} tempo), not beat matched` : 'its own speed'}`,
+        }))),
+        measured ? h('p', { class: 'daw__compose-measure', text: `Measured: ${describeMeasures(measured)}. That is measurement, not listening.` }) : null,
+      ].filter(Boolean)));
+    }
+  }
+
+  /** Render the scratch project around the entrances and measure it (First Hearing's tools). */
+  async function measureComposition(scratchState, composed, stage) {
+    if (typeof session.renderExcerpt !== 'function') throw new Error('rendering is not available here');
+    const bpb = scratchState.transport.timeSignature[0];
+    const spb = 60 / scratchState.transport.masterBpm;
+    const all = { drums: [laneIndex('A', 'drums'), laneIndex('B', 'drums')], vocalsA: [laneIndex('A', 'vocals')], vocalsB: [laneIndex('B', 'vocals')] };
+    const anySolo = scratchState.tracks.some((t) => t.solo);
+    const audible = (t) => (anySolo ? scratchState.tracks[t].solo : !scratchState.tracks[t].mute);
+    const busOf = (c) => (c.role === 'drums' ? 'drums' : c.role === 'vocals' ? (c.trackIndex < 4 ? 'vocalsA' : 'vocalsB') : null);
+    const used = new Set(composed.map(busOf).filter(Boolean));
+    const buses = {};
+    for (const name of used) {
+      const lanes = all[name].filter(audible);
+      if (lanes.length && scratchState.clips.some((clip) => lanes.includes(clip.trackIndex))) buses[name] = lanes;
+    }
+    const entrances = [];
+    for (const c of composed) {
+      const bus = busOf(c);
+      const clip = scratchState.clips.find((x) => x.id === c.clipId);
+      if (!bus || !buses[bus] || !clip) continue;
+      const alone = !scratchState.clips.some((other) => other.id !== clip.id && all[bus].includes(other.trackIndex)
+        && other.timelineStartBeat < clip.timelineStartBeat + 2 && other.timelineStartBeat + other.durationBeats > clip.timelineStartBeat - 1);
+      entrances.push({ bus, beat: clip.timelineStartBeat, label: `the ${c.title} ${c.role}`, alone });
+    }
+    const starts = composed.map((c) => scratchState.clips.find((x) => x.id === c.clipId)).filter(Boolean).map((clip) => clip.timelineStartBeat);
+    if (!starts.length) throw new Error('the composition did not place a clip');
+    const lastEnd = Math.max(...scratchState.clips.map((clip) => clip.timelineStartBeat + clip.durationBeats));
+    const startBeat = Math.max(0, Math.min(...starts) - bpb);
+    let endBeat = Math.min(lastEnd, Math.max(...starts) + 2 * bpb);
+    const capBeats = 40 / spb;
+    if (endBeat - startBeat > capBeats) endBeat = startBeat + capBeats;
+    const window = { startBeat, endBeat };
+    const jobs = [['mix', null], ...Object.entries(buses)];
+    const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const settled = await Promise.allSettled(jobs.map(([, tracks]) => session.renderExcerpt(scratchState, { endBeat, tracks, staged: stage })));
+    const failed = settled.find((r) => r.status === 'rejected');
+    if (failed) throw failed.reason;
+    const rendered = settled.map((r) => r.value);
+    const mix = rendered[0];
+    const pcm = Object.fromEntries(jobs.slice(1).map(([name], i) => [name, rendered[i + 1]]));
+    const result = measureExcerpt({
+      mix, buses: pcm, sampleRate: mix.sampleRate, bpm: scratchState.transport.masterBpm, beatsPerBar: bpb, window,
+      marks: { handoffBeat: null, entrances, breaks: [], scoreDrums: false },
+    });
+    return { ...result, renderMs: Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0), renders: jobs.length };
+  }
+
+  /** The musician's Hear it on a composition: re-check, then publish and write in ONE tick. */
+  function commitComposition() {
+    const c = idea.compose;
+    if (c.committed) return true; // Hear it again after Hear mine: already published
+    const lost = c.auth.status({ turnMatters: false });
+    if (lost !== 'ok') {
+      abandonComposition(lost === 'changed' ? `AUTHORITY_LOST: ${sentenceEnd(c.auth.why())}. ${COMPOSE_NOTHING}` : `AUTHORITY_LOST: the arrangement moved on after you sent that. ${COMPOSE_NOTHING}`);
+      return false;
+    }
+    const built = buildCommands(session.edit, idea.fields, (f) => f.value);
+    const dry = built.ok && built.commands.length ? session.edit.propose({ name: 'batch', args: { commands: built.commands } }) : { status: built.ok ? 'pending' : 'refused', errors: [built.error] };
+    if (dry.status !== 'pending') { abandonComposition(`The DAW refused the composition now: ${refusalText(dry.errors?.[0] ?? dry.error).replace(/[.\s]+$/, '')}. ${COMPOSE_NOTHING}`); return false; }
+    const fresh = [...c.stage.keys()].filter((url) => !session.buffers[url]);
+    if (!session.commitStaged(c.stage, c.auth.laneToken)) {
+      abandonComposition(`BUDGET_EXCEEDED: there is no room left to hold those passages. ${COMPOSE_NOTHING}`);
+      return false;
+    }
+    c.published = fresh;
+    c.committed = true;
+    return true;
+  }
+
+  /** A composition that cannot be heard: the stage is dropped, the idea set aside, with the reason. */
+  function abandonComposition(text) {
+    const c = idea?.compose;
+    if (c) {
+      if (c.committed && c.published.length) session.unpublish(c.published);
+      c.stage.clear();
+    }
+    idea = null;
+    conv.spec = null;
+    line('producer', text, 'is-error');
+    say(text);
+    sync();
+    rerender();
+  }
+
+  /** A newer request, Stop everything or Open/New: a composition not yet heard is dropped, uncharged. */
+  function dropPendingComposition(why) {
+    const c = idea?.compose;
+    if (!c || c.committed || idea.hearing === 'idea' || idea.hearing === 'kept') return false;
+    c.stage.clear();
+    idea = null;
+    conv.spec = null;
+    const text = `${why} The composition I had ready was dropped, and nothing was placed or charged.`;
+    line('producer', text, 'is-local');
+    say(text);
+    sync();
+    rerender();
+    return true;
+  }
+
+  // ---- waiting for an analysis (contract section 3, PM decision 4)
+
+  /** Nothing is placed; each case says which it was. */
+  function endWait(wait, code, text, kind = 'is-error') {
+    if (wait.state !== 'waiting') return;
+    wait.state = code;
+    const win = container.ownerDocument.defaultView;
+    win.clearTimeout(wait.timer);
+    if (conv.wait === wait) conv.wait = null;
+    wait.cancel.disabled = true;
+    wait.note.textContent = code === 'CANCELLED' ? 'Cancelled.' : code;
+    const sameProject = wait.auth.engine === session.edit;
+    if (sameProject) line('producer', text, kind);
+    say(text);
+    sync();
+  }
+
+  function startWait(action, { auth, show, message, token }) {
+    const asked = validateAwaitAnalysis(action);
+    if (!asked.ok) { composeRefusal(show, asked.code, asked.error); return; }
+    if (auth.analysed.has(asked.trackId)) {
+      composeRefusal(show, 'ANALYSIS_FAILED', `“${asked.title}” was analysed, but I still cannot read it`);
+      return;
+    }
+    retireWait('another wait began');
+    const win = container.ownerDocument.defaultView;
+    const abort = new AbortController();
+    const li = line('producer', `Analyzing ${asked.title}`, 'is-local is-analyzing');
+    const cancel = h('button', { type: 'button', class: 'button', text: 'Cancel', 'aria-label': `Cancel analyzing ${asked.title}` });
+    const note = h('span', { class: 'daw__confirm-note', role: 'status' });
+    li.append(h('div', { class: 'daw__confirm daw__analyzing', role: 'group', 'aria-label': `Analyzing ${asked.title}` }, [cancel, note]));
+    const wait = { trackId: asked.trackId, title: asked.title, auth, message, token, abort, state: 'waiting', timer: null, cancel, note, li };
+    conv.wait = wait;
+    say(`Analyzing ${asked.title}`);
+    cancel.addEventListener('click', () => cancelWait());
+    wait.timer = win.setTimeout(() => {
+      if (wait.state !== 'waiting') return;
+      abort.abort();
+      endWait(wait, 'ANALYSIS_TIMEOUT', `ANALYSIS_TIMEOUT: ${asked.title} was still not analysed after ${analysisWaitSec} s, so I stopped waiting. ${COMPOSE_NOTHING} The server may still finish and keep the analysis, so asking again may be quicker.`);
+    }, Math.max(0, analysisWaitSec * 1000));
+    void runAnalysis(wait);
+  }
+
+  async function runAnalysis(wait) {
+    let doc = null;
+    try {
+      doc = await json(`/api/tracks/${encodeURIComponent(wait.trackId)}/listening`, { method: 'POST', signal: wait.abort.signal });
+    } catch (err) {
+      if (wait.state === 'waiting') {
+        endWait(wait, 'ANALYSIS_FAILED', `ANALYSIS_FAILED: ${wait.title} could not be analysed (${String(err?.message ?? err).replace(/[.\s]+$/, '')}). ${COMPOSE_NOTHING}`);
+      }
+      return;
+    }
+    if (wait.state === 'retired') {
+      // A newer request (or Open/New) ended this wait first. The analysis is kept by the server; nothing is placed.
+      const text = `AUTHORITY_LOST: ${wait.title} finished analysing after ${wait.finished}, so I placed nothing for that earlier request. The analysis is kept, so asking again is quick.`;
+      if (wait.auth.engine === session.edit) line('producer', text, 'is-local');
+      say(text);
+      return;
+    }
+    if (wait.state !== 'waiting') {
+      // Cancelled or timed out first: the analysis may be cached on the server, and nothing here uses it.
+      return;
+    }
+    // An answer that arrives after the request went stale (Stop everything, a
+    // newer request, Open or New, a mode change) places nothing.
+    if (!wait.auth.alive()) {
+      endWait(wait, 'AUTHORITY_LOST', `AUTHORITY_LOST: ${wait.title} finished analysing after your request was overtaken (Stop everything, a newer request, Open or New). ${COMPOSE_NOTHING}`);
+      return;
+    }
+    if (doc && typeof doc === 'object') conv.analyses[wait.trackId] = doc;
+    wait.auth.analysed.add(wait.trackId);
+    wait.note.textContent = 'Analysis ready.';
+    wait.cancel.disabled = true;
+    wait.state = 'done';
+    container.ownerDocument.defaultView.clearTimeout(wait.timer);
+    if (conv.wait === wait) conv.wait = null;
+    await resumeRequest(wait);
+  }
+
+  /**
+   * The analysis is ready and the request is still current: the SAME request
+   * runs again from the musician's own words, shown as the continuation, under
+   * the authority captured at Send. This is waiting for information, not a new
+   * or queued intent.
+   */
+  async function resumeRequest(wait) {
+    // Under the Send-time authority, never a fresh one: a fresh one would call
+    // a request that was overtaken current again.
+    const auth = wait.auth;
+    conv.busy = true;
+    conv.asking = true;
+    conv.turnAbort = auth.abort;
+    conv.turnMeta = null;
+    sync();
+    line('you', wait.message, 'is-continued');
+    const live = () => auth.alive();
+    try {
+      const { groups, spec, project } = describeNow();
+      const intentCtx = () => ({
+        state: session.state, analyses: conv.analyses, groups, selectedClipId: selectedClipId(), pending: conv.pending,
+        sentence: wait.message, mine: project.mine,
+      });
+      await selectorTurn({ message: wait.message, project, intentCtx, live, spec, token: wait.token, compose: auth });
+    } catch (err) {
+      if (live()) { line('producer', `Something went wrong: ${err.message}`, 'is-error'); say(`Something went wrong: ${err.message}`); }
+    } finally {
+      if (live()) {
+        conv.busy = false;
+        conv.asking = false;
+        sync();
+        chat.finishTurn(conv.turnMeta);
+      }
+    }
+  }
+
+  /** The musician pressed Cancel: the wait ends at once and its fetch is aborted. */
+  function cancelWait() {
+    const wait = conv.wait;
+    if (!wait || wait.state !== 'waiting') return false;
+    wait.abort.abort();
+    // The turn that began this wait is over; retire its authority so nothing resumes.
+    conv.turn += 1;
+    wait.auth.abort.abort();
+    endWait(wait, 'CANCELLED', `Cancelled. I stopped waiting for ${wait.title}, and ${COMPOSE_NOTHING.toLowerCase()} The server may still finish analysing it and keep the result, so asking again may be quicker.`, 'is-local');
+    return true;
+  }
+
+  /** A newer request, Open or New: the wait is over, but its fetch is left to finish and be cached. */
+  function retireWait(why) {
+    const wait = conv.wait;
+    if (!wait || wait.state !== 'waiting') return;
+    wait.state = 'retired';
+    container.ownerDocument.defaultView.clearTimeout(wait.timer);
+    conv.wait = null;
+    wait.cancel.disabled = true;
+    wait.note.textContent = 'Superseded.';
+    // The fetch is not aborted: the server finishes and keeps the analysis. When
+    // it returns (runAnalysis), nothing is placed and the reply says why.
+    wait.finished = why;
+  }
+
+  // ---- the urgent commands (contract section 7): never through the model
+
+  function onUrgent(kind) {
+    followArrangement();
+    if (kind === 'stop') {
+      // Playback only. The idea and the turn carry on.
+      session.stop();
+      const text = 'Stopped playback. Your request and any idea carry on.';
+      line('producer', text, 'is-local');
+      say(text);
+      return;
+    }
+    if (kind !== 'cancel' && kind !== 'stopEverything') return;
+    const everything = kind === 'stopEverything';
+    if (everything) session.stop();
+    const waiting = Boolean(conv.wait && conv.wait.state === 'waiting');
+    const dropped = everything ? dropPendingComposition('Stop everything.') : false;
+    if (waiting) { cancelWait(); return; } // says its own words
+    if (conv.busy) {
+      conv.turn += 1;
+      conv.epoch += 1;
+      conv.turnAbort?.abort();
+      conv.loadAbort?.abort();
+      conv.busy = false;
+      conv.asking = false;
+      const text = everything ? 'Stopped everything. Playback is stopped and I have placed nothing more.' : 'Cancelled. I stopped preparing and have placed nothing.';
+      line('producer', text, 'is-local');
+      say(text);
+      sync();
+      return;
+    }
+    if (dropped) return;
+    const text = everything ? 'Stopped. There was nothing else running.' : 'There is nothing I am preparing right now.';
+    line('producer', text, 'is-local');
+    say(text);
+  }
+
+  /** The chat calls this with the musician's message (never while busy, never an urgent phrase). */
+  function submitText(text) {
+    void converse(text).then(() => { if (input.isConnected) input.focus(); });
+  }
+
   /**
    * Whether Send asks the Selector (the agent route). The model the musician
    * selected decides: a usable one goes to the agent unless the server says the
@@ -3155,6 +3844,18 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     const entry = pick.model ? (chat.models() ?? []).find((m) => m.name === pick.model) : null;
     if (entry) return entry.usable !== false && entry.tools !== false;
     return conv.model?.agent === true;
+  }
+
+  /** The session as it is now: songs, the musician's moves and the summary the model reads. */
+  function describeNow() {
+    const groups = session.groups();
+    noteHumanMoves();
+    const spec = absorbHumanMoves(conv.spec ? structuredClone(conv.spec) : null);
+    const project = projectSummary(session.state, {
+      groups: Object.fromEntries(Object.entries(groups).map(([g, v]) => [g, { trackId: v.trackId, title: v.title, bpm: v.bpm }])),
+      selectedClipId: selectedClipId(), spec, mine: mineGroup(),
+    });
+    return { groups, spec, project };
   }
 
   async function converse(text) {
@@ -3186,6 +3887,8 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     const message = text.trim();
     if (!message) return;
     expireConfirm();
+    // A newer request ends an analysis wait: whatever returns later places nothing.
+    retireWait('you sent a newer request');
     const myTurn = ++conv.turn;
     // The project this message was sent in: claimed before the first await.
     // Both banks (and the tempo) as the summary below describes them: a model
@@ -3199,6 +3902,9 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
       say(reply);
     };
     conv.turnAbort = new AbortController();
+    // ABRACADABRA-0: every lane, the tempo, the turn, the epoch and the project,
+    // as they are at Send. A composition is only good for these.
+    const compose = captureCompose(conv.turnAbort);
     conv.turnMeta = null;
     conv.asking = true;
     conv.thinkingModel = chat.selection().model || conv.model?.model || '';
@@ -3208,16 +3914,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     try {
       // The session as it is now: songs, the musician's moves and the summary
       // the model reads. Read again for the Converse fallback.
-      const describe = () => {
-        const groups = session.groups();
-        noteHumanMoves();
-        const spec = absorbHumanMoves(conv.spec ? structuredClone(conv.spec) : null);
-        const project = projectSummary(session.state, {
-          groups: Object.fromEntries(Object.entries(groups).map(([g, v]) => [g, { trackId: v.trackId, title: v.title, bpm: v.bpm }])),
-          selectedClipId: selectedClipId(), spec, mine: mineGroup(),
-        });
-        return { groups, spec, project };
-      };
+      const describe = describeNow;
       let { groups, spec, project } = describe();
       const local = localCommand(message, project);
       if (local?.transport && typeof session[local.transport] === 'function') {
@@ -3236,6 +3933,9 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
         answer(reply);
         return;
       }
+      // A request that reaches the Producer's model replaces a composition that
+      // was ready but not yet heard: it is dropped, and nothing was charged.
+      dropPendingComposition('You sent a newer request.');
       const intentCtx = () => ({
         state: session.state, analyses: conv.analyses, groups, selectedClipId: selectedClipId(), pending: conv.pending,
         sentence: message, mine: project.mine,
@@ -3243,7 +3943,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
       if (!Object.keys(groups).length) {
         // Empty lanes are exactly when the Selector is useful: it can find a
         // song and bring it in. Without it, the old guidance stands.
-        if (agentRoute() && conv.mode !== 'decks' && await selectorTurn({ message, project, intentCtx, live, spec, token: sendToken })) return;
+        if (agentRoute() && conv.mode !== 'decks' && await selectorTurn({ message, project, intentCtx, live, spec, token: sendToken, compose })) return;
         answer('Bring a song onto the lanes first, then tell me what to do with it.');
         return;
       }
@@ -3316,7 +4016,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
       if (!live()) return;
       say('Thinking…');
       conv.askedModel = true;
-      if (agentRoute() && await selectorTurn({ message, project, intentCtx, live, spec, token: sendToken })) return;
+      if (agentRoute() && await selectorTurn({ message, project, intentCtx, live, spec, token: sendToken, compose })) return;
       if (!sameProject()) return;
       // The Selector was unavailable. Converse describes the project as it is NOW.
       ({ groups, spec, project } = describe());
@@ -3368,11 +4068,15 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     if (input.isConnected) input.focus();
   }
 
+  // The chat owns its form: it calls onSubmit (not busy, not an urgent phrase)
+  // and onUrgent. This listener only serves a chat that does not handle submit
+  // itself (an event the chat already handled is defaultPrevented).
   talk.addEventListener('submit', (ev) => {
+    if (ev.defaultPrevented) return;
     ev.preventDefault();
     const text = input.value;
     input.value = '';
-    void converse(text).then(() => { if (input.isConnected) input.focus(); });
+    submitText(text);
   });
 
   const refreshModel = () => json('/api/producer/model').then((m) => {
@@ -3400,6 +4104,8 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
       container.ownerDocument.defaultView.removeEventListener(EXCLUSIVE_PLAY_EVENT, onExclusivePlay);
       compare.clear();
       conv.epoch += 1;
+      if (conv.wait) { conv.wait.abort.abort(); retireWait('the panel closed'); }
+      idea?.compose?.stage.clear();
       container.ownerDocument.defaultView.clearInterval(timer);
       chat.dispose();
     },
