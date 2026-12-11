@@ -129,3 +129,19 @@ reproduction):
 - `compareSpan` floors its frame bounds while measurement rounds them, so the
   comparison may start one sample before the measured boundary. Reuse the measured
   frame bounds when this code is next touched.
+
+Codex re-check of `9282fd5` (final sweep): **ACCEPT WITH NON-BLOCKING FOLLOW-UPS**.
+Findings 2–6 fixed; #1 fixed for every start path. Low follow-ups, not yet patched:
+
+- A comparison that is already playing when Open or New begins stops on the
+  Producer's next 500 ms poll, not at once. Clear it synchronously when a
+  transition begins.
+- A Paste whose audio is already cached can still write to the outgoing project
+  during a pending Open (the edit is discarded when the Open commits). Check
+  `current(token)` immediately before applying the paste (`daw-session.js` paste
+  path).
+- A claim made during an Open that then fails (HTTP error before the engine
+  changes) becomes current again afterwards. Mark claims issued during a pending
+  transition as retired if work submitted then must always be refused.
+- `tests/frontend/selector.test.js` R4.1 can hang rather than fail if the early
+  refusal regresses: bound its wait and release both gates in `finally`.
