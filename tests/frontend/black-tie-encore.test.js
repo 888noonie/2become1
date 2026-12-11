@@ -55,7 +55,7 @@ async function mounted() {
     const input = prod.querySelector('.daw__talk-input');
     input.value = text;
     prod.querySelector('.daw__talk').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
-    for (let i = 0; i < 50 && prod.querySelector('.daw__talk-input').disabled; i += 1) await new Promise((r) => setTimeout(r, 5));
+    for (let i = 0; i < 50 && (prod.querySelector('.daw__talk-input').form.getAttribute('aria-busy') === 'true'); i += 1) await new Promise((r) => setTimeout(r, 5));
     await new Promise((r) => setTimeout(r, 5));
     return [...prod.querySelectorAll('.daw__talk-log li')].at(-1)?.textContent ?? '';
   };

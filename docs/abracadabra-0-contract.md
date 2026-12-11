@@ -254,8 +254,8 @@ never run for a composition that may still be refused.
 
 ## 7. Urgent Stop, independent of the model
 
-Today the chat input is disabled while busy (`producer-chat.js:229-230`). The Stop
-button there only stops waiting.
+Before this mission the chat input was disabled while busy. It now stays editable;
+`aria-busy` on the chat form is the one signal that a turn is running.
 
 | Command | Typed words (whole utterance) | Effect | Model involved |
 |---|---|---|---|
@@ -271,6 +271,17 @@ button there only stops waiting.
   - No instruction is held to run later against an arrangement that may have
     changed by then.
 - *Cancel* also retires an analysis wait (§3).
+- **Take over and Take back (PM ruling, 2026-12-11):**
+  - Typed "take over" or "take back" while busy is ordinary text: it neither acts
+    nor queues, and the draft stays in the box. Typed urgency in this release is only
+    the three commands above: they stop playback or work.
+  - The **Take over** and **Take back buttons** change who is in control, so they act
+    at once while busy. A button press is the musician's own action, not typing: it
+    goes straight to the Producer (`speak` calls `submitText`, never the form) and
+    leaves the draft in the box untouched.
+  - Regression tests in `chorus-fit-panel.test.js`: typed "take over"/"take back"
+    while busy is held (behaviour guard); each button acts while busy without
+    touching the draft (both red on the old form-submit routing).
 - They are routed **before** the busy check. A separate always-enabled ■ Stop control
   sits in the chat strip and maps to *Stop playback*.
 - Acceptance: with a model fetch that never resolves, each command takes effect

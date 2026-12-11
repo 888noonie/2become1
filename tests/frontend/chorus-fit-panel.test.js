@@ -119,7 +119,7 @@ async function mounted(extra = {}) {
     const input = prod.querySelector('.daw__talk-input');
     input.value = text;
     prod.querySelector('.daw__talk').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
-    for (let i = 0; i < 80 && (input.disabled || prod.querySelectorAll('.daw__talk-log li').length % 2); i += 1) {
+    for (let i = 0; i < 80 && ((input.form.getAttribute('aria-busy') === 'true') || prod.querySelectorAll('.daw__talk-log li').length % 2); i += 1) {
       await new Promise((r) => setTimeout(r, 50));
     }
     return [...prod.querySelectorAll('.daw__talk-log li')].at(-1)?.textContent ?? '';
@@ -335,16 +335,17 @@ test('more energy brings the vocal in sooner', async () => {
 });
 
 test('Take back during the fetch does not place the take', async () => {
-  const { s, prod, tell } = await mounted();
+  // ABRACADABRA-0: while a turn runs, typed text other than stop/cancel is held,
+  // so the musician's way to take back mid-fetch is the Take back button.
+  const { s, prod, tell, btn } = await mounted();
   const original = s.loadSource.bind(s);
   let release;
   s.loadSource = (spec) => new Promise((resolve, reject) => { release = () => original(spec).then(resolve, reject); });
   const pending = tell('Take the decks');
   for (let i = 0; i < 150 && !release; i += 1) await new Promise((r) => setTimeout(r, 20));
-  const stopped = tell('Take back');
+  btn('Take back').click();
   release();
   await pending;
-  await stopped;
   assert.equal(s.state.clips.filter((clip) => String(clip.id).startsWith('idea-')).length, 0);
   assert.equal(prod.querySelector('button[aria-pressed="true"]').textContent, 'Jam together');
 });
@@ -972,7 +973,7 @@ test('a late creative reply does not retake the decks', async () => {
   release();
   await pending;
   const input = prod.querySelector('.daw__talk-input');
-  for (let i = 0; i < 40 && input.disabled; i += 1) await new Promise((r) => setTimeout(r, 20));
+  for (let i = 0; i < 40 && (input.form.getAttribute('aria-busy') === 'true'); i += 1) await new Promise((r) => setTimeout(r, 20));
   assert.equal(vocal().timelineStartBeat, start);
   assert.equal(prod.querySelector('button[aria-pressed="true"]').textContent, 'Jam together');
 });
@@ -1743,12 +1744,63 @@ test('Take over during a stalled load re-enables ordinary commands and places no
   for (let i = 0; i < 150 && !gate.release; i += 1) await new Promise((r) => setTimeout(r, 20));
   assert.ok(gate.release, 'the take waited on the passage');
   const input = prod.querySelector('.daw__talk-input');
-  assert.equal(input.disabled, true);
+  assert.equal((input.form.getAttribute('aria-busy') === 'true'), true);
   [...prod.querySelectorAll('button')].find((b) => b.textContent === 'Take over').click();
-  for (let i = 0; i < 40 && input.disabled; i += 1) await new Promise((r) => setTimeout(r, 20));
-  assert.equal(input.disabled, false, 'Take over left the input disabled while the load was stalled');
+  for (let i = 0; i < 40 && (input.form.getAttribute('aria-busy') === 'true'); i += 1) await new Promise((r) => setTimeout(r, 20));
+  assert.equal((input.form.getAttribute('aria-busy') === 'true'), false, 'Take over left the Producer busy while the load was stalled');
   assert.match(await tell('Stop'), /Stopped/);
   gate.release();
   await pending;
   assert.equal(s.state.clips.filter((clip) => String(clip.id).startsWith('idea-')).length, 0);
 });
+
+// ABRACADABRA-0 (PM ruling, 2026-12-11): while a turn runs, only Stop, Cancel and
+// Stop everything act from typing. Typed "take over" / "take back" neither act nor
+// queue, and the draft stays in the box. The Take over and Take back BUTTONS change
+// who is in control and act at once, without touching the musician's draft.
+const isBusy = (prod) => prod.querySelector('.daw__talk').getAttribute('aria-busy') === 'true';
+const typeAndSend = (prod, text) => {
+  prod.querySelector('.daw__talk-input').value = text;
+  prod.querySelector('.daw__talk').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
+};
+const lastLine = (prod) => [...prod.querySelectorAll('.daw__talk-log li')].at(-1)?.textContent ?? '';
+
+test('typed "take over" and "take back" while busy neither act nor queue, and the draft stays', async () => {
+  const { s, prod, tell } = await mounted();
+  const gate = holdLoads(s);
+  const pending = tell('Take the decks');
+  for (let i = 0; i < 150 && !gate.release; i += 1) await new Promise((r) => setTimeout(r, 20));
+  assert.ok(gate.release, 'the take waited on the passage');
+  const input = prod.querySelector('.daw__talk-input');
+  for (const phrase of ['I’ll take over', 'Take over', 'take back', 'Take back']) {
+    typeAndSend(prod, phrase);
+    assert.equal(input.value, phrase, `"${phrase}" stays in the box exactly as typed`);
+    assert.match(lastLine(prod), /^Not sent/, `"${phrase}" is answered "Not sent"`);
+    assert.equal(isBusy(prod), true, `"${phrase}" did not end the turn`);
+  }
+  gate.release();
+  await pending;
+  for (let i = 0; i < 60 && isBusy(prod); i += 1) await new Promise((r) => setTimeout(r, 20));
+  assert.ok(s.state.clips.some((clip) => String(clip.id).startsWith('idea-')), 'the take landed: nothing was taken back');
+  assert.equal(input.value, 'Take back', 'nothing was queued and sent after the turn');
+});
+
+for (const name of ['Take over', 'Take back']) {
+  test(`the ${name} button acts at once while busy and leaves the typed draft alone`, async () => {
+    const { s, prod, btn, tell } = await mounted();
+    const gate = holdLoads(s);
+    const pending = tell('Take the decks');
+    for (let i = 0; i < 150 && !gate.release; i += 1) await new Promise((r) => setTimeout(r, 20));
+    assert.ok(gate.release, 'the take waited on the passage');
+    const input = prod.querySelector('.daw__talk-input');
+    input.value = 'half-typed thought';
+    btn(name).click();
+    for (let i = 0; i < 40 && isBusy(prod); i += 1) await new Promise((r) => setTimeout(r, 20));
+    assert.equal(isBusy(prod), false, `${name} ended the turn while the load was stalled`);
+    assert.doesNotMatch(lastLine(prod), /^Not sent/);
+    assert.equal(input.value, 'half-typed thought', 'the draft is untouched');
+    gate.release();
+    await pending;
+    assert.equal(s.state.clips.filter((clip) => String(clip.id).startsWith('idea-')).length, 0, 'the stalled take placed nothing');
+  });
+}

@@ -156,7 +156,7 @@ export function mountProducerChat({ fetchJson, onStop = () => {}, onAnnounce = (
   // Always present and never disabled: Stop playback (contract section 7). The
   // thinking line's Stop above only stops waiting.
   const urgentStop = h('button', { type: 'button', class: 'button daw__chat-urgent-stop', text: 'Stop', 'aria-label': 'Stop playback', title: 'Stop playback. The Producer keeps working on its idea.' });
-  const form = h('form', { class: 'daw__talk', 'aria-label': 'Talk to the Producer' }, [input, send, urgentStop]);
+  const form = h('form', { class: 'daw__talk', 'aria-label': 'Talk to the Producer', 'aria-busy': 'false' }, [input, send, urgentStop]);
 
   const root = h('div', { class: 'daw__chat' }, [log, options, modelNote, thinking, form]);
 
@@ -278,7 +278,9 @@ export function mountProducerChat({ fetchJson, onStop = () => {}, onAnnounce = (
       if (busy === state.busy && model === state.thinkingModel) return;
       const was = state.busy;
       state.busy = busy;
-      // The input, Send and Stop stay enabled while busy so an urgent word can be typed.
+      // The input, Send and Stop stay enabled while busy so an urgent word can be typed;
+      // aria-busy on the form is the one signal that a turn is running.
+      form.setAttribute('aria-busy', busy ? 'true' : 'false');
       modelSelect.disabled = busy;
       thinkSelect.disabled = busy;
       thinking.hidden = !busy;

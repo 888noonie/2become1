@@ -104,7 +104,7 @@ async function mounted({ onAgent = () => ({ status: 200, body: { reply: '', step
   const tell = async (text) => {
     submit(text);
     await wait();
-    for (let i = 0; i < 80 && input().disabled; i += 1) await wait();
+    for (let i = 0; i < 80 && (input().form.getAttribute('aria-busy') === 'true'); i += 1) await wait();
     await wait();
     return lines(prod);
   };

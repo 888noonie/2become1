@@ -73,7 +73,7 @@ async function mounted({ onAgent = () => answer([]), modelInfo = { agent: true }
     input().value = text;
     prod.querySelector('.daw__talk').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
     await wait();
-    for (let i = 0; i < 80 && input().disabled; i += 1) await wait();
+    for (let i = 0; i < 80 && (input().form.getAttribute('aria-busy') === 'true'); i += 1) await wait();
     await wait();
     return [...prod.querySelectorAll('.daw__talk-log > li')].map((li) => li.firstChild?.textContent ?? '');
   };

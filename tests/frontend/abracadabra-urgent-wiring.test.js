@@ -33,7 +33,7 @@ function countStops(s) {
   s.stop = () => { count.n += 1; return original(); };
   return count;
 }
-const busy = (m) => m.prod.querySelector('.daw__talk-input').disabled;
+const busy = (m) => m.prod.querySelector('.daw__talk-input').form.getAttribute('aria-busy') === 'true';
 
 test('A9: Stop playback stops the transport only: the turn and the idea carry on', async () => {
   const { seen, fetchHook } = hung();

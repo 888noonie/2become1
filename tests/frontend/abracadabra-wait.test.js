@@ -52,7 +52,7 @@ test('A13: it shows "Analyzing [title]" with a visible Cancel, no progress or ET
   assert.equal(m.s.apply({ name: 'setTrackVolume', args: { trackIndex: 7, volumeDb: -5 } }).ok, true);
   assert.equal(m.s.edit.revision, rev + 1);
   assert.equal(await m.s.play(), true);
-  assert.equal(m.prod.querySelector('.daw__talk-input').disabled, false, 'the chat is not held busy by the wait');
+  assert.equal(m.prod.querySelector('.daw__talk-input').form.getAttribute('aria-busy'), 'false', 'the chat is not held busy by the wait');
   g.release();
   await wait(30);
 });

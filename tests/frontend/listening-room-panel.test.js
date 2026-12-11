@@ -80,7 +80,7 @@ async function mounted(script) {
     const input = prod.querySelector('.daw__talk-input');
     input.value = text;
     prod.querySelector('.daw__talk').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
-    for (let i = 0; i < 50 && (prod.querySelector('.daw__talk-input').disabled || prod.querySelectorAll('.daw__talk-log li').length % 2); i += 1) {
+    for (let i = 0; i < 50 && ((prod.querySelector('.daw__talk-input').form.getAttribute('aria-busy') === 'true') || prod.querySelectorAll('.daw__talk-log li').length % 2); i += 1) {
       await new Promise((r) => setTimeout(r, 5));
     }
     await new Promise((r) => setTimeout(r, 5));

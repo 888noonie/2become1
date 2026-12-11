@@ -129,7 +129,7 @@ async function mounted({ agent = true, onAgent = () => ({ status: 200, body: { r
   const tell = async (text) => {
     submit(text);
     await wait();
-    for (let i = 0; i < 60 && prod.querySelector('.daw__talk-input').disabled; i += 1) await wait();
+    for (let i = 0; i < 60 && (prod.querySelector('.daw__talk-input').form.getAttribute('aria-busy') === 'true'); i += 1) await wait();
     await wait();
     return [...prod.querySelectorAll('.daw__talk-log li')].filter((li) => li.parentElement.classList.contains('daw__talk-log')).map((li) => li.firstChild?.textContent ?? '');
   };
@@ -230,7 +230,7 @@ test('Take over while the agent is still answering: nothing imported, no idea', 
   submit('find a vocal and put it at bar 17');
   await wait(20);
   assert.equal(agentCalls(calls).length, 1, 'the request is in flight');
-  submit('my turn');
+  btn('Take over').click(); // ABRACADABRA-0: the button, not typing, takes over while busy
   await wait(20);
   release();
   await wait(60);
@@ -332,7 +332,7 @@ const clipIds = (s) => s.state.clips.map((c) => c.id).sort();
 const pastDepth = (s) => s.edit.historyDepth.past;
 
 test('Take over during the import decode: the old import never lands', async () => {
-  const { s, gate, submit, prod } = await mounted({
+  const { btn, s, gate, submit, prod } = await mounted({
     real: true, groups: ['A'],
     onAgent: () => ({ status: 200, body: { reply: 'Bringing it in.', steps: [], actions: [BRING_B] } }),
   });
@@ -343,7 +343,7 @@ test('Take over during the import decode: the old import never lands', async () 
   submit('find a vocal');
   for (let i = 0; i < 40 && gate.hits === 0; i += 1) await wait();
   assert.ok(gate.hits > 0, 'the decode is pending');
-  submit('my turn');
+  btn('Take over').click(); // ABRACADABRA-0: the button, not typing, takes over while busy
   await wait(20);
   release();
   await wait(80);
@@ -462,14 +462,14 @@ test('a lyric propose carries action.resolved into applyIntent, like the convers
 test('while working the card names what it is doing, and Take over clears it', async () => {
   let release;
   const gateP = new Promise((r) => { release = r; });
-  const { prod, submit } = await mounted({
+  const { btn, prod, submit } = await mounted({
     onAgent: async () => { await gateP; return { status: 200, body: { reply: 'Late.', steps: [], actions: [] } }; },
   });
   const status = () => prod.querySelector('.daw__producer-status')?.textContent ?? '';
   submit('find me a song');
   await wait(20);
   assert.match(status(), /Searching the library/);
-  submit('my turn');
+  btn('Take over').click(); // ABRACADABRA-0: the button, not typing, takes over while busy
   await wait(20);
   assert.doesNotMatch(status(), /Searching the library/);
   release();
@@ -638,7 +638,7 @@ test('Take over after pressing Replace stops the new turn too', async () => {
   cardButtons(m.prod)[0].click();
   for (let i = 0; i < 40 && m.gate.hits === 0; i += 1) await wait();
   assert.ok(m.gate.hits > 0, 'the replacement is decoding');
-  m.submit('my turn');
+  m.btn('Take over').click(); // ABRACADABRA-0: the button, not typing, takes over while busy
   await wait(20);
   release();
   await wait(80);
@@ -796,7 +796,7 @@ test('a retired import reports nothing and does not unlock a newer import of the
   m.submit('find a vocal');
   for (let i = 0; i < 40 && m.listGate.hits === 0; i += 1) await wait();
   assert.ok(m.listGate.hits > 0, 'the old listing is pending');
-  m.submit('my turn'); // Take over retires it
+  m.btn('Take over').click(); // Take over (the button) retires it
   await wait(20);
   m.listGate.hold = null;
   let releaseDecode;
@@ -960,7 +960,7 @@ test('B.3 a retired turn does not clear a newer turn’s "Searching" line', asyn
   const status = () => m.prod.querySelector('.daw__producer-status').textContent;
   m.submit('find me a song');
   for (let i = 0; i < 40 && n < 1; i += 1) await wait();
-  m.submit('my turn');
+  m.btn('Take over').click(); // ABRACADABRA-0: the button, not typing, takes over while busy
   await wait(20);
   m.submit('find me another song');
   for (let i = 0; i < 40 && n < 2; i += 1) await wait();
@@ -1312,7 +1312,7 @@ test('R4.4 Take over while an import decodes: the late PCM is neither cached nor
   assert.ok(m.gate.hits);
   const bytes = m.s.decodedBytes;
   const keys = Object.keys(m.s.buffers).length;
-  m.submit('my turn');
+  m.btn('Take over').click(); // ABRACADABRA-0: the button, not typing, takes over while busy
   release();
   await wait(80);
   assert.equal(m.s.groups().B, undefined);
@@ -1364,7 +1364,7 @@ test('R4.4 listening that finishes after Take over does not update the heard car
   assert.ok(m.listen.hits);
   const heard = heardCard(m.prod);
   assert.doesNotMatch(heard.textContent, /chorus 2/);
-  m.submit('my turn');
+  m.btn('Take over').click(); // ABRACADABRA-0: the button, not typing, takes over while busy
   release();
   await wait(80);
   assert.doesNotMatch(heard.textContent, /chorus 2/, 'the retired result was not drawn');

@@ -146,7 +146,7 @@ async function mounted({ render = referenceRender } = {}) {
   const tell = async (text) => {
     input().value = text;
     prod.querySelector('.daw__talk').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
-    for (let i = 0; i < 120 && (input().disabled || prod.querySelectorAll('.daw__talk-log li').length % 2); i += 1) {
+    for (let i = 0; i < 120 && ((input().form.getAttribute('aria-busy') === 'true') || prod.querySelectorAll('.daw__talk-log li').length % 2); i += 1) {
       await new Promise((r) => setTimeout(r, 50));
     }
     return [...prod.querySelectorAll('.daw__talk-log li')].at(-1)?.textContent ?? '';
@@ -257,7 +257,7 @@ test('Take over during the render writes nothing and returns the input at once',
   assert.ok(release, 'the render is in flight');
   btn('Take over').click();
   await new Promise((r) => setTimeout(r, 20));
-  assert.equal(input().disabled, false, 'the input is back while the render is still running');
+  assert.equal((input().form.getAttribute('aria-busy') === 'true'), false, 'the input is back while the render is still running');
   release();
   await new Promise((r) => setTimeout(r, 300));
   assert.equal(JSON.stringify(s.state.clips), before, 'no stale take landed');
@@ -283,7 +283,7 @@ test('a hand edit during the render sets the measurement aside and keeps the han
   assert.equal(aDrums(s).durationBeats, 40);
   const hand = { gain: aDrums(s).clipGainDb, length: aDrums(s).durationBeats };
   release();
-  for (let i = 0; i < 120 && (input().disabled || prod.querySelectorAll('.daw__talk-log li').length % 2); i += 1) await new Promise((r) => setTimeout(r, 50));
+  for (let i = 0; i < 120 && ((input().form.getAttribute('aria-busy') === 'true') || prod.querySelectorAll('.daw__talk-log li').length % 2); i += 1) await new Promise((r) => setTimeout(r, 50));
   const said = [...prod.querySelectorAll('.daw__talk-log li')].at(-1).textContent;
   assert.match(said, /lanes changed while I measured|have not placed/, said);
   assert.equal(aDrums(s).clipGainDb, hand.gain);
@@ -305,7 +305,7 @@ function heldRenders() {
   return { render, queue, releaseAll: () => { while (queue.length) queue.shift()(); } };
 }
 const settleTurns = async (prod, input) => {
-  for (let i = 0; i < 160 && (input().disabled || prod.querySelectorAll('.daw__talk-log li').length % 2); i += 1) await new Promise((r) => setTimeout(r, 50));
+  for (let i = 0; i < 160 && ((input().form.getAttribute('aria-busy') === 'true') || prod.querySelectorAll('.daw__talk-log li').length % 2); i += 1) await new Promise((r) => setTimeout(r, 50));
 };
 
 test('a retired take does not clear the newer take\'s hand-edit protection (Codex round 1)', async () => {
@@ -356,7 +356,7 @@ test('You play during a held load returns the input and aborts the fetch (Codex 
   assert.ok(signal, 'a passage load is in flight');
   btn('You play').click();
   await new Promise((r) => setTimeout(r, 20));
-  assert.equal(input().disabled, false);
+  assert.equal((input().form.getAttribute('aria-busy') === 'true'), false);
   assert.equal(signal.aborted, true);
 });
 
@@ -418,7 +418,7 @@ test('Open during a measurement places and plays nothing from the old arrangemen
   await opening.entered;
   rendering.release();
   try {
-    await waitUntil(() => !input().disabled);
+    await waitUntil(() => !(input().form.getAttribute('aria-busy') === 'true'));
     await new Promise((r) => setTimeout(r, 100));
     assert.equal(plays, 0, 'the old take was not played while Open was pending');
   } finally {
@@ -443,7 +443,7 @@ test('a failed bounce waits for the others before the unmeasured fallback writes
     assert.equal(s.edit.revision, before, 'nothing written while bounces still run');
   } finally {
     rendering.release();
-    await waitUntil(() => !input().disabled);
+    await waitUntil(() => !(input().form.getAttribute('aria-busy') === 'true'));
   }
 });
 
@@ -459,7 +459,7 @@ test('New during a held passage decode leaves nothing in the cache (Codex round 
   await s.newProject();
   const bytes = s.decodedBytes;
   decoding.release();
-  await waitUntil(() => !input().disabled);
+  await waitUntil(() => !(input().form.getAttribute('aria-busy') === 'true'));
   assert.equal(s.state.clips.length, 0);
   assert.equal(s.decodedBytes, bytes, `the retired decode cached ${url}`);
 });
@@ -534,7 +534,7 @@ test('New aborts a pending Producer passage fetch (Codex round 3)', async () => 
     assert.ok(signal.aborted, 'the retired passage request was aborted');
   } finally {
     fetching.release();
-    await waitUntil(() => !input().disabled);
+    await waitUntil(() => !(input().form.getAttribute('aria-busy') === 'true'));
   }
 });
 

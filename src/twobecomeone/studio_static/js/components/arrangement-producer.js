@@ -1020,10 +1020,10 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     input.value = 'Take the decks';
     talk.dispatchEvent(new container.ownerDocument.defaultView.Event('submit', { bubbles: true, cancelable: true }));
   });
-  const speak = (phrase) => {
-    input.value = phrase;
-    talk.dispatchEvent(new container.ownerDocument.defaultView.Event('submit', { bubbles: true, cancelable: true }));
-  };
+  // A direction button is the musician's own press, not typing: it goes straight
+  // to the Producer, so Take over and Take back still act while a turn runs (the
+  // chat holds only TYPED non-urgent text while busy). The draft in the box stays.
+  const speak = (phrase) => submitText(phrase);
   takeBack.addEventListener('click', () => speak('Take back'));
   tryAnother.addEventListener('click', () => speak('Try another arrangement'));
   moreEnergy.addEventListener('click', () => speak('More energy'));
