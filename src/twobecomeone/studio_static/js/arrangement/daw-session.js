@@ -764,6 +764,14 @@ export class DawSession {
     // the project: an edit to a claimed bank while Play waited retires it.
     const mine = () => (!token || this.owns(token)) && (typeof alive !== 'function' || alive() !== false);
     if (!mine()) return false;
+    // Review 2026-12-11: while an Open or New is loading, the open project is
+    // about to be replaced. Playing it then would sound the old arrangement
+    // (or keep its engine running after the switch), so every Play, the
+    // musician's included, is refused until the switch has finished.
+    if (this.pendingTransitions > 0) {
+      this.say('notice', 'OPENING', 'another arrangement is opening; press Play when it has loaded');
+      return false;
+    }
     if (!this.edit.state.clips.length) {
       this.say('notice', 'NOTHING_TO_PLAY', 'bring stems onto the lanes first');
       return false;
@@ -783,7 +791,9 @@ export class DawSession {
     // starts. A caller may reserve a token beforehand so it can later stop ONLY
     // its own transport; otherwise a fresh operation id is minted here.
     const op = transport ?? ++this._transportOp;
-    const live = () => this._playTicket === authority && mine();
+    const transitions = this.transitions;
+    const live = () => this._playTicket === authority && this.transitions === transitions
+      && this.pendingTransitions === 0 && mine();
     try {
       const engine = await this.#ensureEngine();
       if (!engine || !live()) return false;

@@ -154,3 +154,44 @@ test('a new offer or clear stops playback and forgets the verdict', async () => 
   assert.equal(c.el.hidden, true);
   assert.equal(c.offered, null);
 });
+
+// Review 2026-12-11 (Hermes): Stop during a slow AudioContext.resume() used to
+// find no audio, return, and let the late resume start both takes anyway.
+test('Stop while the comparison is still starting starts nothing later', async () => {
+  let release;
+  class SlowContext extends FakeContext {
+    constructor() { super(); this.state = 'suspended'; }
+    resume() { return new Promise((r) => { release = () => { this.state = 'running'; r(); }; }); }
+  }
+  const { c, ctxs, byText } = strip({ createContext: () => { const x = new SlowContext(); ctxs.push(x); return x; } });
+  c.offer(pair());
+  byText(/Play the handoff/).click();
+  await flush();
+  assert.equal(ctxs.length, 1);
+  assert.ok(byText(/^Stop$/), 'the button offers Stop while the takes are starting');
+  byText(/^Stop$/).click();
+  assert.ok(byText(/Play the handoff/), 'after Stop the button offers Play again');
+  release();
+  await flush();
+  assert.equal(c.playing, false, 'the late resume must not start playback');
+  assert.equal(ctxs[0].sources.length, 0, 'no source was created');
+  assert.equal(ctxs[0].closed, true, 'the abandoned context is closed');
+});
+
+test('clear while the comparison is still starting starts nothing later', async () => {
+  let release;
+  class SlowContext extends FakeContext {
+    constructor() { super(); this.state = 'suspended'; }
+    resume() { return new Promise((r) => { release = () => { this.state = 'running'; r(); }; }); }
+  }
+  const { c, ctxs, byText } = strip({ createContext: () => { const x = new SlowContext(); ctxs.push(x); return x; } });
+  c.offer(pair());
+  byText(/Play the handoff/).click();
+  await flush();
+  c.offer(pair({ requestId: 8 })); // a newer take arrives while the first is starting
+  release();
+  await flush();
+  assert.equal(c.playing, false);
+  assert.equal(ctxs[0].sources.length, 0);
+  assert.equal(ctxs[0].closed, true);
+});

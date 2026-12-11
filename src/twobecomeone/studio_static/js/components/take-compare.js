@@ -71,6 +71,8 @@ export function mountTakeCompare({ createContext, beforePlay = () => {}, onAnnou
   let blind = false;
   let slot = 0;             // which display slot is heard
   let audio = null;         // { ctx, gains, sources, startedAt }
+  let starting = null;      // the context whose resume() is still pending
+  let startTicket = 0;      // bumped by every stop: a retired start plays nothing
   let verdict = null;
   let raf = null;
 
@@ -115,8 +117,8 @@ export function mountTakeCompare({ createContext, beforePlay = () => {}, onAnnou
       button.setAttribute('aria-checked', i === slot ? 'true' : 'false');
       button.title = `Hear ${hidden ? nameOf(i) : t.label} (key ${i + 1})`;
     });
-    play.textContent = audio ? 'Stop' : 'Play the handoff';
-    play.setAttribute('aria-pressed', audio ? 'true' : 'false');
+    play.textContent = audio || starting ? 'Stop' : 'Play the handoff';
+    play.setAttribute('aria-pressed', audio || starting ? 'true' : 'false');
     blindBox.checked = blind;
     blindBox.disabled = Boolean(verdict);
     prefer.disabled = Boolean(verdict);
@@ -148,12 +150,29 @@ export function mountTakeCompare({ createContext, beforePlay = () => {}, onAnnou
     return buf;
   }
 
+  // Closing twice (Stop, then the retired start) must not reject unhandled.
+  function closeQuietly(ctx) {
+    try { ctx.close?.()?.catch?.(() => {}); } catch { /* already closed */ }
+  }
+
   async function start() {
-    if (!pair || audio) return;
+    if (!pair || audio || starting) return;
     beforePlay();
     const ctx = createContext();
-    if (ctx.state !== 'running') await ctx.resume?.();
-    if (!pair) { void ctx.close?.(); return; }
+    // A Stop, clear or new offer while resume() is pending retires this start
+    // (review 2026-12-11): the late resume must not start the takes anyway.
+    const ticket = ++startTicket;
+    starting = ctx;
+    render();
+    try {
+      if (ctx.state !== 'running') await ctx.resume?.();
+    } catch (err) {
+      if (ticket === startTicket) starting = null;
+      closeQuietly(ctx);
+      throw err;
+    }
+    if (ticket !== startTicket || !pair) { closeQuietly(ctx); return; }
+    starting = null;
     const at = ctx.currentTime + 0.05;
     const gains = [];
     const sources = [];
@@ -178,6 +197,8 @@ export function mountTakeCompare({ createContext, beforePlay = () => {}, onAnnou
   }
 
   function stop() {
+    startTicket += 1;
+    if (starting) { closeQuietly(starting); starting = null; render(); }
     if (!audio) return;
     const { ctx, sources } = audio;
     audio = null;
@@ -233,7 +254,7 @@ export function mountTakeCompare({ createContext, beforePlay = () => {}, onAnnou
     onAnnounce(result.textContent);
   }
 
-  play.addEventListener('click', () => { if (audio) stop(); else void start(); });
+  play.addEventListener('click', () => { if (audio || starting) stop(); else void start(); });
   slots.forEach((button, i) => button.addEventListener('click', () => choose(i)));
   blindBox.addEventListener('change', () => {
     if (verdict) return;
