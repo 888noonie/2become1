@@ -1,0 +1,403 @@
+# ABRACADABRA-0 — implementation contract
+
+Status:
+- 2026-12-10: draft.
+- 2026-12-11: revised after Hermes's review (atomicity, lane snapshot, passage
+  ownership, rounding, Undo scope).
+- 2026-12-11: the PM's product decisions are settled (see "PM decisions" at the
+  end).
+
+The Golden Ear is accepted and merged to local `main` (`0caf7d5`), and this branch
+starts from it. Nothing here is built yet.
+
+**Principles (PM, binding).**
+- The Producer waits for information. It never silently queues intent and never
+  silently replaces the musician's work.
+- These choices settle product questions only. They do not waive the atomicity,
+  source-identity or timing acceptance checks below.
+
+## The one sentence
+
+Typed, not spoken: *"Put the second-chorus vocals of X over the drums from Y and the
+bass from Z, and make them fit."* Three recordings already in the Library, each with a
+complete stem set, become **one proposal** — Hear it / Hear mine / Keep / Reject /
+Undo — that is **one undo step**, while Stop works at any moment without the model.
+
+## Out of scope (binding)
+
+No new audio engine, transport, AudioContext, orchestration framework, database
+table or ProjectState schema change (`schemaVersion` stays 1, `TRACK_COUNT` stays 8).
+No separation, no download, no speech dependency, no Selector Phase 2, no precise
+Demucs work, no Performance Desk / DJ work, no preparation card (a missing stem is a
+refusal that says so). Owner's Library, port 8765 and `~/.local/share/2become1` are
+untouched: workers use scratch `--data-dir` and a second loopback port.
+
+---
+
+## 1. Source handles (independent of A/B)
+
+Today the model names a recording only as `song: "A" | "B"`
+(`producer_agent.py:543`; `id_by_group` at `:1234`).
+
+- A **source handle** is `S1`, `S2`, … — opaque to the model. It never carries a
+  track id, stem-set id, path, hash or URL.
+- The browser owns the table for the conversation: `conv.sources`, a list of
+  `source-handle/v1` records, sent with every turn and rebuilt when the chat history
+  resets.
+
+```json
+{ "handle": "S2", "trackId": "…", "stemSetId": "…", "title": "…",
+  "bpm": 122.0, "bpmSource": "measured|entered", "key": "A minor|null",
+  "roles": { "vocals": true, "drums": true, "bass": true, "other": false },
+  "method": "demucs|imported", "bank": "A|B|null" }
+```
+
+- The server re-resolves every handle against the Library on every turn. If the
+  stem set behind a handle changed, the handle is `SOURCE_STALE`, never silently
+  re-pointed.
+- `A` and `B` remain accepted as aliases for whatever is banked (backward compatible
+  with every existing intent). Session text lists S-handles with title, bpm (and
+  whether measured), key, available roles.
+- The JSON-schema `format` enums for `source` are the session's real handles,
+  exactly as section/clip/lane ids are enumerated today.
+- ProjectState is unchanged: a placed clip's `asset.source` keeps the real
+  `{trackId, stemSetId, role, title}` (Record Sleeves contract). Handles never enter
+  ProjectState, saved arrangements or history.
+
+## 2. Revision-aware passage identity
+
+Today server section ids are name slugs (`A:chorus-2`, `producer_agent.py:1228-1234`)
+and analysis section ids are positional (`s1…`, `listening.py:545`). Neither survives
+re-analysis or a correction safely.
+
+A **stem passport** (`stem-passport/v1`) is what `stem_passages` returns and what
+`place_passages` must quote back:
+
+```json
+{ "passport": "P3", "source": "S2", "role": "vocals",
+  "section": { "id": "s7", "name": "Chorus 2", "basis": "estimate|corrected",
+               "confidence": 0.74 },
+  "startSec": 81.412, "endSec": 103.981, "bars": 8,
+  "fingerprint": "pf_<12 hex>" }
+```
+
+- `fingerprint = sha256(stemSetId, role, analysisKey, correctionsRev, startSec, endSec)`,
+  where `analysisKey` is the existing cache key (`listening.py:729-733`:
+  content-sha prefix + params hash incl. `ANALYSIS_VERSION`, bpm, downbeat, whisper)
+  and `correctionsRev` hashes the owner's section corrections for that recording.
+- `place_passages` recomputes the fingerprint; any difference is
+  `PASSAGE_STALE` and the whole composition is refused.
+- **Ownership is proved, not implied by the hash.** Before a passport is issued,
+  the analysis document's own `stemSetId` and `contentSha256` (written by
+  `listening.for_track`, `listening.py:803-806`) must equal the stem set's id and
+  the track's content sha. Otherwise `ANALYSIS_MISMATCH`, and no passport.
+  Hashing them together into the fingerprint only detects later change.
+- Passports (`P1…`) are turn-scoped handles in the server's reply. The browser
+  receives the resolved numbers, not the model's restatement of them.
+- The model never sees fingerprints.
+
+**Three accuracies, reported separately and never conflated:**
+
+| Accuracy | What | Claim |
+|---|---|---|
+| Extraction | section start → integer sample index of the stem file at its own rate: `startFrame = round(startSec × sampleRate)` (one bar early, nonzero in-point; listening-room rule) | exact **relative to `startFrame`**: the first heard sample is `startFrame / sampleRate` to 1e-9 s. Against the analysis seconds the error is the rounding, at most 0.5 / sampleRate, and is reported, not hidden |
+| Placement | bar → timeline seconds through `time-math.js` only; the engine starts on an output frame | the beat-to-seconds value is exact to 1e-9 s; the output-frame rounding (≤ 0.5 / 48 kHz) is reported the same way |
+| Processed PCM | after Fit-to-tempo / Signalsmith stretch | measured with First Hearing (§8), reported with tolerance, never called exact |
+
+## 3. Stem-aware discovery
+
+- **`search_library` (extended, read).** Each row gains the already path-free
+  `match.stems` (`stem_set_id`, role, `display_name`, `available`), a `roles` map and
+  its S-handle. Stem matches never add to `total` (Record Sleeves rule).
+  Center/sides is never listed as vocals/stems.
+- **`stem_passages` (new, read).**
+  - Args: `source`, `role`, and one of `section` (enum id), `label` ("chorus 2"), or
+    `lyric`.
+  - Returns passports, or a typed refusal: `ROLE_UNAVAILABLE`, `NOT_SEPARATED`,
+    `ANALYSIS_MISSING`, `LYRIC_UNCERTAIN` (score < 0.8, asked about, not placed).
+  - Calls `listening.for_track(compute=False)`, `apply_corrections`, `find_lyric` and
+    `stem_set_info`.
+  - **It never computes an analysis inside the model turn**, so a long analysis
+    never holds the conversation request open.
+
+### Waiting for an analysis (PM decision 4)
+
+The musician never has to load a recording just to ask for one of its passages.
+
+1. When a part names a recording with no analysis, `stem_passages` answers
+   `ANALYSIS_MISSING`. The turn ends with the action
+   `{type: "await_analysis", source, title}` and places nothing.
+2. The browser shows **"Analyzing [title]"** with a visible **Cancel**. It shows
+   no invented progress bar and no ETA.
+3. The browser starts the analysis with the existing
+   `POST /api/tracks/{id}/listening`. It runs in the server's thread pool, so the
+   Studio stays usable: editing, playback, the desk and search all still work.
+4. When the analysis succeeds and the request is still current, the browser
+   resumes **the same request**. It re-sends the musician's own words, visibly, as
+   the continuation of that request, under its original Send-time authority (§5).
+   This is waiting for information, not a new or queued intent. Any change to a
+   target lane in the meantime places nothing (`AUTHORITY_LOST`).
+5. Nothing is placed, and the reply says which case applied, when:
+   - Cancel is pressed. The request is retired at once and its fetch aborted. The
+     server may still finish the analysis and cache it, and the reply says so
+     honestly.
+   - The analysis fails (`ANALYSIS_FAILED`).
+   - The wait passes `ANALYSIS_WAIT_SEC` (`ANALYSIS_TIMEOUT`). The value is set
+     from measured analysis times on the fixture recordings, with margin, and
+     recorded here before the build ends.
+   - The analysis comes back after the request went stale, through Stop
+     everything, a newer request, Open or New (`AUTHORITY_LOST`).
+6. Only one analysis wait is active per request. A second missing recording in the
+   same request is analysed in turn, with its own "Analyzing [title]" line.
+
+## 4. Three independently sourced passages in one composition
+
+**`place_passages` (new action, tier `idea`).**
+
+```json
+{ "parts": [ { "passport": "P3", "lane": "lane-1", "bar": 9,
+               "speed": "fit|natural", "gainDb": 0, "fadeIn": 0.05, "fadeOut": 0.2 } ],
+  "why": "…" }
+```
+
+- Size and validation:
+  - 1–3 parts per Producer idea (PM decision 1). This caps one idea only, not what
+    the musician can arrange. A fourth part is `TOO_MANY_PARTS`.
+  - The server validates every part.
+  - **One invalid part refuses the whole composition**, and the reply names the part.
+  - No partial list reaches the browser.
+  - The returned action is `{type: "compose", parts: [resolved passports + lane + bar + speed]}`.
+- Lane rules:
+  - The lane must be one of the session's real lane ids.
+  - A part's role must match the lane's role name, otherwise `LANE_ROLE_MISMATCH`.
+    Bank A or B lanes are both allowed. Two parts may not share a lane in one
+    composition.
+- Browser side:
+  - `buildIdea` / `passageSource` take a source record instead of `groups[song]`, and
+    `conv.analyses` is keyed by `trackId` as well as by group.
+  - Placement is `loadStemToTrack` with `newClipId`, `sourceOffsetSec`,
+    `durationBeats` and `reuseAsset`, unchanged.
+  - Kept clips are protected with `clearOfKept`, and a hand clip is never moved,
+    trimmed or deleted. A blocked part comes in after the musician's clip or the
+    composition asks.
+  - Bank meaning: `groups()` reports a bank that holds more than one recording as
+    `{mixed: true, sources: [...]}`.
+  - **Replacing a mixed bank asks first (PM decision 2):**
+    - The confirm card lists exactly which clips would be displaced and which
+      recording each comes from.
+    - **"Keep current bank" is the default** (focused, and what Escape does).
+      "Replace" is the second button.
+    - The card holds a claim on that bank. If the bank changes while the card is
+      open, the confirmation expires (`CONFIRM_EXPIRED`) and nothing is replaced.
+    - Confirmation is not permission to remove hand-owned clips:
+      - If Replace would remove a clip the musician placed or edited (a hand bed,
+        a kept idea, or any non-Producer clip), the Producer action is refused
+        (`REPLACE_HAND_OWNED`).
+      - The reply tells the musician to edit the bank directly.
+      - The card is not offered at all in that case.
+
+## 5. Lane and tempo ownership
+
+- **Send-time snapshot of every lane.** The model chooses lanes only after it
+  answers, so the claim cannot name them at Send. At Send the browser records
+  `laneRevision[0..7]` for **all eight lanes** (`session.claim({ lanes: 'all' })`).
+  When the composition arrives, `owns(token, { onlyLanes: [targets] })` checks just
+  the lanes it writes: a musician edit on any target lane between Send and the
+  answer places nothing (`AUTHORITY_LOST`), while edits on other lanes are free.
+  - A `laneRevision[i]` is bumped where `bankRevision` is bumped today (`:218`), per
+    lane touched.
+  - Bank claims stay exactly as they are, a superset.
+- **Tempo claim.** Any composition with a `fit` part claims tempo (`claim(…, {tempo:true})`,
+  existing). A `tempoRevision` move between Send and Keep refuses the composition.
+- **Compose authority (new code only).** One value captured at Send and re-checked
+  after every await and immediately before stage commit, propose and the Hear-it
+  batch:
+
+  ```js
+  { turn, epoch, transitions, engine, laneToken, tempoToken, signal }
+  ```
+
+  It is built from the existing primitives: First Hearing's `captureAuthority` /
+  `projectMoved` / `pendingTransitions`, and the Selector's `claim` / `owns`. It does
+  **not** replace or refactor the old paths (PM decision: keep both guards). If the
+  Codex review shows a real defect in their cooperation, this object is where the
+  fix lands for the new path.
+
+## 6. Atomic preparation, proposal and Undo
+
+The order is the current Producer's: **dry run before commit**. `commitStaged`
+publishes buffers into `session.buffers` and charges the decode budget, so it must
+never run for a composition that may still be refused.
+
+1. Stage every part's section decode with
+   `loadSource(url, { stage, signal, alive: authority.live })`.
+   - The section URL is `/api/stems/{set}/audio?name={role}&start=…&duration=30|60|90`.
+   - The budget is checked on the sum, against what is already committed: 40 MiB
+     per stem and 320 MiB in all, as today.
+2. Any decode failure, abort or authority loss drops the stage. Nothing is
+   published or charged, and the reply names the failing part.
+3. `EditEngine.propose` dry-runs the whole composition, reading lengths from the
+   staged records. A refusal drops the stage and the composition whole.
+4. Hear it re-checks the authority, then runs `commitStaged(stage, token)` and the
+   **one batch** in the same synchronous tick. Reject, a newer turn or Stop
+   everything before Hear it drops the stage uncharged.
+5. Undo scope:
+   - Undo of the idea writes back the old values of **the fields the idea
+     wrote** and removes the clips it added. It never touches a field or clip the
+     musician changed afterwards (existing Maestro/Selector rule).
+   - Byte-for-byte equality of the whole ProjectState is asserted only when no
+     edit came in between (A4). With a later musician edit, the test asserts that
+     edit survives and the idea's own fields are restored.
+   - No asset or buffer is removed by Undo. Reject and Hear mine return the
+     captured mix.
+6. A field the musician moves after the idea arrives is theirs (existing rule).
+
+## 7. Urgent Stop, independent of the model
+
+Today the chat input is disabled while busy (`producer-chat.js:229-230`). The Stop
+button there only stops waiting.
+
+| Command | Typed words (whole utterance) | Effect | Model involved |
+|---|---|---|---|
+| Stop playback | `stop`, `stop playing` | `session.stop()` only; the idea and the turn continue | never |
+| Cancel preparation | `cancel`, `never mind` | abort the model fetch, the stage signal and source loads; transport untouched | never |
+| Stop everything | `stop everything` | both; the turn is retired | never |
+
+- **While busy (PM decision 3):**
+  - The text box stays editable, and only these phrases act.
+  - Anything else is **not sent and not queued**. The text stays in the box, and the
+    chat says so locally: "Not sent: I'm still working on your last request. Say
+    stop, cancel or stop everything, or send this when I've finished."
+  - No instruction is held to run later against an arrangement that may have
+    changed by then.
+- *Cancel* also retires an analysis wait (§3).
+- They are routed **before** the busy check. A separate always-enabled ■ Stop control
+  sits in the chat strip and maps to *Stop playback*.
+- Acceptance: with a model fetch that never resolves, each command takes effect
+  within one event-loop tick.
+- A running Demucs job cannot be interrupted, and the reply says so (no
+  separation is started in this mission anyway).
+
+## 8. Reuse of First Hearing's acoustic capabilities
+
+- After propose, render the **scratch** project around each entrance through the
+  export path: `session.renderExcerpt` (`daw-session.js:1110`), then
+  `measureExcerpt` / `describeMeasures` (`audition.js:130`, `:412`).
+- The card reports measured facts: silence, clipping, entrance onset and
+  vocal-over-vocal overlap. It says *"That is measurement, not listening."*
+- A failed measure never blocks Hear it. It is reported.
+- Fit ratios are stated as measured or entered and *"not beat matched"*.
+- No alternative take is generated in Abracadabra-0, so there is no Compare-by-ear
+  pair. That remains a follow-up.
+
+---
+
+## Shared server/browser contract (defined before workers start)
+
+- **One fixture file**, `tests/fixtures/abracadabra-0/contract.json`.
+  - It holds handle tables, passports, one valid `compose` action and one example of
+    each refusal code.
+  - pytest loads it to assert the server emits exactly these shapes.
+  - `node --test` loads it to assert the browser accepts exactly these shapes and
+    rejects unknown fields whole.
+- **Refusal codes:** `SOURCE_STALE`, `SOURCE_UNKNOWN`, `ROLE_UNAVAILABLE`,
+  `NOT_SEPARATED`, `ANALYSIS_MISSING`, `ANALYSIS_MISMATCH`, `LYRIC_UNCERTAIN`, `PASSAGE_STALE`,
+  `LANE_ROLE_MISMATCH`, `LANE_DUPLICATE`, `TOO_MANY_PARTS`, `BUDGET_EXCEEDED`,
+  `AUTHORITY_LOST`, `ANALYSIS_FAILED`, `ANALYSIS_TIMEOUT`, `CONFIRM_EXPIRED`,
+  `REPLACE_HAND_OWNED`.
+- **Action types:** `compose`, `await_analysis`.
+- **Privacy:**
+  - Tool results carry no paths, hashes, fingerprints or URLs to the model.
+  - No audio goes to any model.
+  - Heard words never go to a cloud model.
+  - `mistral-large-3:675b-cloud` stays denied.
+
+## Acceptance (mechanical)
+
+- **A1.** Three distinct `(trackId, stemSetId)` appear in the `asset.source` of exactly
+  three new clips, on role-matching lanes. Each `bufferReference` is exactly
+  `/api/stems/{set}/audio?name={role}&start=…&duration=…`.
+- **A2.** First heard sample of the vocal is `startFrame / sampleRate` to 1e-9 s, at
+  the stem's own rate; its rounding against the passport start is ≤ 0.5 / sampleRate
+  and is reported.
+- **A3.** A correction made after resolve gives `PASSAGE_STALE`. The corrected
+  section wins on a fresh resolve.
+- **A4.** Exactly one batch. With no intervening edit, Undo is byte-equal. With a
+  musician edit after Keep, Undo keeps that edit. No asset is removed.
+- **A4b.** A composition refused at dry run leaves `session.buffers` and
+  `decodedBytes` unchanged.
+- **A5.** No separation job is created. A recording without the role gets
+  `ROLE_UNAVAILABLE` / `NOT_SEPARATED`, and nothing is placed.
+- **A6.** A `fit` uses only `beat_sync` / `clip_fit_tempo` fields, and the reply states
+  the ratio, measured or entered, and "not beat matched".
+- **A7.** A hand edit on a claimed lane between Send and answer places nothing, with
+  zero commands.
+- **A8.** A hand or kept clip on a target lane is never moved, trimmed or deleted.
+- **A9.** The three urgent commands work within one tick against a never-resolving
+  model fetch.
+- **A10.** Measurement facts appear on the card. A measure failure does not block
+  Hear it.
+- **A11.** A mixed-bank Replace:
+  - The card lists every displaced clip with its recording, and "Keep current bank"
+    is the default.
+  - A bank edit while the card is open gives `CONFIRM_EXPIRED` and nothing changes.
+  - A Replace that would remove a hand-owned clip is refused (`REPLACE_HAND_OWNED`)
+    with no card.
+- **A12.** While busy:
+  - A non-urgent message is not sent: no fetch is made and the text stays in the box.
+  - The local "Not sent" line appears.
+  - After the turn ends, nothing from it runs.
+- **A13.** A request naming a recording with no analysis:
+  - It shows "Analyzing [title]" and Cancel, and no ETA or percentage.
+  - The Studio's Play and edits still work meanwhile.
+  - Cancel, failure, `ANALYSIS_WAIT_SEC` and a stale return each place nothing,
+    and each reply names its case.
+  - A success resumes the same request under its Send-time authority.
+
+## Negative controls (each must go red on `0caf7d5` or on a named mutation)
+
+- **N1.** The three-recording request refuses on `0caf7d5` (letter-only `buildIdea`).
+- **N2.** Remove the lane-claim check: A7's test overwrites the musician's clip.
+- **N3.** Analysis whose `stemSetId` or `contentSha256` differs from the stem set /
+  track: `ANALYSIS_MISMATCH`, no passport.
+- **N8.** Move `commitStaged` before the dry run: A4b goes red.
+- **N4.** Rename a section after resolve: the name slug no longer resolves, and the
+  passport id does.
+- **N5.** Corrupt `paths_json` for a role: it is not listed and placing it is refused.
+- **N6.** Drop `reuseAsset`: the decode-budget test double-charges.
+- **N7.** Restore `input.disabled = busy`: A9 goes red.
+- **N9.** Make the busy input queue its text and send it after the turn: A12 goes red.
+- **N10.** Skip the Send-time authority check on resume after analysis: A13's
+  stale case places a clip and goes red.
+- **N11.** Let Replace remove hand-owned clips after confirmation: A11 goes red.
+
+PCM measurement is a gate. It does **not** replace the PM's real-song listening.
+
+## Worker split
+
+| Worker | Owns | Never touches |
+|---|---|---|
+| DSF4 (server) | `producer_agent.py` (`search_library` extension, `stem_passages`, `place_passages`, session text, enums), `listening.py` correctionsRev helper, pytest + contract fixture | anything under `studio_static` |
+| Sonnet (browser) | `producer-intent.js`, `arrangement-producer.js` compose path, `daw-session.js` lane claims, `producer-chat.js` urgent router, node tests | Python |
+| Opus | this contract, the fixture, merge, review, live demo on a scratch port, negative controls | — |
+| Codex | one audit + at most one re-check | — |
+
+## PM decisions (settled 2026-12-11)
+
+1. **Three parts per Producer idea.** A vocal from one recording, drums from a
+   second and bass from a third. This caps one idea, not the musician's
+   arrangement. Make three effortless before adding a fourth.
+2. **Ask before replacing a mixed bank.**
+   - The card lists the displaced clips and their recordings.
+   - "Keep current bank" is the default.
+   - The card expires if the bank changes.
+   - Replace never removes hand-owned clips: the Producer refuses, and the musician
+     edits directly.
+3. **Only urgent commands while busy; the text box stays editable.**
+   - An early instruction is not sent and stays in the box, and the chat says so.
+   - "Stop", "cancel" and "stop everything" act at once, without the model.
+4. **Wait for analysis, shown as "Analyzing [track]", with a visible Cancel.**
+   - No load is needed first, and the Studio stays usable.
+   - Cancel retires the request at once.
+   - Nothing is placed on failure, timeout or a stale return.
+   - No invented progress or ETA.
