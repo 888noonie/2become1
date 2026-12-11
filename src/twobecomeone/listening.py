@@ -831,6 +831,35 @@ def effective_key_name(track: dict) -> str | None:
     return text or None
 
 
+NO_CORRECTIONS = "none"
+
+
+def corrections_rev(service, track_id: str) -> str:
+    """A stable hash of the owner's saved section corrections for a recording.
+
+    The revision answers one question for the passage passports: have the
+    musician's own section boundaries changed since this recording was read?
+    It hashes only the saved correction list, so a re-read of the same
+    corrections always gives the same value, and a recording with no
+    corrections gives the fixed ``NO_CORRECTIONS``. Nothing here computes or
+    touches an analysis; a corrupt or unreadable corrections file is treated
+    as "no corrections" rather than crashing a Producer turn.
+    """
+    store = ListeningStore(Path(service.data_dir) / "listening")
+    try:
+        sha = service._track_content_hash(track_id)
+        sections = store.corrections(sha)
+    except Exception:  # noqa: BLE001 - a bad corrections read is not a turn failure
+        return NO_CORRECTIONS
+    if not sections:
+        return NO_CORRECTIONS
+    try:
+        payload = json.dumps(sections, sort_keys=True, separators=(",", ":"))
+    except (TypeError, ValueError):
+        payload = repr(sections)
+    return "c_" + hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
 def save_corrections(service, track_id: str, sections: list[dict] | None, env: dict | None = None) -> dict:
     analysis = for_track(service, track_id, compute=True, env=env)
     base = {**analysis, "sections": analysis.get("estimatedSections", analysis["sections"])}

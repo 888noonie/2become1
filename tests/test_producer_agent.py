@@ -251,14 +251,14 @@ def test_search_then_bring_in_then_propose_then_reply(library):
 
     first = daemon.requests[0]
     names = [item["function"]["name"] for item in first["tools"]]
-    assert names[:6] == [
+    assert names[:8] == [
         "search_library", "match_tracks", "compatibility", "track_sections",
-        "bring_in", "propose",
+        "bring_in", "propose", "stem_passages", "place_passages",
     ]
     # Every control is the descriptor's, once, after the Selector's own tools.
     descriptor = [action["name"] for action in
                   producer_agent._actions_document()["actions"]]
-    assert names[6:] == descriptor
+    assert names[8:] == descriptor
     assert len(set(names)) == len(names)
     assert first["model"] == producer_brain.DEFAULT_MODEL
     assert first["options"]["temperature"] == 0
@@ -514,7 +514,7 @@ def test_the_tool_schemas_are_the_documented_ones():
     by_name = {item["function"]["name"]: item["function"] for item in producer_agent.tool_schemas()}
     assert list(by_name) == [
         "search_library", "match_tracks", "compatibility", "track_sections",
-        "bring_in", "propose", *descriptor,
+        "bring_in", "propose", "stem_passages", "place_passages", *descriptor,
     ]
     # Every descriptor action appears once; there is no old hand-written play/stop.
     assert len(descriptor) == len(set(descriptor))

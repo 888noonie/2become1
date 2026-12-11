@@ -16,16 +16,30 @@ OpenAI-style ``tools``):
 Read tools reuse the committed service layer directly, never HTTP:
 
     search_library   studio.list_tracks_page (BPM, tempo family, key, role,
-                     stems and genre filters) plus the validated quad check
+                     stems and genre filters) plus the validated quad check;
+                     each row also names its source handle and role map
     match_tracks     studio.match_tracks (the ranking behind GET /api/match)
     compatibility    studio.track_compatibility (behind
                      GET /api/tracks/{id}/compat/{other})
     track_sections   listening.for_track(compute=True)
+    stem_passages    listening.for_track(compute=False) + apply_corrections +
+                     find_lyric + stem_set_info; it never computes an analysis
+                     and returns turn-scoped passage passports (P1 ...)
 
 Action tools are validated here and returned to the caller as ``actions``. An
 invalid action (unknown id, no separated stems, a section that is not in the
-session after the songs in this request) is a tool error the model reads and
-corrects; it is never applied.
+session after the songs in this request, a stale passport) is a tool error the
+model reads and corrects; it is never applied.
+
+ABRACADABRA-0 (``docs/abracadabra-0-contract.md``) adds source handles and one
+three-part composition. The browser sends its handle table as
+``project.sources``; each record is re-resolved against the Library every turn
+(a changed stem set is ``SOURCE_STALE``, never re-pointed), and the reply's
+top-level ``sources`` is the table after the turn. ``place_passages`` quotes
+only passports this request issued, recomputes each fingerprint from a fresh
+read of the analysis and the owner's corrections, and refuses the whole
+composition if one part is invalid. Nothing here starts an analysis or a
+separation.
 
 Honesty: the model never hears audio. Tool results carry measured numbers only
 (no paths, hashes, provenance or URLs), a cloud model gets no heard words, and
@@ -77,6 +91,7 @@ skipped and was retried after a successful ``propose`` leaves no stale note.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
@@ -92,6 +107,17 @@ from .common import UserError
 
 QUAD = ("vocals", "drums", "bass", "other")
 GROUPS = ("A", "B")
+# The eight lane POSITIONS and the role each one holds. This is the same
+# mapping the browser and the fixture use, and the only place a passage may
+# land: a vocals passage on a drums lane is refused, not renamed.
+LANE_ROLE_BY_ID = {
+    "A1": "vocals", "A2": "drums", "A3": "bass", "A4": "other",
+    "B1": "vocals", "B2": "drums", "B3": "bass", "B4": "other",
+}
+# One Producer idea carries at most three independently sourced passages.
+MAX_PARTS = 3
+# A passport quote keeps the analysis document's own four decimals.
+_PASSPORT_PLACES = 4
 # A bank is four lane POSITIONS, not four display names: the browser's
 # importGroup (daw-session.js) deletes every clip on lanes base..base+3 and
 # renames them "<group> <Role>". A saved lane may be called anything.
@@ -100,7 +126,7 @@ LANE_ROLES = ("Vocals", "Drums", "Bass", "Other")
 # Tools the browser carries out. Only these appear in the ``refused`` list.
 # The descriptor's controls are action tools too; their names are read from
 # actions.json, so nothing here duplicates that list.
-BASE_ACTION_TOOLS = ("bring_in", "propose")
+BASE_ACTION_TOOLS = ("bring_in", "propose", "place_passages")
 STEM_METHODS = ("demucs", "imported")
 SECONDS_CHOICES = (30, 60, 90)
 DEFAULT_SECONDS = 60
@@ -158,12 +184,17 @@ class _ToolError(Exception):
     """A tool refused its arguments; the message goes back to the model.
 
     ``summary`` replaces the generic "<tool> refused: ..." step line when the
-    refusal needs its own words (Play skipped after a refused idea).
+    refusal needs its own words (Play skipped after a refused idea). ``code``
+    is one of the shared refusal codes (``docs/abracadabra-0-contract.md``)
+    and is reported beside ``error`` in the response; a refusal with no code
+    keeps the old two-key shape.
     """
 
-    def __init__(self, message: str, *, summary: str | None = None) -> None:
+    def __init__(self, message: str, *, summary: str | None = None,
+                 code: str | None = None) -> None:
         super().__init__(message)
         self.summary = summary
+        self.code = code
 
 
 # ------------------------------------------------------------------ helpers
@@ -222,6 +253,35 @@ def _limit(value: Any, default: int = MAX_RESULTS) -> int:
 def _slug(name: Any) -> str:
     """The section token ``describe`` would give the model, without the group."""
     return re.sub(r"[^a-z0-9]+", "-", str(name or "").lower()).strip("-")
+
+
+def _label_key(name: Any) -> str:
+    """A section name as the musician would say it ("Chorus 2" -> "chorus 2")."""
+    return re.sub(r"\s+", " ", str(name or "")).strip().lower()
+
+
+def _passage_fingerprint(stem_set_id: str, role: str, analysis_key: str,
+                         corrections_rev: str, start_sec: float,
+                         end_sec: float) -> str:
+    """``pf_<12 hex>`` for one passage from one stem set.
+
+    The inputs are exactly the ones the contract names: the stem set, the
+    role, the analysis cache key (content sha + parameters), the owner's
+    corrections revision and the two boundaries. A change to any of them
+    means the passport no longer describes what the musician heard when they
+    were shown the passage.
+    """
+    parts = [
+        str(stem_set_id), str(role), str(analysis_key), str(corrections_rev),
+        f"{float(start_sec):.{_PASSPORT_PLACES}f}",
+        f"{float(end_sec):.{_PASSPORT_PLACES}f}",
+    ]
+    return "pf_" + hashlib.sha256("\x1f".join(parts).encode("utf-8")).hexdigest()[:12]
+
+
+def _nice_number(value: float) -> int | float:
+    """A JSON number that reads like the fixture: 9 not 9.0, 0.05 stays."""
+    return int(value) if float(value).is_integer() else round(float(value), 6)
 
 
 def _mmss(sec: float) -> str:
@@ -559,14 +619,23 @@ _PROPOSE_PROPERTIES: dict[str, Any] = {
 }
 
 
-def tool_schemas() -> list[dict]:
+def tool_schemas(sources: list[str] | None = None) -> list[dict]:
     """The tools exactly as they are sent to the model (OpenAI-style functions).
 
-    The first six are the Selector's own reading and idea tools. Every other
-    tool is one action in ``actions.json``: play, stop, pause, transport,
-    mixer, clip, lane and tempo controls and the confirm/owner entries. The
-    descriptor is the single source; nothing here duplicates those names.
+    ``search_library``, ``match_tracks``, ``compatibility``, ``track_sections``,
+    ``stem_passages``, ``bring_in`` and ``propose`` are the Selector's own
+    reading and idea tools; ``place_passages`` is the one composition action.
+    Every other tool is one action in ``actions.json``: play, stop, pause,
+    transport, mixer, clip, lane and tempo controls and the confirm/owner
+    entries. The descriptor is the single source; nothing here duplicates
+    those names.
+
+    ``sources`` is this session's live handle list (``S1``, ``S2`` ...). The
+    ``source`` and ``section`` enums name the real handles plus the bank
+    aliases ``A``/``B``, exactly as section, clip and lane ids are enumerated.
     """
+    handles = [handle for handle in (sources or []) if isinstance(handle, str)]
+    source_choices = [*handles, *GROUPS]
     return [
         {"type": "function", "function": {
             "name": "search_library",
@@ -662,6 +731,60 @@ def tool_schemas() -> list[dict]:
                         "description": "One short phrase: the musical reason for this idea."},
             }, "required": ["action", "why"]}},
         },
+        {"type": "function", "function": {
+            "name": "stem_passages",
+            "description": (
+                "Find a passage inside ONE stem (vocals, drums, bass or other) of one "
+                "recording already analysed in this session. Read-only. Give exactly one "
+                "of section, label or lyric. It returns a passport for each passage to "
+                "quote back to place_passages. It never starts an analysis and never "
+                "plays anything."
+            ),
+            "parameters": {"type": "object", "properties": {
+                "source": {"type": "string", "enum": source_choices,
+                           "description": "A source handle from the LIBRARY SOURCES block "
+                                          "(S1, S2 ...), or A / B for the song in that bank."},
+                "role": {"type": "string", "enum": list(QUAD),
+                         "description": "The stem to take the passage from."},
+                "section": {"type": "string",
+                            "description": "A section id from track_sections, e.g. s7."},
+                "label": {"type": "string",
+                          "description": "A section name such as 'chorus 2'."},
+                "lyric": {"type": "string",
+                          "description": "Words the musician quoted; the Studio searches "
+                                         "its own transcript."},
+            }, "required": ["source", "role"]}},
+        },
+        {"type": "function", "function": {
+            "name": "place_passages",
+            "description": (
+                "Propose ONE composition of one to three passages that came from "
+                "different recordings, each on its own role's lane. The browser shows "
+                "it with Hear it / Keep / Reject / Undo; it never edits by itself. Quote "
+                "only passports stem_passages issued in this request."
+            ),
+            "parameters": {"type": "object", "properties": {
+                "parts": {"type": "array", "minItems": 1, "maxItems": MAX_PARTS,
+                          "items": {"type": "object", "properties": {
+                              "passport": {"type": "string",
+                                           "description": "A passport from stem_passages."},
+                              "lane": {"type": "string", "enum": list(LANE_ROLE_BY_ID),
+                                       "description": "A1-A4 or B1-B4; it must hold the passage's role."},
+                              "bar": {"type": "number",
+                                      "description": "The 1-based bar where the passage starts."},
+                              "speed": {"type": "string", "enum": ["fit", "natural"],
+                                        "description": "Fit to the project tempo, or the recording's own speed."},
+                              "gainDb": {"type": "number",
+                                         "description": "Passage gain in dB (-48 to 24)."},
+                              "fadeIn": {"type": "number",
+                                         "description": "Fade in, in beats (0 to 64)."},
+                              "fadeOut": {"type": "number",
+                                          "description": "Fade out, in beats (0 to 64)."},
+                          }, "required": ["passport", "lane", "bar"]}},
+                "why": {"type": "string",
+                        "description": "One short phrase: the musical reason for this composition."},
+            }, "required": ["parts", "why"]}},
+        },
     ] + _control_tool_schemas()
 
 
@@ -691,6 +814,12 @@ HOW YOU CHOOSE
 - A song brought in always lands at bar 1 of the lanes. Say where in the song the passage comes from (for example "from 0:30"), never a lane bar, unless an idea places it.
 - Put the musical reason for each action in its why. When you carried out actions, the Studio reports what was placed and whether anything plays, and shows your whys; your final reply is then only for anything else worth saying (one short sentence, or nothing). Never say whether anything is playing, audible or being heard, and never tell the musician to press a button.
 - Sections and labels are estimates from the audio unless a tool says the musician named them. Call them estimates.
+
+STEMS AND SOURCES
+- Each recording already in the session has a source handle (S1, S2 ...) in the LIBRARY SOURCES block. A handle names one recording; A and B name whatever song is in that bank. Never ask the musician for a handle or a track id.
+- Use stem_passages to take a passage from one role of one recording. Give exactly one of a section id, a section name or quoted words, and read the passport it returns.
+- Use place_passages with one to three passports. A passage goes on the lane that holds its own role (vocals on a vocals lane, drums on a drums lane), each part on a different lane. Quote the passage numbers exactly; if one part fails, the whole composition is refused, so read the error and ask again.
+- stem_passages never starts an analysis. If it says a recording has not been listened to yet, tell the musician it needs analysing first; do not place anything.
 
 WHEN TO ACT
 - Bring a song in only when the musician asked for new material, or when a group is empty and you need something to work with. Otherwise work with what is already on the lanes.
@@ -753,6 +882,28 @@ class _Loop:
         self._analyses: dict[str, dict] = {}
         self._unreadable: set[str] = set()
         self._quads: dict[str, dict | None] = {}
+        # Source handles (contract §1): the browser's table, re-resolved
+        # against the Library on every turn. ``sources`` is what the next
+        # turn's browser gets back; ``_source_by_handle`` is this turn's
+        # validated table. A handle that no longer resolves is remembered in
+        # ``_stale`` so naming it again is SOURCE_STALE, never a silent
+        # re-point, and it is left out of the returned table.
+        self.sources: list[dict] = []
+        self._source_by_handle: dict[str, dict] = {}
+        self._source_by_track: dict[str, str] = {}
+        self._stale: set[str] = set()
+        self._handle_counter = 0
+        self._offers: dict[str, dict | None] = {}
+        self._build_sources()
+        # Passage passports (contract §2): turn-scoped handles. The full
+        # record, including the fingerprint, stays here; the model sees only
+        # the modelView.passportKeys fields.
+        self.passports: dict[str, dict] = {}
+        self._passport_seq = 0
+        # The one composition this request may propose, and the analysis wait
+        # that ends it with nothing placed.
+        self.composed: dict | None = None
+        self.await_analysis: dict | None = None
 
     # ------------------------------------------------------------ context
 
@@ -887,12 +1038,573 @@ class _Loop:
                 omitted += listed_clips
         else:
             omitted += listed_clips
+        sources_block = self._sources_text(MAX_SESSION_CHARS - len(session) - 120)
+        if sources_block:
+            session = f"{session}\n{sources_block}"
         if omitted:
             noun = "clip is" if omitted == 1 else "clips are"
             note = f"\n({omitted} more {noun} not listed here.)"
             if len(session) + len(note) <= MAX_SESSION_CHARS:
                 session += note
         return session
+
+    # ------------------------------------------------------------ sources
+
+    def _sources_text(self, room: int) -> str:
+        """The handle table as the model may see it (``modelView.sourceKeys``).
+
+        Only handle, title, bpm, bpmSource, key, roles and bank: never a
+        track id, stem-set id, path, hash or URL. A recording with no handle
+        is not listed, so the model cannot name something it cannot use.
+        """
+        if not self.sources or room <= 80:
+            return ""
+        header = ("LIBRARY SOURCES (handles for stem_passages; each is one recording, "
+                  "never a track id or a bank):")
+        lines: list[str] = []
+        used = len(header)
+        for record in self.sources:
+            title = producer_brain._clean(record.get("title"), 80) or "a recording"
+            bpm = record.get("bpm")
+            bpm_text = (f"{bpm:g} BPM ({record.get('bpmSource') or 'measured'})"
+                        if isinstance(bpm, (int, float)) and not isinstance(bpm, bool)
+                        else "tempo unknown")
+            key_text = f", {record['key']}" if record.get("key") else ""
+            have = [role for role in QUAD if record.get("roles", {}).get(role)]
+            lack = [role for role in QUAD if not record.get("roles", {}).get(role)]
+            roles_text = ", ".join(have) if have else "no stems"
+            if lack and have:
+                roles_text += f" (no {', '.join(lack)})"
+            bank = record.get("bank")
+            bank_text = f", bank {bank}" if bank in GROUPS else ", not in a bank"
+            line = f'- {record["handle"]} "{title}": {bpm_text}{key_text}, {roles_text}{bank_text}'
+            if used + len(line) + 1 > room:
+                lines.append("- (further sources are not listed here.)")
+                break
+            lines.append(line)
+            used += len(line) + 1
+        return "\n".join([header, *lines])
+
+    def _stem_offer(self, track_id: str, *, fresh: bool = False) -> dict | None:
+        """The stem set the Library offers for a track right now, re-validated.
+
+        This is the same answer ``GET /api/tracks/{id}/stems`` gives: the
+        chosen set contributes the four role names, and a path that no longer
+        validates is simply absent. A recording with only center/sides has no
+        role here, so it is never a source. The answer is cached for the turn;
+        ``fresh`` re-reads it (a placement must not trust the turn's first read).
+        """
+        if not fresh and track_id in self._offers:
+            return self._offers[track_id]
+        offer: dict | None = None
+        try:
+            track = self.service.get_track(track_id)
+            if not track.get("deleted_at"):
+                listing = self.service.list_stems(track_id)
+                roles: dict[str, bool] = {}
+                set_ids: set[str] = set()
+                method: str | None = None
+                for variant in listing.get("variants") or []:
+                    if not isinstance(variant, dict):
+                        continue
+                    name = variant.get("name")
+                    if name not in QUAD:
+                        continue
+                    set_id = variant.get("stem_set_id")
+                    if not isinstance(set_id, str):
+                        continue
+                    roles[name] = True
+                    set_ids.add(set_id)
+                    method = variant.get("method")
+                if len(set_ids) == 1 and method in STEM_METHODS:
+                    offer = {
+                        "stem_set_id": next(iter(set_ids)),
+                        "method": method,
+                        "roles": {role: bool(roles.get(role)) for role in QUAD},
+                    }
+        except (UserError, OSError) as exc:
+            _LOG.warning("stem set lookup failed for track %s: %s", track_id,
+                         getattr(exc, "message", exc))
+            offer = None
+        except Exception:  # noqa: BLE001 - one bad set must not crash a request
+            _LOG.exception("stem set lookup crashed for track %s", track_id)
+            offer = None
+        self._offers[track_id] = offer
+        return offer
+
+    def _source_record(self, track_id: str, offer: dict, handle: str) -> dict:
+        """One ``source-handle/v1`` record with roles derived from real files."""
+        track = self.service.get_track(track_id)
+        overrides = track.get("overrides") if isinstance(track.get("overrides"), dict) else {}
+        key_name, _camelot = _key_facts(track)
+        bpm = _number(track.get("bpm"))
+        group = self.group_of(track_id)
+        return {
+            "handle": handle,
+            "trackId": track_id,
+            "stemSetId": offer["stem_set_id"],
+            "title": producer_brain._clean(track.get("name"), 120),
+            "bpm": _round(bpm) if bpm is not None else None,
+            "bpmSource": "entered" if overrides.get("bpm") is not None else "measured",
+            "key": key_name,
+            "roles": {role: bool(offer["roles"].get(role)) for role in QUAD},
+            "method": offer["method"],
+            "bank": group if group in GROUPS else None,
+        }
+
+    def _remember_source(self, record: dict) -> dict:
+        self.sources.append(record)
+        self._source_by_handle[record["handle"]] = record
+        self._source_by_track[record["trackId"]] = record["handle"]
+        return record
+
+    def _build_sources(self) -> None:
+        """Re-resolve the browser's handle table for this turn."""
+        table = self.project.get("sources")
+        if not isinstance(table, list):
+            return
+        for item in table:
+            if not isinstance(item, dict):
+                continue
+            handle = item.get("handle")
+            # A handle is opaque and shape-checked: S1, S2 ... Nothing else.
+            if not isinstance(handle, str) or not re.fullmatch(r"S[1-9][0-9]{0,3}", handle):
+                continue
+            if handle in self._source_by_handle or handle in self._stale:
+                continue
+            self._handle_counter = max(self._handle_counter, int(handle[1:]))
+            track_id = item.get("trackId")
+            stem_set_id = item.get("stemSetId")
+            if not isinstance(track_id, str) or not isinstance(stem_set_id, str):
+                self._stale.add(handle)
+                continue
+            offer = self._stem_offer(track_id)
+            if offer is None or offer["stem_set_id"] != stem_set_id:
+                # The set behind this handle changed or vanished. It is never
+                # re-pointed at whatever is offered now.
+                self._stale.add(handle)
+                continue
+            if track_id in self._source_by_track:
+                # The same recording twice is one source; keep the first handle.
+                continue
+            try:
+                record = self._source_record(track_id, offer, handle)
+            except (UserError, OSError):
+                self._stale.add(handle)
+                continue
+            self._remember_source(record)
+
+    def mint_source(self, track_id: str) -> dict | None:
+        """The handle for a recording, minting ``S<n>`` when it has none yet."""
+        existing = self._source_by_track.get(track_id)
+        if existing is not None:
+            return self._source_by_handle.get(existing)
+        offer = self._stem_offer(track_id)
+        if offer is None:
+            return None
+        try:
+            self._handle_counter += 1
+            handle = f"S{self._handle_counter}"
+            record = self._source_record(track_id, offer, handle)
+        except (UserError, OSError):
+            return None
+        return self._remember_source(record)
+
+    def source_handles(self) -> list[str]:
+        return [record["handle"] for record in self.sources]
+
+    def _bank_track(self, group: str) -> str | None:
+        for action in self.brought:
+            if action["group"] == group:
+                return action["track_id"]
+        groups = self.project.get("groups") if isinstance(self.project.get("groups"), dict) else {}
+        entry = groups.get(group)
+        track_id = entry.get("trackId") if isinstance(entry, dict) else None
+        return track_id if isinstance(track_id, str) else None
+
+    def resolve_source(self, value: Any) -> dict:
+        """This turn's validated record for a handle or an A/B alias."""
+        if not isinstance(value, str) or not value:
+            raise _ToolError("name a source: a handle from the LIBRARY SOURCES block, or A or B")
+        if value in GROUPS:
+            track_id = self._bank_track(value)
+            if not track_id:
+                raise _ToolError(f"there is no song in bank {value} yet",
+                                 code="SOURCE_UNKNOWN")
+            record = self.mint_source(track_id)
+            if record is None:
+                raise _ToolError(
+                    f"the song in bank {value} has no separated stems yet; the musician "
+                    "can separate it on the Performance desk",
+                    code="NOT_SEPARATED",
+                )
+            return record
+        record = self._source_by_handle.get(value)
+        if record is not None:
+            return record
+        if value in self._stale:
+            raise _ToolError(
+                "that recording's stems changed since this conversation named it; "
+                "search the library again",
+                code="SOURCE_STALE",
+            )
+        raise _ToolError("that source handle is not in this session",
+                         code="SOURCE_UNKNOWN")
+
+    # ------------------------------------------------------------ passports
+
+    def _analysis_key(self, track_id: str) -> str:
+        """The existing analysis cache key for this recording.
+
+        ``listening.for_track`` keys an analysis by the recording's bytes and
+        by the *vocals* stem set it read (no vocals means no stem set in the
+        key), so the fingerprint uses exactly that key and never a made-up one.
+        """
+        store = listening.ListeningStore(Path(self.service.data_dir) / "listening")
+        track = self.service.get_track(track_id)
+        sha = self.service._track_content_hash(track_id)
+        whisper = listening.whisper_model_path(self.env)
+        vocals_set: str | None = None
+        try:
+            for variant in self.service.list_stems(track_id).get("variants") or []:
+                if isinstance(variant, dict) and variant.get("name") == "vocals":
+                    vocals_set = variant.get("stem_set_id")
+                    break
+        except (UserError, OSError):
+            vocals_set = None
+        return store._key(sha, vocals_set, track, whisper)
+
+    def _owns_analysis(self, analysis: dict, record: dict) -> bool:
+        """The analysis document belongs to this recording and its stems.
+
+        A stem set with no vocals file is analysed from the full mix, so
+        ``listening.for_track`` stamps no stem-set id on that document. It is
+        still this recording's analysis (the bytes must match), and the
+        allowance is only made for a set that really has no vocals role.
+        """
+        if analysis.get("contentSha256") != self.service._track_content_hash(record["trackId"]):
+            return False
+        owner = analysis.get("stemSetId")
+        if owner == record["stemSetId"]:
+            return True
+        vocals = record.get("vocals")
+        if vocals is None:
+            vocals = bool((record.get("roles") or {}).get("vocals"))
+        return owner is None and not vocals
+
+    @staticmethod
+    def _section_view(section: dict) -> dict:
+        """A passport's section, with the fixture's words for its basis."""
+        basis = "corrected" if section.get("basis") in ("musician", "corrected") else "estimate"
+        confidence = _number(section.get("confidence"))
+        return {
+            "id": str(section.get("id") or ""),
+            "name": producer_brain._clean(section.get("name"), 60),
+            "basis": basis,
+            "confidence": round(confidence, 2) if confidence is not None else 0.0,
+        }
+
+    @staticmethod
+    def _matching_section(analysis: dict, wanted: str) -> dict | None:
+        """A section by its analysis id, or by its name / slug."""
+        sections = [s for s in analysis.get("sections") or [] if isinstance(s, dict)]
+        token = wanted.partition(":")[2] or wanted
+        for section in sections:
+            if str(section.get("id")) == token:
+                return section
+        slug = _slug(token)
+        for section in sections:
+            if _slug(section.get("name")) == slug:
+                return section
+        return None
+
+    def _await_analysis(self, record: dict) -> None:
+        if self.await_analysis is None:
+            self.await_analysis = {
+                "type": "await_analysis",
+                "source": record["handle"],
+                "trackId": record["trackId"],
+                "title": record["title"],
+            }
+
+    def _passages(self, args: dict) -> tuple[dict, str]:
+        """OPERATION ABRACADABRA: passports for one stem of one recording."""
+        record = self.resolve_source(args.get("source"))
+        role = _choice(args.get("role"), QUAD)
+        if role is None:
+            raise _ToolError("stem_passages needs a role: vocals, drums, bass or other")
+        roles = record.get("roles") or {}
+        if not any(roles.get(role_name) for role_name in QUAD):
+            raise _ToolError(
+                f"“{record['title']}” has no separated stems; the musician can "
+                "separate it on the Performance desk",
+                code="NOT_SEPARATED",
+            )
+        if not roles.get(role):
+            raise _ToolError(
+                f"“{record['title']}” has no {role} file in this stem set",
+                code="ROLE_UNAVAILABLE",
+            )
+        selectors = [name for name in ("section", "label", "lyric")
+                     if isinstance(args.get(name), str) and args[name].strip()]
+        if len(selectors) != 1:
+            raise _ToolError("give exactly one of section, label or lyric")
+
+        track_id = record["trackId"]
+        stem_set_id = record["stemSetId"]
+        analysis = listening.for_track(self.service, track_id, compute=False, env=self.env)
+        if not analysis:
+            # The turn waits for information; it never computes an analysis
+            # inside the model request.
+            self._await_analysis(record)
+            raise _ToolError(
+                f"“{record['title']}” has not been analysed yet; the Studio can listen "
+                "to it now and the request can continue after that",
+                code="ANALYSIS_MISSING",
+            )
+        # Ownership is proved, not implied by the hash: the analysis document
+        # must belong to this stem set and this recording's own bytes.
+        if not self._owns_analysis(analysis, record):
+            raise _ToolError(
+                f"the analysis of “{record['title']}” does not belong to its current "
+                "stems; it needs analysing again",
+                code="ANALYSIS_MISMATCH",
+            )
+
+        section: dict | None = None
+        start = end = None
+        bars = None
+        if selectors[0] == "lyric":
+            phrase = _text(args.get("lyric"), 120)
+            matches = listening.find_lyric(analysis, phrase) if phrase else []
+            if not matches:
+                raise _ToolError("those words were not found in that recording")
+            best = matches[0]
+            score = _number(best.get("score")) or 0.0
+            if score < listening.CERTAIN_LYRIC:
+                # Asked about, never placed. The heard words themselves stay
+                # on this machine; the model gets the score only.
+                raise _ToolError(
+                    f"those words only loosely match this recording (score {score:.2f} "
+                    f"of {listening.CERTAIN_LYRIC:.2f} needed); ask the musician which "
+                    "part they mean",
+                    code="LYRIC_UNCERTAIN",
+                )
+            start = float(best["startSec"])
+            end = float(best["endSec"])
+            section = self._enclosing_section(analysis, start)
+            if section is None:
+                raise _ToolError("that recording has no sections to place those words in")
+        else:
+            wanted = _text(args.get("section") if selectors[0] == "section"
+                           else args.get("label"), 80)
+            section = self._matching_section(analysis, wanted)
+            if section is None:
+                raise _ToolError(
+                    "there is no section by that name or id in that recording; "
+                    "read its parts with track_sections"
+                )
+            start = float(section["startSec"])
+            end = float(section["endSec"])
+
+        if section.get("bars") is not None:
+            try:
+                bars = int(section["bars"])
+            except (TypeError, ValueError):
+                bars = None
+        if not bars or bars < 1:
+            bar_sec = _number(analysis.get("barSec")) or 2.0
+            bars = max(1, int(round((end - start) / bar_sec)))
+
+        view = self._section_view(section)
+        analysis_key = self._analysis_key(track_id)
+        revision = listening.corrections_rev(self.service, track_id)
+        fingerprint = _passage_fingerprint(
+            stem_set_id, role, analysis_key, revision, start, end,
+        )
+        self._passport_seq += 1
+        passport = f"P{self._passport_seq}"
+        full = {
+            "passport": passport,
+            "source": record["handle"],
+            "role": role,
+            "section": view,
+            "startSec": round(start, _PASSPORT_PLACES),
+            "endSec": round(end, _PASSPORT_PLACES),
+            "bars": bars,
+            "fingerprint": fingerprint,
+            # Server-only context: never rendered for the model or the browser.
+            "trackId": track_id,
+            "stemSetId": stem_set_id,
+            "vocals": bool(record.get("roles", {}).get("vocals")),
+            "title": record["title"],
+            "bpm": record.get("bpm"),
+            "bpmSource": record.get("bpmSource"),
+        }
+        self.passports[passport] = full
+        visible = {key: full[key] for key in (
+            "passport", "source", "role", "section", "startSec", "endSec", "bars",
+        )}
+        summary = (f"Passage {passport}: {role} from “{record['title']}”, "
+                   f"{view['name'] or 'a section'}, {_mmss(full['startSec'])}-"
+                   f"{_mmss(full['endSec'])}")
+        return {"passages": [visible], "total": 1}, summary
+
+    @staticmethod
+    def _enclosing_section(analysis: dict, start: float) -> dict | None:
+        sections = [s for s in analysis.get("sections") or [] if isinstance(s, dict)]
+        for section in sections:
+            if float(section.get("startSec") or 0) <= start < float(section.get("endSec") or 0):
+                return section
+        return sections[0] if sections else None
+
+    def _compose(self, args: dict) -> tuple[dict, str]:
+        """OPERATION ABRACADABRA: one composition, validated whole or refused."""
+        if self.await_analysis is not None:
+            raise _ToolError("the request is waiting for an analysis; place nothing yet")
+        if self.transport is not None:
+            raise _ToolError("actions run in order: the composition comes before play or stop")
+        if self.proposed is not None or self.composed is not None:
+            raise _ToolError("only one idea can be proposed per request")
+        if self._action_count() >= MAX_ACTIONS:
+            raise _ToolError("at most 12 actions can happen in one request; answer in words instead")
+        parts = args.get("parts")
+        if not isinstance(parts, list) or not parts:
+            raise _ToolError("place_passages needs one to three parts")
+        if len(parts) > MAX_PARTS:
+            raise _ToolError(
+                f"at most {MAX_PARTS} parts in one idea; this one had {len(parts)}",
+                code="TOO_MANY_PARTS",
+            )
+        why = _text(args.get("why"), 200)
+        if not why:
+            raise _ToolError("say why in one short phrase: the musical reason for this composition")
+        resolved: list[dict] = []
+        lanes: set[str] = set()
+        for index, raw in enumerate(parts, 1):
+            if not isinstance(raw, dict):
+                raise _ToolError(f"part {index} is not an object")
+            extra = sorted(set(raw) - {"passport", "lane", "bar", "speed",
+                                       "gainDb", "fadeIn", "fadeOut"})
+            if extra:
+                raise _ToolError(f"part {index} has a field this idea does not use: {extra[0]}")
+            passport_id = raw.get("passport")
+            if not isinstance(passport_id, str) or passport_id not in self.passports:
+                raise _ToolError(
+                    f"part {index}: that passport was not issued in this request; "
+                    "find the passage with stem_passages first"
+                )
+            record = self.passports[passport_id]
+            label = f'part {index} ({record["role"]} from “{record["title"]}”)'
+            lane = raw.get("lane")
+            if not isinstance(lane, str) or lane not in LANE_ROLE_BY_ID:
+                raise _ToolError(f"{label}: lane must be A1, A2, A3, A4, B1, B2, B3 or B4")
+            lanes_in_session = [item for item in (self.project.get("lanes") or [])
+                                if isinstance(item, dict)]
+            lane_index = "ABCD".index(lane[0]) * 4 + int(lane[1]) - 1
+            if lanes_in_session and lane_index >= len(lanes_in_session):
+                raise _ToolError(f"{label}: lane {lane} is not in this session")
+            if lane in lanes:
+                raise _ToolError(
+                    f"{label}: lane {lane} is already used by another part of this idea",
+                    code="LANE_DUPLICATE",
+                )
+            lanes.add(lane)
+            if LANE_ROLE_BY_ID[lane] != record["role"]:
+                raise _ToolError(
+                    f"{label}: lane {lane} holds {LANE_ROLE_BY_ID[lane]}, so a "
+                    f"{record['role']} passage belongs on a {record['role']} lane",
+                    code="LANE_ROLE_MISMATCH",
+                )
+            bar = _strict_number(raw.get("bar"))
+            if bar is None or not 1 <= bar <= 999:
+                raise _ToolError(f"{label}: bar must be a bar number from 1")
+            speed = raw.get("speed", "natural")
+            if speed not in ("fit", "natural"):
+                raise _ToolError(f'{label}: speed is "fit" or "natural"')
+            gain = self._bounded(raw.get("gainDb", 0), -48, 24, "gainDb", label)
+            fade_in = self._bounded(raw.get("fadeIn", 0), 0, 64, "fadeIn", label)
+            fade_out = self._bounded(raw.get("fadeOut", 0), 0, 64, "fadeOut", label)
+            self._still_available(record, label)
+            self._fresh_fingerprint(record, label)
+            resolved.append({
+                "passport": passport_id,
+                "source": record["source"],
+                "trackId": record["trackId"],
+                "stemSetId": record["stemSetId"],
+                "title": record["title"],
+                "role": record["role"],
+                "section": dict(record["section"]),
+                "startSec": record["startSec"],
+                "endSec": record["endSec"],
+                "bars": record["bars"],
+                "lane": lane,
+                "bar": _nice_number(bar),
+                "speed": speed,
+                "gainDb": _nice_number(gain),
+                "fadeIn": _nice_number(fade_in),
+                "fadeOut": _nice_number(fade_out),
+                "bpm": record.get("bpm"),
+                "bpmSource": record.get("bpmSource"),
+            })
+        self.composed = {"type": "compose", "why": why, "parts": resolved}
+        summary = "Idea: " + "; ".join(
+            f'{part["role"]} from “{part["title"]}” on {part["lane"]} at bar {part["bar"]}'
+            for part in resolved
+        )
+        # The model gets no id, path or fingerprint back: only what it named.
+        acknowledgement = {
+            "accepted": True,
+            "parts": [
+                {key: part[key] for key in ("passport", "source", "role", "lane", "bar", "speed")}
+                for part in resolved
+            ],
+        }
+        return acknowledgement, summary
+
+    @staticmethod
+    def _bounded(value: Any, low: float, high: float, name: str, label: str) -> float:
+        number = _strict_number(value)
+        if number is None or not low <= number <= high:
+            raise _ToolError(f"{label}: {name} must be from {low:g} to {high:g}")
+        return number
+
+    def _still_available(self, record: dict, label: str) -> None:
+        """The stem set and role behind a passport must still be there."""
+        offer = self._stem_offer(record["trackId"], fresh=True)
+        if offer is None or offer["stem_set_id"] != record["stemSetId"]:
+            raise _ToolError(f"{label}: the stem set behind that passage changed; ask again",
+                             code="SOURCE_STALE")
+        if not offer["roles"].get(record["role"]):
+            raise _ToolError(f"{label}: that {record['role']} file is no longer available",
+                             code="ROLE_UNAVAILABLE")
+
+    def _fresh_fingerprint(self, record: dict, label: str) -> None:
+        """Recompute the fingerprint from a fresh read; any change is stale."""
+        analysis = listening.for_track(
+            self.service, record["trackId"], compute=False, env=self.env,
+        )
+        if not analysis:
+            raise _ToolError(
+                f"{label}: the section changed since it was found; ask again",
+                code="PASSAGE_STALE",
+            )
+        if not self._owns_analysis(analysis, record):
+            raise _ToolError(
+                f"{label}: the section changed since it was found; ask again",
+                code="PASSAGE_STALE",
+            )
+        analysis_key = self._analysis_key(record["trackId"])
+        revision = listening.corrections_rev(self.service, record["trackId"])
+        fresh = _passage_fingerprint(
+            record["stemSetId"], record["role"], analysis_key, revision,
+            record["startSec"], record["endSec"],
+        )
+        if fresh != record["fingerprint"]:
+            raise _ToolError(
+                f"{label}: the section changed since it was found; ask again",
+                code="PASSAGE_STALE",
+            )
 
     def project_after_bring_ins(self) -> dict:
         project = dict(self.project)
@@ -1004,8 +1716,10 @@ class _Loop:
             "match_tracks": self._match_tracks,
             "compatibility": self._compatibility,
             "track_sections": self._track_sections,
+            "stem_passages": self._passages,
             "bring_in": self._bring_in,
             "propose": self._propose,
+            "place_passages": self._compose,
         }.get(name)
         if handler is None and name in _actions_document()["byName"]:
             handler = lambda given, tool=name: self._control(tool, given)  # noqa: E731
@@ -1015,7 +1729,7 @@ class _Loop:
         try:
             payload, summary = handler(args)
         except _ToolError as exc:
-            return self._refuse(name, args, str(exc), summary=exc.summary)
+            return self._refuse(name, args, str(exc), summary=exc.summary, code=exc.code)
         except UserError as exc:
             # Raw exception text can name a managed path or carry ffmpeg
             # stderr. The model gets a fixed sentence; the log gets the detail.
@@ -1035,7 +1749,8 @@ class _Loop:
         return name in BASE_ACTION_TOOLS or name in _actions_document()["byName"]
 
     def _action_count(self) -> int:
-        return len(self.brought) + (1 if self.proposed is not None else 0) + len(self.controls)
+        return (len(self.brought) + (1 if self.proposed is not None else 0)
+                + (1 if self.composed is not None else 0) + len(self.controls))
 
     def _clip_ids(self) -> set[str]:
         """Every clip id in the project the browser sent."""
@@ -1056,38 +1771,65 @@ class _Loop:
                 return group
         return None
 
-    def _record_action(self, tool: str, args: Any, *, ok: bool, error: str | None = None) -> None:
+    def _record_action(self, tool: str, args: Any, *, ok: bool, error: str | None = None,
+                       code: str | None = None) -> None:
         """Remember one action call in order, for the final-outcome judgement."""
         self.action_calls.append({
             "tool": tool,
             "group": self._action_group(tool, args),
             "ok": ok,
             "error": error,
+            "code": code,
         })
 
     def _refuse(self, tool: str, args: dict, error: str, *,
-                summary: str | None = None) -> str:
+                summary: str | None = None, code: str | None = None) -> str:
         """Record a refusal and answer the model.
 
         An action refusal is remembered in ``action_calls``; whether it is
         reported is decided later from the calls that follow it, not now.
+        A refusal that carries a shared code reports it beside the error.
         """
-        self._step(tool, args, ok=False, error=error, summary=summary)
+        self._step(tool, args, ok=False, error=error, summary=summary, code=code)
         if self._is_action_tool(tool):
-            self._record_action(tool, args, ok=False, error=error)
+            self._record_action(tool, args, ok=False, error=error, code=code)
         return json.dumps({"error": error})
 
     def _step(self, tool: str, args: dict, *, ok: bool, summary: str | None = None,
-              error: str | None = None) -> None:
+              error: str | None = None, code: str | None = None) -> None:
         step = {"tool": tool, "args": _slim(args), "ok": ok}
         if ok:
             step["summary"] = summary or tool
         else:
             step["summary"] = summary or f"{tool} refused: {error}"
             step["error"] = error
+            if code:
+                step["code"] = code
         self.steps.append(step)
 
     # ------------------------------------------------------------ read tools
+
+    @staticmethod
+    def _match_stems(item: dict) -> list[dict]:
+        """The library's own stem matches, projected to what the model may see.
+
+        ``list_tracks_page`` returns ``match.stems`` entries that also carry
+        the stem-set id, the track id and an audio URL. None of those may
+        reach the model, so a row keeps only the role, the owner's label and
+        whether the file is available. A stem match never adds to ``total``.
+        """
+        match = item.get("match")
+        entries = match.get("stems") if isinstance(match, dict) else None
+        out: list[dict] = []
+        for entry in entries or []:
+            if not isinstance(entry, dict) or entry.get("role") not in QUAD:
+                continue
+            out.append({
+                "role": entry.get("role"),
+                "display_name": producer_brain._clean(entry.get("display_name"), 80),
+                "available": entry.get("available") is True,
+            })
+        return out
 
     def _search_library(self, args: dict) -> tuple[dict, str]:
         query = _text(args.get("query"), 120) or None
@@ -1108,20 +1850,28 @@ class _Loop:
         genres = self._genres(ids)
         rows = []
         for item in page["items"]:
-            quad = self.quad(item["id"])
+            offer = self._stem_offer(item["id"])
+            source = self.mint_source(item["id"]) if offer is not None else None
             key_name, camelot = _key_facts(item)
-            rows.append({
+            row = {
                 "track_id": item["id"],
+                "handle": source["handle"] if source else None,
                 "name": item["name"],
                 "bpm": _round(item.get("bpm")),
                 "key": key_name,
                 "camelot": camelot,
                 "key_confidence": _round((item.get("key") or {}).get("confidence"), 2),
-                "roles": list(QUAD) if quad else [],
-                "stems_method": quad["method"] if quad else None,
+                "roles": {role: bool(offer["roles"].get(role)) for role in QUAD}
+                         if offer else {role: False for role in QUAD},
+                "stems_method": offer["method"] if offer else None,
                 "genre": genres.get(item["id"]),
                 "duration_sec": _round(item.get("duration")),
-            })
+            }
+            stems = self._match_stems(item)
+            if stems:
+                row["match"] = {"track": (item.get("match") or {}).get("track") is True,
+                                "stems": stems}
+            rows.append(row)
         bits: list[str] = []
         if role:
             bits.append(f"with {role}")
@@ -1498,7 +2248,7 @@ class _Loop:
     def _propose(self, args: dict) -> tuple[dict, str]:
         if self.transport is not None:
             raise _ToolError("actions run in order: the idea comes before play or stop")
-        if self.proposed is not None:
+        if self.proposed is not None or self.composed is not None:
             raise _ToolError("only one idea can be proposed per request")
         if self._action_count() >= MAX_ACTIONS:
             raise _ToolError("at most 12 actions can happen in one request; answer in words instead")
@@ -1669,7 +2419,10 @@ class _Loop:
                 for later in calls[index + 1:]
             )
             if not recovered:
-                standing.append({"tool": entry["tool"], "error": entry["error"]})
+                entry_out = {"tool": entry["tool"], "error": entry["error"]}
+                if entry.get("code"):
+                    entry_out["code"] = entry["code"]
+                standing.append(entry_out)
         return standing
 
     def _notes(self, standing: list[dict]) -> list[str]:
@@ -1685,7 +2438,14 @@ class _Loop:
         actions = list(self.brought)
         if self.proposed is not None:
             actions.append(self.proposed)
+        if self.composed is not None:
+            actions.append(self.composed)
         actions.extend(self.controls)
+        if self.await_analysis is not None:
+            # A turn waiting for an analysis places nothing: the composition
+            # is dropped and the wait is the turn's last action.
+            actions = [action for action in actions if action.get("type") != "compose"]
+            actions.append(self.await_analysis)
         standing = self._standing_refusals()
         think_label = self.cfg.get("thinkLabel") or (
             "off" if self.cfg.get("think") in (None, "off") else str(self.cfg.get("think"))
@@ -1695,6 +2455,8 @@ class _Loop:
             "reply": _reply_text(reply),
             "steps": self.steps,
             "actions": actions,
+            "sources": [dict(record) | {"roles": dict(record.get("roles") or {})}
+                        for record in self.sources],
             "notes": list(self.early_notes) + self._notes(standing),
             "refused": standing,
             "think": think_label,
@@ -1863,9 +2625,12 @@ def run(
         {"role": "user",
          "content": f"SESSION:\n{session}\n\nMUSICIAN'S REQUEST: {text}"},
     ]
-    tools = tool_schemas()
 
     for _round in range(MAX_ROUNDS):
+        # The source enum is this session's real handles (plus A/B), exactly
+        # as section, clip and lane ids are enumerated. A handle minted by an
+        # earlier round is offered in the next one.
+        tools = tool_schemas(loop.source_handles())
         payload: dict[str, Any] = {
             "model": cfg["model"],
             "stream": False,
