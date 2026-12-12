@@ -1,0 +1,4 @@
+interface:
+  display_name: "2Become1 Lyric Lens"
+  short_description: "Check vocal timing, local lyrics and reversible duets"
+  default_prompt: "Use $2become1-lyric-lens to verify vocal timing and Producer proposals in 2Become1."

@@ -60,3 +60,9 @@ Rank possible entrances by phrase boundaries, vocal overlap and sustained rhythm
 - Start with `node --test tests/frontend/eclipse.test.js tests/frontend/take-compare.test.js` and `.venv/bin/python -m pytest -q tests/test_producer_agent.py`. Run `node tests/browser/first_hearing_journey.js` for real export, download, offline playback and reveal. Add a selected-range case before changing rendering.
 - Follow the [static asset policy](static-asset-policy.md) and [Black Tie guide](black-tie.md). The Eclipse baseline is 1,975,069 bytes in 114 files. Report browser, signal and model evidence separately. Record skipped checks and any listening decisions still open.
 - The previous run passed 1,488 frontend tests with one skip, 966 offline backend tests with 12 skips, and 31 First Hearing checks. Fresh Demucs separation and observing a first-time musician remain open release checks. Commit or publish only when Richard asks.
+
+## Session milestone · 12 December 2026
+
+Local main reached `0f66f7f` with [range comparisons](eclipse-selection.md), [creative A/B](creative-interpretations.md), [Arrangement and snapshots](phase-3-arrangement.md) and [Lyric Lens](lyric-lens.md). The musician confirmed the live Lens showed a local transcription. A cloud Producer reply reported two close chorus candidates and asked for a choice. That exchange leaves quoted-line retrieval and the musical result open for verification.
+
+Start next time with the [Lyric Lens skill](../skills/2become1-lyric-lens/SKILL.md). Check whether a corrected word reaches quoted-line search for the same vocal set. Compare the two candidate passages by ear before choosing. Future directions include microphone takes, Karaoke and video accompaniment. Keep original recordings intact and lyric processing private.

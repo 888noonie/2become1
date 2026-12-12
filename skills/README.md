@@ -7,6 +7,7 @@ The Producer ranks and plans from measurements. It does not hear the music. The 
 | Skill | Use it for |
 | --- | --- |
 | [black-tie-daw](black-tie-daw/SKILL.md) | Eight-lane editing, source slip, trim, fades, pitch, stretch, EQ |
+| [2become1-lyric-lens](2become1-lyric-lens/SKILL.md) | Timed vocals, three-bar preview, quoted lyric search and reversible vocal arrangements |
 | [clockwork-audio](clockwork-audio/SKILL.md) | Transport, Stop, Draw Levels, live playback against WAV export |
 | [musical-analysis](musical-analysis/SKILL.md) | Section fingerprints and chorus ranking |
 | [autonomous-producer](autonomous-producer/SKILL.md) | Take the decks, human takeover, remembered plans, measured takes (unmerged branch) |
