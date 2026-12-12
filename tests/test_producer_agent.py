@@ -1722,3 +1722,18 @@ def test_project_tempo_is_the_turns_tempo_claim(library):
         {"type": "control", "name": "project_tempo",
          "args": {"bpm": 90}, "why": "give it room"},
     ]
+
+
+def test_eclipse_is_conditional_exclusive_and_terminal(library):
+    ready = dict(PROJECT, eclipseReady=True)
+    request = tool("create_preview_page")
+    accepted = _run(library, FakeDaemon(calls(request)), "blind preview", project=ready)
+    assert accepted["actions"] == [{"type": "create_preview_page"}]
+    assert _run(library, FakeDaemon(calls(request)))["actions"] == []
+    solo = FakeDaemon(calls(tool("create_preview_page", source="mix")))
+    assert _run(library, solo, project=ready)["actions"] == [{"type": "create_preview_page", "source": "mix"}]
+    assert "create_preview_page" in [t["function"]["name"] for t in solo.requests[0]["tools"]]
+    mixed = FakeDaemon(calls(request, tool("play")))
+    assert _run(library, mixed, project=ready)["actions"] == []
+    invalid = FakeDaemon(calls(tool("create_preview_page", winner="A")))
+    assert _run(library, invalid, project=ready)["actions"] == []

@@ -25,6 +25,16 @@ purpose: bring audio you own or have permission to remix.
 
 The [arrangement guide](docs/full-house-daw.md) covers clip editing, playback and export. The [environment guide](docs/environments.md) explains how to set up an engineering worktree or a Studio with Demucs.
 
+## Eclipse listening pages
+
+With audio on the Arrangement lanes, ask the Producer **“Make an HTML preview of this mix”**. Choose **Download Eclipse HTML** below the conversation. Open the downloaded file in a browser and press Play. The page contains the arrangement title and up to the first 30 seconds of stereo audio. Anyone with the file can extract that audio. It works offline.
+
+For a blind comparison, say **“Pin this mix for Eclipse”**, make an edit, then press **HTML preview** or say **“Make an HTML preview”**. Ember and Tide play the shared duration from the start, with the louder take turned down to match integrated loudness. Switch with 1 and 2. Pick a favourite to reveal the labels. Reloading shuffles the labels again. The vote stays in the file's open tab.
+
+**“Forget the Eclipse mix”** clears the pin and current download link. Opening another arrangement also clears them. Downloaded files stay on disk. When no mix is pinned, **HTML preview** uses the last measured handoff pair if available, otherwise the current mix. **“Make an HTML preview of the handoff”** explicitly requests that pair. A pending composition needs **Hear it** before it is on the lanes.
+
+The direct commands work locally. A tool-capable Producer can also request a page with `create_preview_page`. Studio builds the file from its own player template and export audio. The model receives no audio and cannot supply HTML or a file path.
+
 ## What demonstrably works
 
 - The Studio serves one same-origin app on loopback, with SQLite-backed

@@ -443,6 +443,29 @@ try {
     && listening.revision === revBeforeEar && listening.audition === 'with a drum crossfade', JSON.stringify(listening));
   await strip.getByRole('button', { name: 'Stop' }).click();
 
+  const pageReply = await tell('Make an HTML preview of the handoff');
+  check('Producer creates an offline Eclipse page', /Eclipse is ready/.test(pageReply), pageReply);
+  const download = page.waitForEvent('download', { timeout: 5000 });
+  await page.getByRole('link', { name: /Download Eclipse HTML/ }).click();
+  const file = join(dataDir, 'eclipse.html');
+  await (await download).saveAs(file);
+  const player = await browser.newPage({ viewport: { width: 390, height: 844 } });
+  await player.context().setOffline(true);
+  await player.goto(new URL('file://' + file).href);
+  await player.waitForSelector('#play:enabled', { timeout: 5000 });
+  check('download opens blind offline on a phone', await player.evaluate(() =>
+    document.documentElement.scrollWidth <= innerWidth && !document.body.innerText.includes('crossfade')
+    && takes.length === 2 && takes.every(t => t.buffer.duration > 0)));
+  await player.click('#play');
+  await player.waitForTimeout(350);
+  await player.keyboard.press('2');
+  await player.waitForSelector('#choose:enabled', { timeout: 3000 });
+  await player.click('#choose');
+  check('both rendered takes are revealed without editing the project',
+    /as planned/.test(await player.innerText('#note')) && /crossfade/.test(await player.innerText('#note'))
+    && await page.evaluate(() => window.__arrangement.session.edit.revision) === revBeforeEar);
+  await player.close();
+
   // Take over while the next take is being measured: nothing new lands, the input returns.
   const sourceHash = () => page.evaluate(() => {
     let h = 0;

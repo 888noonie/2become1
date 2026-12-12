@@ -2618,6 +2618,21 @@ def _resolve_cfg(model: str | None, think: str, env: Mapping[str, str] | None,
 
 _BAR_WORDS = ("one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
               "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen")
+_ECLIPSE_TOOL = {"type": "function", "function": {
+    "name": "create_preview_page",
+    "description": (
+        "When asked for a standalone HTML listening page or downloadable audio preview, "
+        "build a local Eclipse file with embedded audio. Use alone. The musician saves it. "
+        "This does not play, edit, reveal the order or create new takes."
+    ),
+    "parameters": {"type": "object", "properties": {
+        "source": {"type": "string", "enum": ["auto", "mix", "handoff"],
+                   "description": "Use mix for the current arrangement alone, handoff for the "
+                                  "measured pair, auto for a pinned comparison or default preview."},
+    }, "additionalProperties": False},
+}}
+
+
 _TRIO_TOOL = {"type": "function", "function": {
     "name": "propose_requested_mix",
     "description": "Prepare the three named passages for comparison in the Studio.",
@@ -2753,6 +2768,10 @@ def run(
         # as section, clip and lane ids are enumerated. A handle minted by an
         # earlier round is offered in the next one.
         tools = [_TRIO_TOOL] if trio is not None else tool_schemas(loop.source_handles())
+        eclipse_ready = (trio is None and loop.project.get("eclipseReady") is True
+                         and not loop._action_count() and loop.await_analysis is None)
+        if eclipse_ready:
+            tools.append(_ECLIPSE_TOOL)
         payload: dict[str, Any] = {
             "model": cfg["model"],
             "stream": False,
@@ -2791,6 +2810,20 @@ def run(
             "tool_calls": calls,
         }
         messages.append(assistant)
+        # A listening request is terminal. Never run accompanying edits or
+        # transport calls, even if the model bundled them in the same answer.
+        if any(_call_parts(call)[0] == "create_preview_page" for call in calls):
+            args = _call_parts(calls[0])[1]
+            valid = (isinstance(args, dict) and not args.keys() - {"source"}
+                     and args.get("source", "auto") in ("auto", "mix", "handoff"))
+            if not eclipse_ready or len(calls) != 1 or not valid:
+                result = loop.result("Eclipse needs audio and a separate request.")
+                result["actions"] = []
+                return result
+            loop._step("create_preview_page", args, ok=True, summary="Requested a standalone HTML preview")
+            result = loop.result("")
+            result["actions"] = [{"type": "create_preview_page", **args}]
+            return result
         for call in calls:
             name, args = _call_parts(call)
             if trio is not None:

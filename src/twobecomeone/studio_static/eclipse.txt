@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>Eclipse · 2Become1</title>
+<style>
+* { box-sizing:border-box }
+body {
+  margin:0; color:#f6f4ff; font:16px/1.5 system-ui; text-align:center;
+  background:radial-gradient(ellipse at 50% 30%,#26213e,transparent 65%),#090910;
+  min-height:100svh; display:grid; place-items:center;
+}
+main { width:min(92vw,510px); padding:24px 0; --light:#ffba87 }
+main.blue { --light:#71eddf }
+header,small { font:600 11px monospace; letter-spacing:.2em; color:#c5badf }
+.sky {
+  height:clamp(110px,25svh,240px); display:grid; place-items:center;
+  background:radial-gradient(1px 1px at 12% 33%,#fff,transparent) 0 0/71px 59px,
+             radial-gradient(1px 1px at 70% 60%,#ccc,transparent) 0 0/109px 83px;
+}
+.sun {
+  height:67%; aspect-ratio:1; position:relative; border-radius:50%;
+  background:var(--light); box-shadow:0 0 44px -5px var(--light);
+}
+.sun::after {
+  content:""; position:absolute; inset:0; border-radius:50%; transform:translateX(9%);
+  background:radial-gradient(circle at 60% 45%,#080812 48%,#231f34 95%);
+}
+.blue .sun::after { transform:translateX(-9%) }
+@media(prefers-reduced-motion:no-preference) {
+  .sun,.sun::after { transition:all .38s ease }
+}
+h1 { font:normal clamp(36px,7vw,56px) Georgia; margin:0; letter-spacing:-.04em }
+p { color:#cbc7da; margin:8px 0 18px; overflow-wrap:anywhere }
+.row { display:flex; gap:10px; margin:10px 0 }
+button {
+  background:#201f30; border:1px solid #454359; border-radius:16px;
+  font:600 16px system-ui; color:inherit; min-height:52px; flex:1; cursor:pointer
+}
+button[aria-pressed=true] { color:var(--light); border-color:currentColor; background:#171622 }
+button:disabled { opacity:.52; cursor:default }
+button:focus-visible { outline:3px solid white; outline-offset:2px }
+#play { background:#d6caff; color:#191426; flex:2 }
+#choose { background:transparent; width:100%; border:0; color:#dfd6ff }
+progress { width:100%; height:6px; accent-color:var(--light) }
+footer { color:#aaa6bf; font-size:13px }
+</style>
+<main>
+<header>2BECOME1　 /　 ECLIPSE</header>
+<div class="sky" aria-hidden="true"><div class="sun"></div></div>
+<h1></h1>
+<p id="note" role="status">Preparing your private listening room…</p>
+<div class="row">
+<button id="a" aria-pressed="true" disabled>01　Ember</button>
+<button id="b" aria-pressed="false" disabled>02　Tide</button>
+</div>
+<progress aria-label="Playback position" value="0"></progress>
+<div class="row">
+<button id="play" disabled>Play</button>
+<button id="reset" disabled>Restart</button>
+</div>
+<button id="choose" disabled>Pick Ember & reveal</button>
+<footer>Space to play or pause · 1 / 2 to switch<br>Matched by integrated loudness · Offline</footer>
+</main>
+<script>
+const [title, ...takes] = null /*DATA*/;
+const $ = selector => document.querySelector(selector);
+$('h1').textContent = title;
+const play = $('#play'), reset = $('#reset'), choose = $('#choose');
+const keys = [$('#a'), $('#b')], names = ['Ember', 'Tide'];
+const note = $('#note'), progress = $('progress');
+const context = new AudioContext();
+const solo = takes.length === 1;
+if (!solo && crypto.getRandomValues(new Uint8Array(1))[0] & 1) takes.reverse();
+if (solo) {
+  keys[0].parentElement.style.display = 'none';
+  choose.hidden = true;
+  $('footer').textContent = 'Space to play or pause · Offline';
+}
+const target = Math.min(...takes.map(t => t.level));
+let selected = 0, winner = null, start = 0, sources = [], busy = false;
+const heard = new Set();
+const running = () => sources.length && context.state === 'running';
+
+function update() {
+  $('main').classList.toggle('blue', selected === 1);
+  keys.forEach((key,i) => key.setAttribute('aria-pressed', String(i === selected)));
+  play.textContent = running() ? 'Pause' : sources.length ? 'Resume' : 'Play';
+  reset.disabled = busy || !sources.length;
+  choose.disabled = heard.size < 2;
+  choose.textContent = winner === null ? 'Pick ' + names[selected] + ' & reveal' : 'Shuffle & try again';
+  note.textContent = solo ? takes[0].name : winner === null
+    ? 'Switch between both takes, then choose your favourite.'
+    : 'You picked ' + names[winner] + ' · ' + takes[winner].name +
+      '　/　' + names[1-winner] + ' · ' + takes[1-winner].name;
+}
+
+function begin() {
+  for (const old of sources) { old.onended = null; old.stop(); old.disconnect(); }
+  sources = takes.map(t => {
+    const source = context.createBufferSource();
+    source.buffer = t.buffer;
+    source.connect(t.gain);
+    return source;
+  });
+  start = context.currentTime + .035;
+  progress.value = 0;
+  sources[0].onended = () => {
+    sources = [];
+    progress.value = progress.max;
+    update();
+  };
+  for (const source of sources) source.start(start, 0, progress.max);
+}
+
+play.onclick = async () => {
+  if (busy) return;
+  busy = true;
+  reset.disabled = true;
+  try {
+    if (running()) await context.suspend();
+    else {
+      await context.resume();
+      if (!sources.length) begin();
+    }
+    busy = false;
+    update();
+  } catch {
+    busy = false;
+    note.textContent = 'Playback unavailable. Reload to retry.';
+  }
+};
+reset.onclick = begin;
+keys.forEach((key,i) => key.onclick = () => {
+  if (solo || selected === i) return;
+  selected = i;
+  const now = context.currentTime;
+  takes.forEach((take,j) => {
+    const param = take.gain.gain;
+    param.cancelScheduledValues(now);
+    param.setTargetAtTime(i === j ? take.scale : 0, now, .006);
+  });
+  update();
+});
+choose.onclick = () => {
+  if (winner !== null) return location.reload();
+  winner = selected;
+  update();
+};
+document.addEventListener('keydown', event => {
+  if (event.altKey || event.ctrlKey || event.metaKey) return;
+  const button = {'1':keys[0], '2':keys[1], ' ':play}[event.key];
+  if (!button || (solo && button !== play)) return;
+  event.preventDefault();
+  if (!event.repeat) button.click();
+});
+
+Promise.all(takes.map(async (take,i) => {
+  const bytes = Uint8Array.from(atob(take.audio), c => c.charCodeAt(0));
+  take.buffer = await context.decodeAudioData(bytes.buffer);
+  take.scale = 10 ** ((target - take.level) / 20);
+  take.gain = context.createGain();
+  take.gain.gain.value = i ? 0 : take.scale;
+  take.gain.connect(context.destination);
+})).then(() => {
+  const lengths = takes.map(t => t.buffer.duration);
+  if (Math.abs(lengths[0] - lengths[1]) > .05) throw Error();
+  progress.max = Math.min(...lengths);
+  for (const button of [...keys,play]) button.disabled = false;
+  update();
+  setInterval(() => {
+    if (!running()) return;
+    progress.value = Math.max(0, context.currentTime - start);
+    if (progress.value > .05 && !heard.has(selected)) {
+      heard.add(selected);
+      update();
+    }
+  }, 100);
+}).catch(() => note.textContent = 'Use two playable exports within 50 ms of the same length.');
+</script>
+</html>

@@ -299,6 +299,7 @@ export function mountTakeCompare({ createContext, beforePlay = () => {}, canStar
     },
     clear() { stop(); pair = null; verdict = null; result.textContent = ''; render(); },
     stop,
+    previewPair: () => pair,
     get playing() { return Boolean(audio); },
     get offered() { return pair ? { requestId: pair.requestId, projectGeneration: pair.projectGeneration, labels: pair.takes.map((t) => t.label), onLanes: pair.onLanes, span: pair.span } : null; },
     get verdict() { return verdict; },

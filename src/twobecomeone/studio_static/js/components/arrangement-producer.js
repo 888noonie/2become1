@@ -1,3 +1,4 @@
+import { eclipseExport, previewRequest } from './eclipse-export.js';
 // js/components/arrangement-producer.js — the AI Producer inside the arrangement.
 //
 // OPERATION FULL HOUSE, Stage D. The accepted Hear it / Hear mine / Keep /
@@ -522,6 +523,8 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
   const restore = h('button', { type: 'button', class: 'button', text: 'Restore previous arrangement', title: 'Put the lanes back as they were before I took the decks', hidden: true });
   const direct = h('div', { class: 'daw__ins-actions daw__direct', role: 'group', 'aria-label': 'Direct the Producer', hidden: true }, [tryAnother, moreEnergy, prevVocal, takeOver]);
   const ask = h('button', { type: 'button', class: 'button', text: 'Ask for an idea' });
+  const makePage = h('button', { type: 'button', class: 'button', text: 'HTML preview',
+    title: 'Download an offline listening page. Say “Pin this mix for Eclipse” before an edit to compare versions.' });
   const askClip = h('button', { type: 'button', class: 'button', text: 'Ask for a clip idea' });
   const hear = h('button', { type: 'button', class: 'button', text: 'Hear it' });
   const keep = h('button', { type: 'button', class: 'button button--primary', text: 'Keep it' });
@@ -562,6 +565,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
       chat.line('you', `By ear I prefer the take ${verdict.preferred}${verdict.blind ? ' (blind)' : ''}.`);
     },
   });
+  const eclipse = eclipseExport(session, compare);
   container.replaceChildren(h('section', { class: 'daw__producer-card', 'aria-label': 'AI Producer' }, [
     h('h3', { class: 'daw__ins-title', text: 'AI Producer' }),
     h('p', { class: 'daw__ins-sub', text: 'You play, jam together, or hand me the decks. Hear it, compare it with yours, then keep it or go back. Your own moves always win.' }),
@@ -572,12 +576,13 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     restore,
     modelLine,
     chat.root,
+    eclipse.link,
     h('div', { class: 'daw__ins-actions' }, [hear, keep, reject]),
     details,
     status,
     compare.el,
     heardBox,
-    h('div', { class: 'daw__ins-actions daw__producer-examples' }, [ask, askClip]),
+    h('div', { class: 'daw__ins-actions daw__producer-examples' }, [ask, askClip, makePage]),
   ]));
 
   /** `owner` (an operation's guard) is remembered so only it may clear its own words. */
@@ -743,6 +748,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
   container.ownerDocument.defaultView.addEventListener(EXCLUSIVE_PLAY_EVENT, onExclusivePlay);
 
   function sync() {
+    eclipse.sync();
     // The session transport and the comparison never sound together.
     if (compare.playing && session.isPlaying?.()) compare.stop();
     // Another project is open or opening: these takes belong to the last one.
@@ -755,6 +761,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     for (const c of [...conv.cards]) if (!cardStands(c)) closeCard(c);
     noteHandBeds();
     const ready = session.state.clips.length > 0;
+    makePage.disabled = !ready || conv.busy || Boolean(session.pendingTransitions);
     ask.disabled = !ready;
     askClip.disabled = !ready;
     for (const [button, on] of [[youPlay, conv.mode === 'you-play'], [jam, conv.mode === 'jam'], [decks, conv.mode === 'decks']]) {
@@ -1049,6 +1056,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
   // to the Producer, so Take over and Take back still act while a turn runs (the
   // chat holds only TYPED non-urgent text while busy). The draft in the box stays.
   const speak = (phrase) => submitText(phrase);
+  makePage.addEventListener('click', () => speak('Make an HTML preview'));
   takeBack.addEventListener('click', () => speak('Take back'));
   tryAnother.addEventListener('click', () => speak('Try another arrangement'));
   moreEnergy.addEventListener('click', () => speak('More energy'));
@@ -2144,7 +2152,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     // Offer both takes to the ear only for the measurement that described this
     // write, still in this project, for this request.
     const compareLine = report?.ok && request.current() && audition.comparePair && compare.offer(audition.comparePair)
-      ? ' You can hear both takes round the handoff under Compare by ear; the lanes stay as they are.'
+      ? ' You can hear both takes round the handoff under Compare by ear; the lanes stay as they are. Ask “Make an HTML preview of the handoff” for an offline blind comparison.'
       : '';
     return `${plan.title}. ${reading.count} measurable checks held: both songs are in it, ${handoff}, and no pitch was applied.${audition.line}${keptLine}${sparedLine}${layerLine}${issue}${unsure}${compareLine} ${heardWord}`;
   }
@@ -2697,11 +2705,12 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     const pick = chat.selection();
     const asked = { think: pick.think, ...(pick.model ? { model: pick.model } : {}) };
     const startedAt = Date.now();
+    const previewRevision = session.edit.revision;
     try {
       answer = await json('/api/producer/agent', {
         method: 'POST', headers: { 'content-type': 'application/json' },
         // Send the source table and its allocation watermark on every turn.
-        body: JSON.stringify({ message, project: { ...project, ...sourceTable() }, history: chat.history.forModel(), ...asked }),
+        body: JSON.stringify({ message, project: { ...project, ...sourceTable(), eclipseReady: Boolean(session.state.clips.length) }, history: chat.history.forModel(), ...asked }),
         signal: conv.turnAbort?.signal,
       });
     } catch (err) {
@@ -2732,6 +2741,15 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     plan.reads = banksRead(plan.steps, project);
     plan.reply = String(answer?.reply || '').trim() || (plan.actions.length ? '' : 'I looked, and have nothing to change.');
     const show = showFor(plan);
+    if (plan.actions.some(action => action?.type === 'create_preview_page')) {
+      if (plan.actions.length !== 1 || !guard.still() || previewRevision !== session.edit.revision) {
+        show('Please ask for a fresh HTML preview on its own.', 'is-local');
+      } else {
+        const text = await eclipse.create(plan.actions[0].source ?? 'auto', guard.still);
+        if (guard.still()) show(text, 'is-local');
+      }
+      return true;
+    }
     if (conv.mode === 'you-play' && plan.actions.length > 0) {
       show(`${plan.reply} You play is on, so I have not placed or changed anything.`.trim(), 'is-agent');
       return true;
@@ -3955,6 +3973,13 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
       // the model reads. Read again for the Converse fallback.
       const describe = describeNow;
       let { groups, spec, project } = describe();
+      const preview = previewRequest(message);
+      if (preview) {
+        conv.asking = false;
+        say('Preparing Eclipse…');
+        answer(await eclipse.create(preview, sameProject));
+        return;
+      }
       const local = localCommand(message, project);
       if (local?.transport && typeof session[local.transport] === 'function') {
         let reply;
@@ -4142,6 +4167,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     dispose: () => {
       container.ownerDocument.defaultView.removeEventListener(EXCLUSIVE_PLAY_EVENT, onExclusivePlay);
       compare.clear();
+      eclipse.clear();
       conv.epoch += 1;
       if (conv.wait) { conv.wait.abort.abort(); retireWait('the panel closed'); }
       idea?.compose?.stage.clear();
