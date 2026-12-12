@@ -13,11 +13,17 @@ mashups. Both store state in SQLite and keep media in a managed local directory.
 The name is a deliberately cheesy nod to the Spice Girls. The engine is general
 purpose: bring audio you own or have permission to remix.
 
-## Development status
+## Your first Studio session
 
-Active. Development ran from August to September 2026 (roughly 100 commits),
-with a docs commit in October 2026. Version 0.3.0 is declared in `pyproject.toml`,
-but no Git tag or GitHub release exists; treat it as a source version.
+1. Start the web Studio using the install instructions below. In **Library**, open **+** and add a recording. You can play the full mix while separation runs. An imported set of four aligned WAVs also works.
+2. In **Studio → Performance**, choose a recording for each bank, load its stems and press Play. Solo a lane or use the crossfader to hear how the two recordings sit together. An entry nudge moves one bank earlier or later on the next Play.
+3. Open **Arrangement** to work on the eight-lane timeline. Use **Bring in stems** for a bank, or **Use in Arrangement** for one library stem. Choose the lane and bar, then trim, move, slip or draw levels. These controls work with the model offline.
+4. With a tool-capable Producer, try “Put the second chorus vocals of Recording X over drums from Recording Y and bass from Recording Z at bar 9.” Substitute three exact Library titles. The Studio offers the second vocal chorus and the first analysed drums and bass sections. Add “and make them fit” to request a project-tempo fit. For a local Ollama model, start Studio with `TWOBECOMEONE_PRODUCER_AGENT=1` and select the installed model in the Producer panel. **Hear it** applies the idea so you can audition it with Play. **Hear mine** restores your version for comparison. **Keep it** accepts the edit, and **Undo** takes it back. Check the named sources and sections on the card.
+
+   For a free-form request, try “Use chorus 2 vocals from Recording X. Find the most steadily active drums from Recording Y and bass from Recording Z. Fit the rhythm to the project and keep the vocals at natural speed.” The Producer can compare local waveform peaks across complete sections of each separated stem. This helps avoid quiet intros and isolated hits. Check the rhythm by ear with **Hear it**.
+5. Name your arrangement and press **Save**. After a refresh, select it under **Saved arrangements** and press **Open**. **Export WAV** saves the arrangement and downloads a stereo 24-bit, 48 kHz bounce. Keep the local library with your saved arrangements so the media references resolve.
+
+The [arrangement guide](docs/full-house-daw.md) covers clip editing, playback and export. The [environment guide](docs/environments.md) explains how to set up an engineering worktree or a Studio with Demucs.
 
 ## What demonstrably works
 
@@ -49,22 +55,12 @@ but no Git tag or GitHub release exists; treat it as a source version.
 - Upload names are never used as storage paths, audio suffixes are allow-listed,
   and the Studio binds to loopback unless network access is explicitly enabled.
 
-## Experimental, incomplete, or planned
+## Working limits
 
-- Deck audition on the FUN pads is singleton: starting Lead B stops Foundation A,
-  and the saved blend is not a live crossfader. Three-bus live mixing is planned,
-  not shipped. The sidebar queue can place a library track on a live deck and
-  remember an EQ cut until that deck's tone stage opens.
-- The sidebar queue lasts for the browser session only. Separation of a new
-  import is offline preparation, not live stem streaming. A request to loop a
-  vocal does not start separation.
-- The proposed stem stack (four separated loops as one committed layer) is only
-  a prototype at `design/stem_crate_fun_mock.html`; it persists and renders nothing.
-- Producer access, live warping, and multiple committed layers remain deferred.
-- FUN pads update the saved render plan. Multi-source live mixing, loops,
-  stutter, and reverse need a future engine boundary.
-- Beat and downbeat positions are suggestions, not phrase or chorus detection.
-- Torrent search is an experimental CLI-only helper and is not in the Studio UI.
+- Performance starts both banks on one clock. Use your ears to judge groove and phrase alignment. In Arrangement, Fit uses the measured or entered source tempo.
+- Arrangement export currently accepts up to 32 clips. Project files store references to local media. The sidebar queue and loaded Performance banks last for the current browser session.
+- Producer results depend on the selected model and its ability to use tools. The Studio reports missing sources, unavailable models and refused actions in the conversation.
+- Torrent search is an experimental CLI-only helper.
 
 ## Install, run, inspect
 
@@ -102,19 +98,13 @@ backend, so a static host could only show the interface.
 
 ## Tests and build evidence
 
-Observed before this change: CI passed on its last six runs across two jobs.
-`test` runs the Python suite, the JavaScript unit suite, and a wheel/sdist
-build check; `browser-e2e` drives the Studio in Chromium at desktop and mobile
-sizes. CI builds and verifies both a wheel and an sdist from the files under
-`tests/`.
-
-The changelog claims 427 Python tests (1 skipped) and 30/30 inherited browser
-acceptance; those figures were not re-run for this README.
+CI runs the Python and JavaScript suites, checks the distribution archives and exercises Studio controls in Chromium. Run the commands from an engineering worktree with the development dependencies installed.
 
 ```bash
 .venv/bin/pytest -q
 npm ci && npm test
-npm run test:browser    # needs system Chromium
+npm run test:browser    # needs Chromium
+node tests/browser/abracadabra_journey.js --instrumental
 ```
 
 Agent notes for the library, the sidebar, and separation tests are in

@@ -113,10 +113,12 @@ try {
   check('Escape leaves Draw levels', (await pressed()) === 'false');
   const curve = JSON.stringify(await pts(2));
   b = await laneBox(1);
-  const drums = await page.locator('.daw__lane[data-track="1"] .daw__clip').boundingBox();
-  await page.mouse.move(drums.x + drums.width / 2, drums.y + drums.height / 2);
+  const drumClip = page.locator('.daw__lane[data-track="1"] .daw__clip');
+  await drumClip.hover({ position: { x: 40, y: 24 } });
+  const drums = await drumClip.boundingBox();
+  await page.mouse.move(drums.x + 40, drums.y + 24);
   await page.mouse.down();
-  await page.mouse.move(drums.x + drums.width / 2 + 4 * ppb, drums.y + drums.height / 2, { steps: 8 });
+  await page.mouse.move(drums.x + 40 + 4 * ppb, drums.y + 24, { steps: 8 });
   await page.mouse.up();
   const moved = (await st()).clips.find((c) => c.trackIndex === 1);
   check('a clip drag moves the clip by one bar', moved.timelineStartBeat === 4, moved.timelineStartBeat);
@@ -292,7 +294,8 @@ try {
   check('the curve is back on A Bass for the layout checks', (await pts(2)).length === 3);
 
   // 10. Layouts: phone width and 200 % text, with Draw levels on.
-  await page.keyboard.press('g');
+  if (await pressed() !== 'true') await page.getByRole('button', { name: 'Draw levels' }).click();
+  check('Draw levels is active for the phone audit', await pressed() === 'true');
   await page.setViewportSize({ width: 390, height: 844 });
   await page.waitForTimeout(300);
   await page.getByRole('button', { name: 'Draw levels' }).scrollIntoViewIfNeeded();

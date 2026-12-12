@@ -8,7 +8,7 @@ Status:
   end).
 
 The Golden Ear is accepted and merged to local `main` (`0caf7d5`), and this branch
-starts from it. Nothing here is built yet.
+starts from it. The implementation and audit fixes landed on local main through `7e53dd9`.
 
 **Principles (PM, binding).**
 - The Producer waits for information. It never silently queues intent and never
@@ -106,6 +106,8 @@ A **stem passport** (`stem-passport/v1`) is what `stem_passages` returns and wha
   receives the resolved numbers, not the model's restatement of them.
 - The model never sees fingerprints.
 
+Each resolved compose part carries `stemSampleRate` from its validated role file. An instrumental recording can supply drums or bass using full-mix analysis. Its timing uses that stem file’s rate even when the cached analysis has no vocal-stem rate.
+
 **Three accuracies, reported separately and never conflated:**
 
 | Accuracy | What | Claim |
@@ -122,8 +124,14 @@ A **stem passport** (`stem-passport/v1`) is what `stem_passages` returns and wha
   rows for existing Selector tools; this is not an opaque-ID boundary for search.
   Center/sides is never listed as vocals/stems.
 - **`stem_passages` (new, read).**
-  - Args: `source`, `role`, and one of `section` (enum id), `label` ("chorus 2"), or
-    `lyric`.
+  - Args: `source`, `role`, and one of `section` (enum id), `label` ("chorus 2"),
+    `lyric` or `activity="steady"`. The activity selector uses the local stem waveform
+    cache, generating peaks on a cache miss. It compares the lower quartile of
+    absolute bin peaks across complete sections with at least four full bins.
+    The floor is 3% of the stem maximum or 0.003 full scale, whichever is higher.
+    Median and then length break ties. The winning section ID follows the usual
+    passport validation. Only the passage metadata goes to the model.
+    `ACTIVITY_UNAVAILABLE` ends the search and asks the musician for a new selection.
   - Returns passports, or a typed refusal: `ROLE_UNAVAILABLE`, `NOT_SEPARATED`,
     `ANALYSIS_MISSING`, `LYRIC_UNCERTAIN` (score < 0.8, asked about, not placed).
   - Calls `listening.for_track(compute=False)`, `apply_corrections`, `find_lyric` and

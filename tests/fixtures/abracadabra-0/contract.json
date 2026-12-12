@@ -146,6 +146,7 @@
       {
         "passport": "P1",
         "source": "S1",
+        "stemSampleRate": 48000,
         "trackId": "trk-vocal",
         "stemSetId": "set-vocal",
         "title": "Recording X",
@@ -171,6 +172,7 @@
       {
         "passport": "P2",
         "source": "S2",
+        "stemSampleRate": 48000,
         "trackId": "trk-drums",
         "stemSetId": "set-drums",
         "title": "Recording Y",
@@ -196,6 +198,7 @@
       {
         "passport": "P3",
         "source": "S3",
+        "stemSampleRate": 48000,
         "trackId": "trk-bass",
         "stemSetId": "set-bass",
         "title": "Recording Z",

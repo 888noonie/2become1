@@ -3534,6 +3534,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
       try {
         const scratch = new EditEngine({ project: session.edit.snapshot() });
         scratch.run({ name: 'batch', args: { commands: batch.commands } });
+        say('Measuring the proposed mix before preview…');
         measured = await measureComposition(scratch.snapshot(), built.composed, stage);
       } catch (err) {
         measured = null;

@@ -71,7 +71,7 @@ class ArrangementStore:
 
     def list(self) -> dict:
         items = []
-        for path in sorted(self.root.glob("*.json")):
+        for path in sorted(self.root.glob("[a-z0-9]*.json")):
             try:
                 envelope = json.loads(path.read_text(encoding="utf-8"))
             except (OSError, ValueError):
@@ -98,13 +98,13 @@ class ArrangementStore:
         label = name if isinstance(name, str) and name.strip() else arrangement_id
         if len(label) > 120:
             raise ValidationError("arrangement name must be at most 120 characters", code="ARRANGEMENT_NAME_INVALID")
-        if not path.exists() and len(list(self.root.glob("*.json"))) >= MAX_SAVED:
+        if not path.exists() and len(list(self.root.glob("[a-z0-9]*.json"))) >= MAX_SAVED:
             raise ConflictError(f"at most {MAX_SAVED} saved arrangements", code="ARRANGEMENT_LIMIT")
         envelope = {"id": arrangement_id, "name": label.strip(), "savedAt": time.time(), "project": document}
         text = json.dumps(envelope, separators=(",", ":"), sort_keys=True)
         if len(text.encode("utf-8")) > MAX_BYTES:
             raise PayloadTooLargeError("arrangement is larger than 1 MiB", code="ARRANGEMENT_TOO_LARGE")
-        fd, temp = tempfile.mkstemp(dir=self.root, prefix=".save-", suffix=".json")
+        fd, temp = tempfile.mkstemp(dir=self.root, prefix=".save-", suffix=".tmp")
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 handle.write(text)

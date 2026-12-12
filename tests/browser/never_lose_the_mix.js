@@ -141,7 +141,10 @@ try {
   await desk.waitFor();
   const selectA = desk.locator('select[aria-label="Track for group A"]');
   await selectA.focus();
-  await page.waitForFunction(() => document.querySelectorAll('select[aria-label="Track for group A"] option').length > 2);
+  await page.waitForFunction(() => {
+    const names = [...document.querySelectorAll('select[aria-label="Track for group A"] option')].map(o => o.textContent);
+    return names.includes('lead-fixture.wav') && names.includes('paper-lanterns.wav');
+  });
   const ids = await selectA.evaluate((sel) => Object.fromEntries([...sel.options].map((o) => [o.textContent, o.value])));
   const idA = ids['lead-fixture.wav'];
   const idB = ids['paper-lanterns.wav'];

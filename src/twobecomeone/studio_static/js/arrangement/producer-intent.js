@@ -603,7 +603,7 @@ function clipCommands(state, clipId, want, load) {
  * start in the stem file), the in-point inside it and the source length.
  */
 export function passageSource(analysis, group, stem, passage, { lengthBars = null, exact = false } = {}) {
-  const rate = analysis.stemSampleRate;
+  const rate = group.stemSampleRate ?? analysis.stemSampleRate;
   if (!Number.isInteger(rate) || rate <= 0) return { refusal: "I can't place that exactly: the stem's sample rate is unknown." };
   const stemSetId = group.stemSetId ?? analysis.stemSetId;
   if (!stemSetId) return { refusal: 'That song has no separated stems to take a part from.' };
@@ -924,7 +924,7 @@ export const COMPOSE_LANE_ROLES = Object.freeze({
 });
 const COMPOSE_ACTION_KEYS = ['type', 'why', 'parts'];
 const COMPOSE_REQUIRED = ['passport', 'source', 'trackId', 'stemSetId', 'title', 'role', 'section', 'startSec', 'endSec', 'bars', 'lane', 'bar', 'speed'];
-const COMPOSE_OPTIONAL = ['gainDb', 'fadeIn', 'fadeOut', 'bpm', 'bpmSource'];
+const COMPOSE_OPTIONAL = ['stemSampleRate', 'gainDb', 'fadeIn', 'fadeOut', 'bpm', 'bpmSource'];
 const COMPOSE_SECTION_KEYS = ['id', 'name', 'basis', 'confidence'];
 const AWAIT_KEYS = ['type', 'source', 'trackId', 'title'];
 const nonEmpty = (v) => typeof v === 'string' && v.trim().length > 0;
@@ -977,6 +977,9 @@ export function validateComposeAction(action) {
     const fadeOut = raw.fadeOut ?? 0;
     if (!(NUMBER(gainDb) && gainDb >= -24 && gainDb <= 24)) return invalid(`part ${at}: gain must be within ±24 dB`, { part: at });
     for (const [k, v] of [['fadeIn', fadeIn], ['fadeOut', fadeOut]]) if (!(NUMBER(v) && v >= 0 && v <= 64)) return invalid(`part ${at}: ${k} is not valid`, { part: at });
+    if (raw.stemSampleRate !== undefined && !(Number.isSafeInteger(raw.stemSampleRate) && raw.stemSampleRate > 0)) {
+      return invalid(`part ${at}: the stem sample rate is invalid`, { part: at });
+    }
     const bpm = raw.bpm ?? null;
     const bpmSource = raw.bpmSource ?? null;
     if (bpm !== null && !(NUMBER(bpm) && bpm > 0)) return invalid(`part ${at}: bpm is not valid`, { part: at });
@@ -1026,7 +1029,7 @@ export function composeSpec(parts, { bpb, clipIds, hand = [] }) {
       song: part.lane.startsWith('A') ? 'A' : 'B',
       stem: part.role,
       source: {
-        handle: part.source, trackId: part.trackId, stemSetId: part.stemSetId, title: part.title, bpmSource: part.bpmSource,
+        stemSampleRate: part.stemSampleRate, handle: part.source, trackId: part.trackId, stemSetId: part.stemSetId, title: part.title, bpmSource: part.bpmSource,
       },
       nativeBpm: part.bpm,
       laneIndex: composeLaneIndex(part.lane),

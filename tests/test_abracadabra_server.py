@@ -75,8 +75,8 @@ def _write_stem(path: Path) -> Path:
 
 
 def _track(service: StudioService, root: Path, name: str, *, bpm: float,
-           tonic: str, mode: str, freq: float, entered: bool = False) -> dict:
-    source = _write_audio(root / f"{name.replace(' ', '-').lower()}.wav", freq=freq)
+           tonic: str, mode: str, freq: float, entered: bool = False, seconds: float = 5.0) -> dict:
+    source = _write_audio(root / f"{name.replace(' ', '-').lower()}.wav", freq=freq, seconds=seconds)
     with source.open("rb") as handle:
         track = service.ingest(handle, source.name, source_kind="local")
     with service._connect() as conn:
@@ -452,6 +452,7 @@ def test_the_three_source_composition_matches_the_fixture(library):
     assert action["why"] == "Chorus 2 vocal from X over Y's drums and Z's bass."
     assert len(action["parts"]) == 3
 
+    assert [part["stemSampleRate"] for part in action["parts"]] == [22050] * 3
     first, second, third = action["parts"]
     assert first["trackId"] == library["ids"]["x"]
     assert first["stemSetId"] == library["sets"]["x"]
@@ -715,6 +716,40 @@ def test_rebuilt_analysis_under_same_key_revokes_passport(library, selector):
     assert out["actions"] == []
 
 
+def test_steady_passage_uses_the_requested_stem_and_replays_section(library, monkeypatch):
+    def waveform(stem_set_id, role):
+        assert (stem_set_id, role) == (library["sets"]["y"], "drums")
+        # One loud hit, two equally steady verses, then a louder incomplete outro.
+        levels = [1] + [0] * 15 + [0.2] * 32 + [0.9] * 4
+        return {"duration_sec": 52, "peaks": [[-v, v] for v in levels]}
+
+    monkeypatch.setattr(library["service"], "stem_waveform", waveform)
+    daemon = FakeDaemon(
+        calls(tool("stem_passages", source="S2", role="drums", activity="steady")),
+        calls(tool("place_passages", parts=[
+            {"passport": "P1", "lane": "B2", "bar": 1, "speed": "natural"},
+        ], why="Steady drums")),
+        says("Ready."),
+    )
+    result = _run(library, daemon, "find steady drums", _project(_three_sources(library)))
+    assert result["actions"], result["steps"]
+    assert result["actions"][0]["parts"][0]["section"]["id"] == "s2"
+
+
+@pytest.mark.parametrize("peak", [0, 0.001, float("nan")])
+def test_steady_passage_refuses_unusable_levels(library, monkeypatch, peak):
+    monkeypatch.setattr(library["service"], "stem_waveform", lambda *_: {
+        "duration_sec": 56, "peaks": [[-peak, peak]] * 56,
+    })
+    daemon = FakeDaemon(calls(tool("stem_passages", source="S2", role="drums", activity="steady")))
+    result = _run(library, daemon, "find steady drums", _project(_three_sources(library)))
+    assert not result["actions"]
+    assert len(daemon.requests) == 1
+    assert "Which section" in result["reply"]
+    reason = "sustained activity" if math.isfinite(peak) else "could not measure"
+    assert reason in str(result["steps"])
+
+
 def test_a_correction_after_resolve_is_stale_and_a_fresh_resolve_wins(library):
     """A3: PASSAGE_STALE after the musician's correction; the correction wins."""
     service = library["service"]
@@ -859,6 +894,28 @@ def _four_passage_compose(library, parts: list[dict], why: str = "a test idea"):
     return daemon, out
 
 
+def test_named_composition_resolves_passports_on_the_server(library):
+    daemon = FakeDaemon(calls(tool("propose_requested_mix")))
+    request = ("Put the second-chorus vocals of Recording X over the drums from Recording Y "
+               "and the bass from Recording Z at bar 17, and make them fit.")
+    result = _run(library, daemon, request, _project())
+    assert [t["function"]["name"] for t in daemon.requests[0]["tools"]] == ["propose_requested_mix"]
+    parts = result["actions"][0]["parts"]
+    assert [p["role"] for p in parts] == ["vocals", "drums", "bass"]
+    assert [p["trackId"] for p in parts] == [library["ids"][k] for k in "xyz"]
+    assert [p["section"]["id"] for p in parts] == ["s3", "s1", "s1"]
+    assert all(p["bar"] == 17 and p["speed"] == "fit" for p in parts)
+
+
+def test_unrecognised_tail_does_not_activate_named_composition(library):
+    daemon = FakeDaemon(says("What change do you want?"))
+    request = ("Put second chorus vocals of Recording X over drums from Recording Y "
+               "and bass from Recording Z then delete a clip")
+    result = _run(library, daemon, request, _project())
+    assert all(t["function"]["name"] != "propose_requested_mix" for t in daemon.requests[0]["tools"])
+    assert result["actions"] == []
+
+
 def test_a_fourth_part_refuses_the_whole_composition(library):
     parts = _three_parts() + [dict(_three_parts()[0], lane="A4", bar=9)]
     _daemon, out = _four_passage_compose(library, parts)
@@ -868,6 +925,15 @@ def test_a_fourth_part_refuses_the_whole_composition(library):
     assert_shape(out["refused"][0], [FIXTURE["refusalShape"]["example"]], "refused")
     assert out["refused"][0]["code"] == "TOO_MANY_PARTS"
     assert "3 parts" in out["refused"][0]["error"]
+
+
+@pytest.mark.parametrize(("field", "value"), [("gainDb", -30), ("bar", 1.5)])
+def test_compose_refuses_values_the_editor_cannot_apply(library, field, value):
+    parts = _three_parts()
+    parts[1][field] = value
+    _, result = _four_passage_compose(library, parts)
+    assert result["actions"] == []
+    assert result["refused"][0]["tool"] == "place_passages"
 
 
 def test_the_same_lane_twice_refuses_whole_and_names_the_part(library):

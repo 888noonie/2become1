@@ -746,7 +746,7 @@ def tool_schemas(sources: list[str] | None = None) -> list[dict]:
             "description": (
                 "Find a passage inside ONE stem (vocals, drums, bass or other) of one "
                 "recording already analysed in this session. Read-only. Give exactly one "
-                "of section, label or lyric. It returns a passport for each passage to "
+                "of section, label, lyric or activity. It returns a passport for each passage to "
                 "quote back to place_passages. It never starts an analysis and never "
                 "plays anything."
             ),
@@ -760,6 +760,8 @@ def tool_schemas(sources: list[str] | None = None) -> list[dict]:
                             "description": "A section id from track_sections, e.g. s7."},
                 "label": {"type": "string",
                           "description": "A section name such as 'chorus 2'."},
+                "activity": {"type": "string", "enum": ["steady"],
+                             "description": "Choose the section with the most sustained signal in this stem."},
                 "lyric": {"type": "string",
                           "description": "Words the musician quoted; the Studio searches "
                                          "its own transcript."},
@@ -780,12 +782,12 @@ def tool_schemas(sources: list[str] | None = None) -> list[dict]:
                                            "description": "A passport from stem_passages."},
                               "lane": {"type": "string", "enum": list(LANE_ROLE_BY_ID),
                                        "description": "A1-A4 or B1-B4; it must hold the passage's role."},
-                              "bar": {"type": "number",
+                              "bar": {"type": "integer",
                                       "description": "The 1-based bar where the passage starts."},
                               "speed": {"type": "string", "enum": ["fit", "natural"],
                                         "description": "Fit to the project tempo, or the recording's own speed."},
                               "gainDb": {"type": "number",
-                                         "description": "Passage gain in dB (-48 to 24)."},
+                                         "description": "Passage gain in dB (-24 to 24)."},
                               "fadeIn": {"type": "number",
                                          "description": "Fade in, in beats (0 to 64)."},
                               "fadeOut": {"type": "number",
@@ -826,8 +828,9 @@ HOW YOU CHOOSE
 - Sections and labels are estimates from the audio unless a tool says the musician named them. Call them estimates.
 
 STEMS AND SOURCES
+- For vocals from one named recording over drums or bass from other recordings, even with empty banks, start by calling search_library once per title. Use the returned source handles to call stem_passages for each requested role. Then call place_passages once. Leave both banks as they are.
 - Each recording already in the session has a source handle (S1, S2 ...) in the LIBRARY SOURCES block. A handle names one recording; A and B name whatever song is in that bank. Never ask the musician for a handle or a track id.
-- Use stem_passages to take a passage from one role of one recording. Give exactly one of a section id, a section name or quoted words, and read the passport it returns.
+- Use stem_passages to take a passage from one role of one recording. Give exactly one selector: section id, label, lyric or activity. For steady or active parts, or drums and bass without a specified section, use activity="steady". It ranks sustained waveform peaks locally, without measuring groove or timing. Respect explicit sections. If a requested steady part has no sustained activity, report that and ask for a different source or a specific section. Never silently substitute a named section. Read the returned passport.
 - Use place_passages with one to three passports. A passage goes on the lane that holds its own role (vocals on a vocals lane, drums on a drums lane), each part on a different lane. Quote the passage numbers exactly; if one part fails, the whole composition is refused, so read the error and ask again.
 - stem_passages never starts an analysis. If it says a recording has not been listened to yet, tell the musician it needs analysing first; do not place anything.
 
@@ -1336,6 +1339,45 @@ class _Loop:
                 "title": record["title"],
             }
 
+    def _steady_section(self, analysis: dict, stem_set_id: str, role: str) -> str:
+        """Rank complete sections by lower-quartile stem peak, resisting isolated hits."""
+        try:
+            waveform = self.service.stem_waveform(stem_set_id, role)
+            duration = float(waveform["duration_sec"])
+            peaks = []
+            for low, high in waveform["peaks"]:
+                if not math.isfinite(low) or not math.isfinite(high):
+                    raise ValueError
+                peaks.append(max(abs(low), abs(high)))
+            if not peaks or not math.isfinite(duration) or duration <= 0:
+                raise ValueError
+        except (UserError, OSError, KeyError, TypeError, ValueError):
+            raise _ToolError(f"could not measure the {role} waveform", code="ACTIVITY_UNAVAILABLE") from None
+
+        bins_per_second = len(peaks) / duration
+        # Ignore very quiet bleed and require several independent bins.
+        threshold = max(0.003, max(peaks) * 0.03)
+        best_id = None
+        best_score = None
+        for section in analysis.get("sections") or []:
+            start = _number(section.get("startSec"))
+            end = _number(section.get("endSec"))
+            if start is None or end is None or not 0 <= start < end <= duration:
+                continue
+            first = math.ceil(start * bins_per_second)
+            last = math.floor(end * bins_per_second)
+            values = sorted(peaks[first:last])
+            if len(values) < 4 or values[len(values) // 4] < threshold:
+                continue
+            score = (values[len(values) // 4], values[len(values) // 2], len(values))
+            if section.get("id") and (best_score is None or score > best_score):
+                best_score = score
+                best_id = section["id"]
+        if not best_id:
+            raise _ToolError(f"no complete {role} section showed sustained activity",
+                             code="ACTIVITY_UNAVAILABLE")
+        return best_id
+
     def _passages(self, args: dict) -> tuple[dict, str]:
         """OPERATION ABRACADABRA: passports for one stem of one recording."""
         record = self.resolve_source(args.get("source"))
@@ -1354,10 +1396,10 @@ class _Loop:
                 f"“{record['title']}” has no {role} file in this stem set",
                 code="ROLE_UNAVAILABLE",
             )
-        selectors = [name for name in ("section", "label", "lyric")
+        selectors = [name for name in ("section", "label", "lyric", "activity")
                      if isinstance(args.get(name), str) and args[name].strip()]
         if len(selectors) != 1:
-            raise _ToolError("give exactly one of section, label or lyric")
+            raise _ToolError("give exactly one of section, label, lyric or activity")
 
         track_id = record["trackId"]
         stem_set_id = record["stemSetId"]
@@ -1382,6 +1424,12 @@ class _Loop:
 
         selector = selectors[0]
         wanted = _text(args.get(selector), 120 if selector == "lyric" else 80)
+        if selector == "activity":
+            if wanted != "steady":
+                raise _ToolError("activity must be steady")
+            # Pin the chosen section for the same stale-passport checks as an explicit id.
+            wanted = self._steady_section(analysis, stem_set_id, role)
+            selector = "section"
         section, start, end, bars = self._select_passage(analysis, selector, wanted)
 
         view = self._section_view(section)
@@ -1529,17 +1577,20 @@ class _Loop:
                     code="LANE_ROLE_MISMATCH",
                 )
             bar = _strict_number(raw.get("bar"))
-            if bar is None or not 1 <= bar <= 999:
-                raise _ToolError(f"{label}: bar must be a bar number from 1")
+            if bar is None or not 1 <= bar <= 999 or not bar.is_integer():
+                raise _ToolError(f"{label}: bar must be a whole number from 1 to 999")
             speed = raw.get("speed", "natural")
             if speed not in ("fit", "natural"):
                 raise _ToolError(f'{label}: speed is "fit" or "natural"')
-            gain = self._bounded(raw.get("gainDb", 0), -48, 24, "gainDb", label)
+            gain = self._bounded(raw.get("gainDb", 0), -24, 24, "gainDb", label)
             fade_in = self._bounded(raw.get("fadeIn", 0), 0, 64, "fadeIn", label)
             fade_out = self._bounded(raw.get("fadeOut", 0), 0, 64, "fadeOut", label)
             self._still_available(record, label)
             self._fresh_fingerprint(record, label)
+            audio = self.service.stem_audio_path(record["stemSetId"], record["role"])
+            sample_rate = self.service._probe_audio_layout(audio)["sample_rate"]
             resolved.append({
+                "stemSampleRate": sample_rate,
                 "passport": passport_id,
                 "source": record["source"],
                 "trackId": record["trackId"],
@@ -1875,10 +1926,10 @@ class _Loop:
                 "genre": genres.get(item["id"]),
                 "duration_sec": _round(item.get("duration")),
             }
-            stems = self._match_stems(item)
-            if stems:
+            matches = self._match_stems(item)
+            if matches:
                 row["match"] = {"track": (item.get("match") or {}).get("track") is True,
-                                "stems": stems}
+                                "stems": matches}
             rows.append(row)
         bits: list[str] = []
         if role:
@@ -2068,7 +2119,7 @@ class _Loop:
         try:
             track = self.service.get_track(track_id)
         except UserError:
-            raise _ToolError("there is no track with that id in the library") from None
+            raise _ToolError("there is no track with that id in the library. Search for the recording by title with search_library. For individual stem parts, use the returned source handle with stem_passages") from None
         if track.get("deleted_at"):
             raise _ToolError("that track is in the trash")
         quad = self.quad(track_id)
@@ -2565,6 +2616,60 @@ def _resolve_cfg(model: str | None, think: str, env: Mapping[str, str] | None,
 # ------------------------------------------------------------------ entry point
 
 
+_BAR_WORDS = ("one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
+              "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen")
+_TRIO_TOOL = {"type": "function", "function": {
+    "name": "propose_requested_mix",
+    "description": "Prepare the three named passages for comparison in the Studio.",
+    "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+}}
+
+
+def _named_trio(loop: _Loop, text: str) -> tuple[list[str], int, str] | None:
+    """Recognise the release brief only when each complete title resolves uniquely."""
+    match = re.fullmatch(
+        r"put (?:the )?second[- ]chorus vocals (?:of|from) (.+?) over (?:the )?drums from "
+        rf"(.+?) and (?:the )?bass from (.+?)(?: at bar (\d+|{'|'.join(_BAR_WORDS)}))?"
+        r"(,? and make them fit)?[.!]?", text, re.IGNORECASE,
+    )
+    if not match:
+        return None
+    raw_bar = (match[4] or "1").lower()
+    bar = _BAR_WORDS.index(raw_bar) + 1 if raw_bar in _BAR_WORDS else int(raw_bar)
+    if not 1 <= bar <= 999:
+        return None
+    tracks = []
+    for title in match.group(1, 2, 3):
+        page = loop.service.list_tracks_page(query=title, status="active", limit=10)
+        # A truncated search cannot prove uniqueness.
+        exact = [item for item in page["items"] if item["name"].casefold() == title.casefold()]
+        if page["total"] > len(page["items"]) or len(exact) != 1:
+            return None
+        tracks.append(exact[0]["id"])
+    if len(set(tracks)) != 3:
+        return None
+    return tracks, bar, "fit" if match[5] else "natural"
+
+
+def _propose_named_trio(loop: _Loop, trio: tuple[list[str], int, str]) -> dict:
+    """Expand a single model tool call through the usual passport and compose validators."""
+    tracks, bar, speed = trio
+    parts = []
+    for track, role, lane in zip(tracks, ("vocals", "drums", "bass"), ("A1", "B2", "A3"), strict=True):
+        source = loop.mint_source(track)
+        if source is None:
+            return loop.result(f"I could not find usable stems for the {role} part. I placed nothing.")
+        selection = {"label": "chorus 2"} if role == "vocals" else {"section": "s1"}
+        result = json.loads(loop.call("stem_passages", {"source": source["handle"], "role": role, **selection}))
+        if "error" in result:
+            return loop.result(result["error"])
+        parts.append({"passport": result["passages"][0]["passport"], "lane": lane, "bar": bar, "speed": speed})
+    result = json.loads(loop.call("place_passages", {
+        "parts": parts, "why": "The second chorus vocal over the first analysed drums and bass sections.",
+    }))
+    return loop.result(result.get("error") or "The three passages are ready to compare.")
+
+
 def run(
     message: str,
     project: dict,
@@ -2627,6 +2732,7 @@ def run(
     )
     if dropped_producer_history:
         loop.early_notes.append(CLOUD_HISTORY_NOTE)
+    trio = _named_trio(loop, text)
     session = loop.session_text()
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": SYSTEM},
@@ -2635,11 +2741,18 @@ def run(
          "content": f"SESSION:\n{session}\n\nMUSICIAN'S REQUEST: {text}"},
     ]
 
+    if trio is not None:
+        messages[0]["content"] = (
+            "The musician named three exact library recordings and requested a composition. "
+            "Call propose_requested_mix with an empty object to prepare their idea. "
+            "The Studio checks the sections, files and lanes. It waits for the musician to keep it."
+        )
+
     for _round in range(MAX_ROUNDS):
         # The source enum is this session's real handles (plus A/B), exactly
         # as section, clip and lane ids are enumerated. A handle minted by an
         # earlier round is offered in the next one.
-        tools = tool_schemas(loop.source_handles())
+        tools = [_TRIO_TOOL] if trio is not None else tool_schemas(loop.source_handles())
         payload: dict[str, Any] = {
             "model": cfg["model"],
             "stream": False,
@@ -2669,6 +2782,8 @@ def run(
         calls = reply_message.get("tool_calls") or []
         if not isinstance(calls, list) or not calls:
             reply = _reply_text(reply_message.get("content"))
+            if trio is not None:
+                return loop.result(reply if reply.endswith("?") else "I did not prepare the three passages.")
             return loop.result(reply or "I checked the library and have no change to suggest.")
         assistant: dict[str, Any] = {
             "role": "assistant",
@@ -2678,9 +2793,19 @@ def run(
         messages.append(assistant)
         for call in calls:
             name, args = _call_parts(call)
+            if trio is not None:
+                if len(calls) == 1 and name == "propose_requested_mix" and args == {}:
+                    return _propose_named_trio(loop, trio)
+                reply = loop._refuse(name or "unknown", {}, "Use propose_requested_mix with an empty object.")
+            else:
+                reply = loop.call(name, args)
+                # A fallback section needs a musician's choice in a new turn.
+                if loop.steps and loop.steps[-1].get("code") == "ACTIVITY_UNAVAILABLE":
+                    reason = loop.steps[-1]["error"]
+                    return loop.result(f"{reason.capitalize()}. Which section or other recording should I use?")
             messages.append({
                 "role": "tool",
-                "content": loop.call(name, args),
+                "content": reply,
                 "tool_name": name or "unknown",
             })
 

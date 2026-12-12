@@ -63,6 +63,7 @@ test('missing or mistyped fields refuse the action', () => {
     (a) => { a.parts[0].role = 'guitar'; },
     (a) => { a.parts[0].startSec = 200; },
     (a) => { a.parts[0].gainDb = 40; },
+    (a) => { a.parts[0].stemSampleRate = 0; },
     (a) => { a.parts[0].section.basis = 'guess'; },
     (a) => { a.parts[0].bpm = null; }, // a fit needs a tempo
     (a) => { a.parts = []; },

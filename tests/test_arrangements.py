@@ -1,6 +1,7 @@
 """Saved Studio arrangements (OPERATION FULL HOUSE): save, list, reopen, guards."""
 from __future__ import annotations
 
+import pytest
 from fastapi.testclient import TestClient
 
 from twobecomeone.webapp import create_app
@@ -71,3 +72,24 @@ def test_size_limit(tmp_path):
     project["assets"]["asset-1"]["name"] = "x" * (1024 * 1024)
     response = client.put("/api/arrangements/big", json={"project": project})
     assert response.status_code == 413
+
+
+def test_failed_replacement_leaves_only_the_previous_save_visible(tmp_path, monkeypatch):
+    from twobecomeone import arrangements
+
+    store = arrangements.ArrangementStore(tmp_path)
+    store.save("mix", "Original", _project())
+    original = store.get("mix")
+    visible_during_save = []
+
+    def fail_replace(source, destination):
+        visible_during_save.extend(item["id"] for item in store.list()["items"])
+        raise OSError("simulated failed replace")
+
+    monkeypatch.setattr(arrangements.os, "replace", fail_replace)
+    with pytest.raises(OSError, match="simulated failed replace"):
+        store.save("mix", "New version", _project())
+
+    assert visible_during_save == ["mix"]
+    assert store.get("mix") == original
+    assert [p.name for p in store.root.iterdir()] == ["mix.json"]

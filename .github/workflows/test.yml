@@ -44,6 +44,8 @@ jobs:
       # harness reuses the system Chromium; CI caches its own known build via
       # the full playwright CLI (playwright-core has no install command).
       - run: npx --yes playwright@1.62.1 install --with-deps chromium
+      - name: Three-recording Producer composition with instrumental bass
+        run: node tests/browser/abracadabra_journey.js --instrumental --freeform
       - name: Browser E2E (desktop)
         run: node tests/browser/run.js --viewport 1280x800 --out tests/browser/artifacts
       - name: Browser E2E (mobile)

@@ -77,8 +77,11 @@ test('A2: the first heard sample is startFrame / sampleRate to 1e-9 s, and the r
 });
 
 test('A2: the stem keeps its OWN rate (44.1 kHz): the first heard sample is round(start x 44100) / 44100', async () => {
-  const docs = recordings({ rate: 44100 });
-  const m = await mounted({ onAgent: () => composeAnswer(), docs });
+  const docs = recordings();
+  docs['trk-bass'].stemSampleRate = null; // full-mix analysis has no vocal stem
+  const action = composeAction();
+  for (const part of action.parts) part.stemSampleRate = 44100;
+  const m = await mounted({ onAgent: () => composeAnswer(action), docs });
   const said = await m.tell(ASK);
   hear(m);
   for (const [lane, startSec] of [[0, 81.412], [5, 40], [2, 32.5]]) {

@@ -194,26 +194,27 @@ try {
     { left: halves[0].sourceOffsetSec, right: halves[1].sourceOffsetSec });
   // Trim the right half's start by one bar with its start handle.
   const right = halves[1];
-  await page.locator(`.daw__clip[data-clip-id="${right.id}"]`).scrollIntoViewIfNeeded();
-  const rightBox = await page.locator(`.daw__clip[data-clip-id="${right.id}"]`).boundingBox();
-  await page.locator(`.daw__clip[data-clip-id="${right.id}"]`).click({ position: { x: 40, y: 30 } });
-  await page.mouse.move(rightBox.x + 3, rightBox.y + 40);
-  await page.mouse.down();
-  await page.mouse.move(rightBox.x + 3 + 2 * ppb, rightBox.y + 40);
-  await page.mouse.move(rightBox.x + 3 + 4 * ppb, rightBox.y + 40);
-  await page.mouse.up();
+  const rightClip = page.locator(`.daw__clip[data-clip-id="${right.id}"]`);
+  await rightClip.click({ position: { x: 40, y: 30 } });
+  async function dragTrim(edge, deltaBeats) {
+    const handle = rightClip.locator(`[data-grip="${edge}"]`);
+    await handle.scrollIntoViewIfNeeded();
+    await handle.hover();
+    const rect = await handle.boundingBox();
+    const x = rect.x + rect.width / 2;
+    const y = rect.y + rect.height / 2;
+    await page.mouse.down();
+    await page.mouse.move(x + deltaBeats * ppb, y, { steps: 4 });
+    await page.mouse.up();
+  }
+  await dragTrim('start', 4);
   st = await state();
   const trimmed = st.clips.find((c) => c.id === right.id);
   check('4. trimming the start moves start and source offset together (one bar)',
     trimmed.timelineStartBeat === 148 && Math.abs(trimmed.sourceOffsetSec - (right.sourceOffsetSec + 4 * spb)) < 1e-6,
     { start: trimmed.timelineStartBeat, offset: trimmed.sourceOffsetSec, expected: right.sourceOffsetSec + 4 * spb });
   // Trim the end handle back by two bars.
-  const tb = await page.locator(`.daw__clip[data-clip-id="${right.id}"]`).boundingBox();
-  await page.mouse.move(tb.x + tb.width - 3, tb.y + 40);
-  await page.mouse.down();
-  await page.mouse.move(tb.x + tb.width - 3 - 4 * ppb, tb.y + 40);
-  await page.mouse.move(tb.x + tb.width - 3 - 8 * ppb, tb.y + 40);
-  await page.mouse.up();
+  await dragTrim('end', -8);
   st = await state();
   const endTrim = st.clips.find((c) => c.id === right.id);
   // The end edge snaps to the bar grid (Snap: Bar), two bars earlier.
