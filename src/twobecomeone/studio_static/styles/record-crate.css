@@ -99,7 +99,7 @@
   display: flex; align-items: center; justify-content: space-between; gap: 8px;
   padding: max(12px, env(safe-area-inset-top, 0px)) 16px 8px; border-bottom: 1px solid var(--console-brass-edge);
 }
-.record-crate-sheet__title { margin: 0; font-family: Georgia, 'Times New Roman', serif; font-weight: normal; font-size: 24px; color: var(--console-ivory); }
+.record-crate-sheet__title { margin: 0; font-family: var(--font-sans); font-weight: 650; font-size: 24px; color: var(--console-ivory); }
 .record-crate-sheet__body { flex: 1; overflow-y: auto; padding: 12px 16px max(16px, env(safe-area-inset-bottom, 0px)); }
 .record-crate-sheet .record-crate__expand { display: none; }
 

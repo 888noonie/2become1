@@ -7,21 +7,21 @@
 
 :root {
   color-scheme: dark;
-  --console-ambient: #243b39;
+  --console-ambient: #1c1935;
   --console-shadow-light: #0004;
-  --console-enamel: #203d3c;
-  --console-enamel-dark: #142e30;
-  --console-enamel-light: #28433f;
-  --console-groove: #b1cbb33a;
-  --console-ivory: #fff3d8;
-  --console-brass-edge: #786748;
-  --console-brass-warm: #3a3529;
-  --console-brass-dark: #201f1b;
-  --console-parchment: #e0d7c5;
-  --console-bridge-light: #2c4040;
-  --console-bridge-dark: #1d2e2f;
+  --console-enamel: #242042;
+  --console-enamel-dark: #141527;
+  --console-enamel-light: #252342;
+  --console-groove: #c0c6ff45;
+  --console-ivory: #f8f8ff;
+  --console-brass-edge: #33344a;
+  --console-brass-warm: #1b1c30;
+  --console-brass-dark: #10111c;
+  --console-parchment: #c0c4db;
+  --console-bridge-light: #212438;
+  --console-bridge-dark: #161927;
   --console-strip-light: #ffffff05;
-  --console-sleeve: #233a38;
+  --console-sleeve: #1c2032;
   --console-shadow-deep: #0009;
 
 
@@ -32,21 +32,21 @@
   --color-waiting: #efc284;
   --color-danger: #ffa0a5;
   --color-ghost: #e8c887;
-  --color-action: #f3d299;
-  --color-action-hover: #fff;
-  --color-background: #0a1314;
-  --color-surface: #152325;
-  --color-surface-raised: #213235;
-  --color-surface-hover: #304547;
-  --color-well: #0d191b;
-  --color-text: #faf4e9;
-  --color-muted: #b9c9c6;
-  --color-border: #394e50;
-  --color-control-border: #738584;
-  --color-focus: #f9d798;
+  --color-action: #bcaaff;
+  --color-action-hover: #d8ceff;
+  --color-background: #090a11;
+  --color-surface: #131521;
+  --color-surface-raised: #202335;
+  --color-surface-hover: #30344a;
+  --color-well: #0d0f1a;
+  --color-text: #f5f6ff;
+  --color-muted: #b1b7ce;
+  --color-border: #303447;
+  --color-control-border: #545b75;
+  --color-focus: #d5c6ff;
   --color-backdrop: rgb(7 9 12 / 76%);
-  --color-anchor-bg: rgb(114 214 194 / 13%);
-  --color-lead-bg: rgb(154 183 255 / 13%);
+  --color-anchor-bg: rgb(255 175 134 / 13%);
+  --color-lead-bg: rgb(120 221 210 / 13%);
   --color-waiting-bg: rgb(239 194 132 / 12%);
   --color-success-bg: rgb(154 214 163 / 12%);
   --color-danger-bg: rgb(255 160 165 / 12%);
@@ -77,9 +77,9 @@
 
   /* ---- Radii ---- */
   --radius-sm: 4px;
-  --radius-md: 6px;
-  --radius-lg: 9px;
-  --radius-xl: 12px;
+  --radius-md: 9px;
+  --radius-lg: 14px;
+  --radius-xl: 16px;
   --radius-pill: 999px;
 
   /* ---- Shadows ---- */

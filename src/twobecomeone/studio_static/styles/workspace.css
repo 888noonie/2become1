@@ -65,7 +65,7 @@
   padding: 12px 16px; border-bottom: 1px solid var(--console-brass-edge);
 }
 .workspace-sheet__head .button { min-height: var(--target-min); min-width: var(--target-min); }
-.workspace-sheet__title { margin: 0; font-family: Georgia, 'Times New Roman', serif; font-weight: normal; font-size: 24px; color: var(--console-ivory); }
+.workspace-sheet__title { margin: 0; font-family: var(--font-sans); font-weight: 650; font-size: 24px; color: var(--console-ivory); }
 .workspace-sheet__body { flex: 1; overflow-y: auto; overscroll-behavior: contain; padding-bottom: max(16px, env(safe-area-inset-bottom, 0px)); }
 .workspace-sheet__body > .desk-rail { border-left: 0; border-top: 0; background: none; }
 .workspace-sheet .record-crate__expand { display: none; }

@@ -29,6 +29,32 @@ import {
 
 /** Fired by whichever Studio instrument starts playing; the others stop. */
 export const EXCLUSIVE_PLAY_EVENT = 'twobecomeone:exclusive-play';
+
+// Static line art. It never reads the audio graph or represents signal levels.
+function consoleRibbon() {
+  const svg = (tag, attrs) => {
+    const node = document.createElementNS('http://www.w3.org/2000/svg', tag);
+    for (const [key, value] of Object.entries(attrs)) node.setAttribute(key, value);
+    return node;
+  };
+  const ribbon = svg('svg', {
+    class: 'console-ribbon', 'aria-hidden': 'true', viewBox: '0 0 640 90',
+    preserveAspectRatio: 'none', fill: 'none', 'stroke-width': 0.9,
+  });
+  for (let i = 0; i <= 32; i++) {
+    const t = i / 32;
+    const color = t < 0.5 ? 'anchor' : 'lead';
+    const mix = Math.abs(t - 0.5) * 200;
+    ribbon.append(svg('path', {
+      stroke: `color-mix(in srgb, var(--color-${color}) ${mix}%, var(--color-action))`,
+      opacity: 0.68,
+      d: `M0 48 C100 ${-20 + 130*t} 160 ${120 - 130*t} 245 ${50 - 18*t}
+          S355 ${-80 + 250*t} 432 ${43 + 8*t}
+          S540 ${160 - 270*t} 650 ${6 + 66*t}`,
+    }));
+  }
+  return ribbon;
+}
 let deskInstance = 0;
 const STEM_ORDER = ['vocals', 'drums', 'bass', 'other', 'center', 'sides'];
 const QUAD_NAMES = ['vocals', 'drums', 'bass', 'other'];
@@ -440,7 +466,7 @@ export function mountStemDeskPanel({
 
   container.replaceChildren(root);
   replaceChildren(root, [
-    createElement('header', { class: 'console-heading' }, [title, crateOpen]),
+    createElement('header', { class: 'console-heading' }, [consoleRibbon(), title, crateOpen]),
     createElement('div', { class: 'console-body' }, [
       createElement('div', { class: 'console-banks' }, [
         groupControls,

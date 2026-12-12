@@ -150,18 +150,34 @@ try {
       await page.keyboard.press('ArrowRight');
     }
     if ([1440,390].includes(width)) {
-      await desk.getByRole('button',{name:'Ask for a proposal'}).click();
+      // The shell hosts the Producer in a sidebar or a phone sheet.
+      const sheet = !baseline && width === 390;
+      if (sheet) await page.locator('#sidebar-open').click();
+      const producer = baseline ? desk : page.locator(sheet ? 'dialog.workspace-sheet' : '#workspace-sidebar');
+      await producer.getByRole('button',{name:'Ask for a proposal'}).click();
       await save('proposal', false);
-      await desk.getByRole('button', { name: 'Preview', exact: true }).click();
+      await producer.getByRole('button', { name: 'Preview', exact: true }).click();
       if (!baseline) {
-        const details = desk.locator('.stem-desk__proposal-details');
+        const details = producer.locator('.stem-desk__proposal-details');
         assert.match(await details.innerText(), /Crossfader at 50% toward B/);
         assert.match(await details.innerText(), /Group A · 0 dB · entry 0 ms/);
         assert.match(await details.innerText(), /Drums open, 0 dB/);
       }
-      await desk.screenshot({path:out+'/'+width+'-preview.png'});
-      await desk.getByRole('button',{name:'Approve',exact:true}).click();
-      await desk.screenshot({path:out+'/'+width+'-approved.png'});
+      await producer.screenshot({path:out+'/'+width+'-preview.png'});
+      await producer.getByRole('button',{name:'Approve',exact:true}).click();
+      await producer.screenshot({path:out+'/'+width+'-approved.png'});
+      if (sheet) await page.keyboard.press('Escape');
+    }
+    if (!baseline && width === 1280) {
+      const controls = desk.locator('.stem-desk__lane-controls');
+      assert.ok(await controls.evaluateAll(rows => rows.length === 8 && rows.every(row =>
+        row.getBoundingClientRect().bottom <= innerHeight)), 'all eight channel controls fit on desktop');
+      await desk.locator('.source-options summary').first().click();
+      await page.getByLabel('Section start in seconds for group A').fill('999');
+      await page.getByRole('button', { name: 'Load stems A' }).click();
+      await desk.locator('.stem-desk__status').filter({ hasText: /past the end/i }).waitFor();
+      assert.equal(await controls.count(), 8, 'refused reload preserves both banks');
+      await save('refused-reload');
     }
     if (!baseline && width === 390) {
       await page.evaluate(() => { document.documentElement.style.zoom = '2'; });
