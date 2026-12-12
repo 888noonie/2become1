@@ -2,6 +2,8 @@
    Black Tie: deep enamel surfaces, copper A (--color-anchor), aqua B
    (--color-lead), the brightest marks reserved for signal and action. */
 
+@import url("arrangement-identity.css");
+
 .surface-switch {
   display: inline-flex;
   align-self: flex-start;
@@ -269,6 +271,47 @@
   background: var(--color-surface-raised); color: var(--color-text);
   border: 1px solid var(--color-action);
 }
+/* Lyric lens: a spirit-level bubble. Read-only and silent. */
+.daw__lens-grip {
+  position: absolute; right: 14px; top: 12px; z-index: 3; width: 44px; height: 44px; max-height: calc(100% - 8px);
+  display: grid; place-items: center; cursor: grab; touch-action: none; opacity: 0;
+  border-radius: 999px; border: 1px solid var(--color-action);
+  background: color-mix(in srgb, var(--color-surface-raised) 85%, transparent);
+}
+.daw__lens-grip::before {
+  content: ''; width: 26px; height: 8px; border-radius: 999px; border: 2px solid var(--color-action);
+  background: radial-gradient(circle at 50% 50%, var(--color-action) 0 2px, transparent 3px);
+}
+.daw__clip.is-selected .daw__lens-grip, .daw__clip:hover .daw__lens-grip, .daw__clip:focus-visible .daw__lens-grip { opacity: 0.95; }
+@media (pointer: coarse) { .daw__lens-grip { opacity: 0.9; } }
+.lyric-lens {
+  position: fixed; z-index: 40; min-width: 200px; max-width: min(92vw, 420px); padding: 8px 10px 10px;
+  display: grid; gap: 6px; touch-action: none; user-select: none; cursor: grab;
+  background: var(--color-surface-raised); color: var(--color-text);
+  border: 1px solid var(--color-action); border-radius: 12px; box-shadow: 0 6px 24px var(--console-shadow-deep);
+}
+.lyric-lens[hidden] { display: none; }
+.lyric-lens[data-mode='hold'] { cursor: grabbing; }
+.lyric-lens__vial {
+  position: relative; height: 16px; border-radius: 999px; border: 1px solid var(--color-muted);
+  background: linear-gradient(180deg, color-mix(in srgb, var(--color-action) 22%, transparent), transparent 70%);
+}
+.lyric-lens__mark { position: absolute; left: 50%; top: 2px; bottom: 2px; width: 14px; transform: translateX(-50%);
+  border-inline: 2px solid var(--color-muted); box-sizing: border-box; }
+.lyric-lens__dot {
+  position: absolute; top: 2px; width: 10px; height: 10px; margin-left: -5px; border-radius: 50%;
+  background: var(--color-action); transition: left 60ms linear;
+}
+.lyric-lens.is-level .lyric-lens__dot { box-shadow: 0 0 0 3px color-mix(in srgb, var(--color-action) 40%, transparent); }
+.lyric-lens__bars { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: 6px; }
+.lyric-lens__bar { min-width: 0; padding: 4px 6px; border-radius: 6px; border: 1px solid transparent; opacity: 0.75; }
+.lyric-lens__bar.is-current { opacity: 1; border-color: var(--color-action); }
+.lyric-lens__bar-no { display: block; font: 12px var(--font-mono); color: var(--color-muted); }
+.lyric-lens__words { display: flex; flex-wrap: wrap; gap: 2px 6px; font-size: 15px; line-height: 1.35; }
+.lyric-lens__word.is-unsure { font-style: italic; text-decoration: underline dotted; }
+.lyric-lens__none { color: var(--color-muted); }
+.lyric-lens__note, .lyric-lens__hint { margin: 0; font-size: 13px; color: var(--color-muted); }
+@media (prefers-reduced-motion: reduce) { .lyric-lens__dot { transition: none; } }
 .daw__timeline-wrap { min-width: 0; }
 .daw__tip { margin: var(--space-1) 0 0; font-size: 13px; color: var(--color-muted); min-height: 1.4em; }
 .daw__playhead, .daw__cue { position: absolute; top: 0; bottom: 0; left: 0; width: 0; pointer-events: none; z-index: 5; }
@@ -528,3 +571,19 @@
 .daw__compare-mark { position: absolute; top: -2px; bottom: -2px; width: 2px; background: var(--color-anchor); }
 .daw__compare-blind-label { display: inline-flex; gap: 6px; align-items: center; min-height: 44px; font-size: var(--text-sm); }
 .daw__compare-notes { margin: 0; padding-left: 18px; font-size: var(--text-sm); color: var(--color-muted); display: grid; gap: 2px; }
+
+.daw__snapshots[open] { flex-basis: 100%; min-width: 0; }
+.daw__snapshots summary { padding: 12px 4px; cursor: pointer; }
+.daw__snapshots :is(input, button) { max-width: 100%; overflow-wrap: anywhere; white-space: normal; }
+.lyric-lens__word.is-sounding { background: var(--color-action); color: var(--color-surface); border-radius: 4px; }
+.lyric-lens__word, .daw__lyric-controls { overflow-wrap: anywhere; }
+.daw__lyric-controls { min-width: 0; }
+.daw__lyric-controls summary { padding-block: 12px; color: var(--color-action); cursor: pointer; }
+.daw__lyric-controls select, .daw__lyric-controls textarea {
+  box-sizing: border-box; min-height: 44px; margin-bottom: 8px; border-radius: var(--radius-sm);
+  color: var(--color-text); background: var(--color-surface-raised); border: 1px solid var(--color-border);
+}
+@media (pointer: coarse) {
+  .daw__clip[data-lens] { overflow: clip; }
+  .daw__lens-grip { position: sticky; left: 14px; top: auto; margin: 14px 0 0 14px; }
+}

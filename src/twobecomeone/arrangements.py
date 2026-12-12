@@ -69,6 +69,14 @@ class ArrangementStore:
     def _path(self, arrangement_id: str) -> Path:
         return self.root / f"{_check_id(arrangement_id)}.json"
 
+    def snapshots(self, arrangement_id: str) -> ArrangementStore:
+        """Two slots per saved project, outside the Open menu."""
+        self.get(arrangement_id)
+        return ArrangementStore(self.root / "snapshots" / arrangement_id)
+
+    def delete(self, slot: str) -> None:
+        self._path(slot).unlink(missing_ok=True)
+
     def list(self) -> dict:
         items = []
         for path in sorted(self.root.glob("[a-z0-9]*.json")):

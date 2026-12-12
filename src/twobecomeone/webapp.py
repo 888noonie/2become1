@@ -27,7 +27,7 @@ from .common import NotFoundError, UserError
 from .contracts import TERMINAL_JOB_STATES
 from .http_safety import RequestSafetyMiddleware
 from .arrangements import ArrangementStore
-from . import listening, producer_agent, producer_brain
+from . import listening, producer_agent, producer_brain, stem_lyrics
 from .chorus_fit import rank_fit
 from .studio import RenderOptions, StudioService
 
@@ -197,6 +197,21 @@ class StemNamesPatchBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     names: dict[str, str | None] = Field(min_length=1, max_length=8)
+
+
+class StemLyricWord(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    w: str
+    start: float
+    end: float
+    p: float | None = None
+
+
+class StemLyricsPutBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    words: list[StemLyricWord] = Field(min_length=1, max_length=5000)
 
 
 class StemCrateCreateBody(BaseModel):
@@ -574,6 +589,23 @@ def create_app(data_dir: str | Path | None = None, *, bind_host: str | None = No
         """Set or clear display names without renaming media or paths."""
         return service.set_stem_names(stem_set_id, body.names)
 
+    @app.get("/api/stem-sets/{stem_set_id}/lyrics")
+    def get_stem_lyrics(stem_set_id: str):
+        """Owner words or cached local transcription of the vocals stem."""
+        return stem_lyrics.get_lyrics(service, stem_set_id)
+
+    @app.post("/api/stem-sets/{stem_set_id}/lyrics")
+    def compute_stem_lyrics(stem_set_id: str):
+        """Transcribe the vocals stem with the local model, if configured."""
+        return stem_lyrics.compute_lyrics(service, stem_set_id)
+
+    @app.put("/api/stem-sets/{stem_set_id}/lyrics")
+    def put_stem_lyrics(stem_set_id: str, body: StemLyricsPutBody):
+        """Store owner-supplied timed words (validated, persistent)."""
+        return stem_lyrics.put_lyrics(
+            service, stem_set_id, [w.model_dump(exclude_none=True) for w in body.words]
+        )
+
     @app.post("/api/stems/stage", status_code=201)
     def stage_stem_file(file: UploadFile = File(...)):
         """Stage one supplied stem file and return an opaque key.
@@ -613,6 +645,24 @@ def create_app(data_dir: str | Path | None = None, *, bind_host: str | None = No
                     service._resolve_staging_key(entry["staging_key"]).unlink(missing_ok=True)
                 except Exception:
                     pass
+            raise
+
+    @app.post("/api/tracks/{track_id}/stem-import/single", status_code=201)
+    def import_single_stem(track_id: str, body: StemImportEntry):
+        """Attach one owner-supplied stem under an explicit role.
+
+        The role is supplied with the file, including ``percussion``; nothing
+        is inferred. No separation job or model call starts. A failed commit
+        removes the staged input instead of leaving an orphan.
+        """
+        entry = body.model_dump()
+        try:
+            return service.import_single_stem(track_id, entry)
+        except Exception:
+            try:
+                service._resolve_staging_key(entry["staging_key"]).unlink(missing_ok=True)
+            except Exception:
+                pass
             raise
 
     @app.get("/api/stems/{stem_set_id}/waveform")
@@ -699,6 +749,22 @@ def create_app(data_dir: str | Path | None = None, *, bind_host: str | None = No
     @app.put("/api/arrangements/{arrangement_id}")
     def save_arrangement(arrangement_id: str, body: ArrangementSaveBody):
         return arrangements.save(arrangement_id, body.name, body.project)
+
+    @app.get("/api/arrangements/{arrangement_id}/snapshots")
+    def list_snapshots(arrangement_id: str):
+        return arrangements.snapshots(arrangement_id).list()
+
+    @app.get("/api/arrangements/{arrangement_id}/snapshots/{slot}")
+    def get_snapshot(arrangement_id: str, slot: Literal["1", "2"]):
+        return arrangements.snapshots(arrangement_id).get(slot)
+
+    @app.put("/api/arrangements/{arrangement_id}/snapshots/{slot}")
+    def save_snapshot(arrangement_id: str, slot: Literal["1", "2"], body: ArrangementSaveBody):
+        return arrangements.snapshots(arrangement_id).save(slot, body.name, body.project)
+
+    @app.delete("/api/arrangements/{arrangement_id}/snapshots/{slot}", status_code=204)
+    def delete_snapshot(arrangement_id: str, slot: Literal["1", "2"]):
+        arrangements.snapshots(arrangement_id).delete(slot)
 
     # ------------------------------------------------------------------
     # The Listening Room: source analysis and the conversational Producer

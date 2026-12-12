@@ -86,6 +86,18 @@
 }
 
 /* The desk Producer steps aside while the Arrangement's own Producer is on the page. */
-.stem-desk__producer[data-away="true"] > :not(h3):not(.stem-desk__producer-away) { display: none; }
+.stem-desk__producer[data-away="true"] > :not(.stem-desk__producer-away) { display: none; }
 .stem-desk__producer-away { margin: 0; font-size: var(--text-sm); color: var(--color-muted); }
 .stem-desk__producer-away[hidden] { display: none; }
+
+.stem-desk__producer[data-away="true"] { padding: 10px; }
+.stem-desk__producer-away .daw__producer-card {
+  padding: 0; border: 0; background: none; color: var(--color-text);
+  min-width: 0; overflow-wrap: anywhere;
+}
+.stem-desk__producer-away :is(.daw__chat, .daw__producer-card) { grid-template-columns: minmax(0, 1fr); }
+.stem-desk__producer-away .daw__talk { flex-wrap: wrap; }
+.stem-desk__producer-away .daw__talk-input { flex: 1 0 100%; min-height: 6rem; }
+.stem-desk__producer-away :is(select, input, textarea, button) { max-width: 100%; min-width: 0; }
+.producer-expand { margin-bottom: 10px; width: 100%; }
+.workspace-sheet .producer-expand { display: none; }

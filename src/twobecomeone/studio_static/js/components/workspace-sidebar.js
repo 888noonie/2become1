@@ -85,17 +85,13 @@ export function mountWorkspaceSidebar({
   function syncContext() {
     const arranging = route === 'studio' && surface === 'arrangement';
     const away = !deskOnScreen();
-    contextLine.hidden = !away;
+    contextLine.hidden = !away || arranging;
     contextLine.textContent = !away ? '' : arranging
-      ? 'The Crate loads into the Performance desk, which keeps your banks and mix. The Arrangement has its own Producer on the page.'
+      ? 'The Crate loads into the Performance desk.'
       : 'These act on the Performance desk in Studio. It keeps your banks and mix while you are here.';
     aside.dataset.route = route;
     aside.dataset.context = arranging ? 'arrangement' : route;
-    // One Producer per page: on the Arrangement surface the page has its own,
-    // so the desk Producer's controls step aside. Its idea and Undo are kept.
-    railApi?.setProducerAway?.(arranging
-      ? 'The Arrangement has its own Producer on the page. The Performance desk’s Producer, and any idea it is holding, is here again on Performance or in Library, Activity and Engine.'
-      : '');
+    railApi?.setProducerAway?.(arranging);
     place();
     mirror();
   }
@@ -198,6 +194,7 @@ export function mountWorkspaceSidebar({
   }) || null;
 
   const host = {
+    arrangementProducer: createElement('div', { class: 'daw__producer' }),
     aside,
     attach(nextRail, api) {
       rail = nextRail;

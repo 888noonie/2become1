@@ -93,3 +93,23 @@ def test_failed_replacement_leaves_only_the_previous_save_visible(tmp_path, monk
     assert visible_during_save == ["mix"]
     assert store.get("mix") == original
     assert [p.name for p in store.root.iterdir()] == ["mix.json"]
+
+
+def test_snapshots_are_project_local_and_use_the_same_reference_guards(tmp_path):
+    client = _client(tmp_path)
+    base = "/api/arrangements/"
+    body = {"name": "Dry", "project": _project()}
+    slots = base + "song/snapshots"
+    assert client.put(slots + "/1", json=body).status_code == 404
+    for key in ("song", "other"):
+        assert client.put(base + key, json=body).is_success
+    for slot in ("1", "2"):
+        assert client.put(slots + "/" + slot, json=body).is_success
+    assert not client.put(slots + "/3", json=body).is_success
+    assert not client.put(slots + "/1", json={"project": _project("file:///abc")}).is_success
+    assert client.get(slots + "/1").json()["project"] == body["project"]
+    assert len(client.get(slots).json()["items"]) == 2
+    assert len(client.get(base.rstrip("/")).json()["items"]) == 2
+    assert client.get(base + "other/snapshots").json()["items"] == []
+    assert client.delete(slots + "/1").status_code == 204
+    assert client.get(slots + "/1").status_code == 404

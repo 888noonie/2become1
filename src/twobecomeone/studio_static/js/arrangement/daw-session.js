@@ -1,3 +1,4 @@
+import { beatsToSeconds } from './time-math.js';
 // js/arrangement/daw-session.js — the Studio arrangement session.
 //
 // OPERATION FULL HOUSE. One musician-facing session joins the pieces that were
@@ -978,6 +979,46 @@ export class DawSession {
     return doc;
   }
 
+  // Stage missing PCM privately. Check even a cached source against storage
+  // so a deleted stem cannot silently land in the next saved arrangement.
+  async prepareSnapshot(project, alive) {
+    const state = EditEngine.deserialize(JSON.stringify(project)).state;
+    const token = this.claim([]);
+    const staged = new Map();
+    const limits = Object.values(state.assets).some(a => a.source?.section === 'full')
+      ? DECODE_LIMITS.full : DECODE_LIMITS.section;
+    for (const asset of Object.values(state.assets)) {
+      const url = asset.bufferReference;
+      if (!alive() || !this.current(token)) throw new Error('The project changed.');
+      try {
+        if (this.buffers[url]) {
+          const response = await this.deps.fetchImpl(url, { headers: { Range: 'bytes=0-0' }, cache: 'no-store' });
+          await response.body?.cancel();
+          if (!response.ok) throw new Error('source missing');
+        } else {
+          await this.#decode(url, limits, undefined, token, { stage: staged, alive });
+        }
+      } catch (err) {
+        throw new Error(`Cannot load ${asset.name || asset.id}. ${errorText(err)}`);
+      }
+    }
+    if (!alive() || !this.current(token)) throw new Error('The project changed.');
+    return { state, staged, token, limits };
+  }
+
+  restoreSnapshot({ state, staged, token, limits }) {
+    if (!this.current(token)) throw new Error('The project changed.');
+    const added = [...staged.keys()].filter(url => !this.buffers[url]);
+    const bytes = added.reduce((sum, url) => sum + staged.get(url).bytes, this.decodedBytes);
+    if (bytes > limits.total) throw new Error('Insufficient decoded audio budget to keep Undo available.');
+    for (const url of added) this.#publish(url, staged.get(url));
+    const result = this.apply({ name: 'restoreSnapshot', args: { project: state } });
+    if (!result.ok) {
+      this.unpublish(added);
+      throw result.error;
+    }
+  }
+
   async listSaved() {
     const res = await this.deps.fetchImpl('/api/arrangements');
     if (!res.ok) throw new Error(`listing saved arrangements answered ${res.status}`);
@@ -1201,23 +1242,25 @@ export class DawSession {
    * OPERATION FIRST HEARING: bounce a CANDIDATE ProjectState (never this
    * session's own state object, and nothing is written to it) through the
    * export path — the same compileRenderPlan, renderOffline, Signalsmith and
-   * limiter — up to `endBeat`. Rendering always starts at arrangement frame 0
-   * and only the end is cut, so the excerpt agrees with the export over that
-   * span within render tolerance (the offline render is not bit-exact run to
-   * run; docs/first-hearing.md has the measured figure). `tracks` (lane indices) renders one lane group through the
-   * same chain, for measuring drums or vocals on their own. `maxRenderSeconds`
-   * optionally caps the frame-zero bounce, including limiter lookahead, before
-   * any offline output is allocated.
+   * limiter. Render from frame zero through endBeat to preserve effect
+   * history, then copy only the requested span for late starts. The prefix
+   * plus limiter lookahead must fit maxRenderSeconds. Filter tracks after
+   * compiling the complete mix so global solo remains effective.
    */
-  async renderExcerpt(state, { endBeat, tracks = null, staged = null, maxRenderSeconds = null } = {}) {
+  async renderExcerpt(state, {
+    startBeat = 0, endBeat, tracks = null, staged = null, maxRenderSeconds = null,
+  } = {}) {
     if (state === this.edit.state) throw new Error('render a candidate copy, not the live project');
     if (!state.clips.length) throw new Error('there is nothing on the lanes to measure');
     if (state.clips.length > EXPORT_CLIP_LIMIT) {
       throw new Error(`the offline bounce renders at most ${EXPORT_CLIP_LIMIT} clips at once; this candidate has ${state.clips.length}`);
     }
+    if (!Number.isFinite(startBeat) || startBeat < 0) throw new RangeError('startBeat must be a non-negative number');
+    if (!Number.isFinite(endBeat) || endBeat <= startBeat) throw new RangeError('endBeat must be later than startBeat');
     const plan = compileRenderPlan(state);
     const bpm = state.transport.masterBpm;
-    const endFrame = Math.max(1, Math.round(endBeat * (60 / bpm) * plan.sampleRate));
+    const startFrame = Math.round(beatsToSeconds(startBeat, bpm) * plan.sampleRate);
+    const endFrame = Math.max(startFrame + 1, Math.round(beatsToSeconds(endBeat, bpm) * plan.sampleRate));
     if (maxRenderSeconds !== null) {
       const maxFrames = Math.floor(maxRenderSeconds * Math.min(SAMPLE_RATE, plan.sampleRate));
       if (endFrame + limiterLookaheadFrames(plan) > maxFrames) {
@@ -1234,7 +1277,11 @@ export class DawSession {
       StretchFactory: this.deps.StretchFactory,
       clipFilter: keep ? (clip) => keep.has(clip.trackIndex) : null,
     });
-    return { l: audioBuffer.getChannelData(0), r: audioBuffer.getChannelData(1), sampleRate: plan.sampleRate, wallMs };
+    const channel = index => {
+      const pcm = audioBuffer.getChannelData(index);
+      return startFrame ? pcm.slice(startFrame, endFrame) : pcm;
+    };
+    return { l: channel(0), r: channel(1), sampleRate: plan.sampleRate, startFrame, endFrame, wallMs };
   }
 
   async dispose() {

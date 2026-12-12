@@ -1733,6 +1733,21 @@ def test_eclipse_is_conditional_exclusive_and_terminal(library):
     solo = FakeDaemon(calls(tool("create_preview_page", source="mix")))
     assert _run(library, solo, project=ready)["actions"] == [{"type": "create_preview_page", "source": "mix"}]
     assert "create_preview_page" in [t["function"]["name"] for t in solo.requests[0]["tools"]]
+    # The ruler selection is one of the validated modes; the browser owns its
+    # coordinates and refuses a missing, silent or overlong range itself.
+    selected = FakeDaemon(calls(tool("create_preview_page", source="selection")))
+    out = _run(library, selected, "preview this selection", project=ready)
+    assert out["actions"] == [{"type": "create_preview_page", "source": "selection"}]
+    coordinates = FakeDaemon(calls(tool("create_preview_page", source="selection", startBeat=4)))
+    assert _run(library, coordinates, project=ready)["actions"] == []
+    mode = next(t for t in selected.requests[0]["tools"]
+                if t["function"]["name"] == "create_preview_page")
+    assert mode["function"]["parameters"]["properties"]["source"]["enum"] == [
+        "auto", "mix", "handoff", "selection",
+    ]
+    # A mode outside that set is refused, with no action returned.
+    unknown = FakeDaemon(calls(tool("create_preview_page", source="full")))
+    assert _run(library, unknown, project=ready)["actions"] == []
     mixed = FakeDaemon(calls(request, tool("play")))
     assert _run(library, mixed, project=ready)["actions"] == []
     invalid = FakeDaemon(calls(tool("create_preview_page", winner="A")))

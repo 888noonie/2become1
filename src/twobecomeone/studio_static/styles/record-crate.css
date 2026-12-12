@@ -23,6 +23,7 @@
 
 /* Expanded: a 430 px panel over the right edge of the page. Not modal; the
  * desk underneath keeps its width and stays playable. */
+.desk-rail--expanded .stem-desk__producer-away,
 .desk-rail--expanded .desk-rail__crate {
   position: fixed; top: 0; right: 0; bottom: 0; width: min(430px, 100vw); z-index: 40; overflow-y: auto;
   padding: 16px 16px max(16px, env(safe-area-inset-bottom, 0px));

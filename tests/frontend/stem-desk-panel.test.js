@@ -2410,7 +2410,15 @@ test('Shell: an idea heard in Studio is kept from Library; the sidebar says wher
   window.dispatchEvent(new window.CustomEvent('twobecomeone:studio-surface', { detail: { surface: 'arrangement' } }));
   const producer = shell.aside.querySelector('.stem-desk__producer');
   assert.equal(producer.dataset.away, 'true');
-  assert.match(producer.querySelector('.stem-desk__producer-away').textContent, /Arrangement has its own Producer/);
+  const producerSlot = producer.querySelector(".stem-desk__producer-away .daw__producer");
+  assert.ok(producerSlot);
+  const expand = producer.querySelector(".producer-expand");
+  expand.click();
+  assert.equal(expand.textContent, "Collapse");
+  shell.aside.querySelector("[data-tab=crate]").click();
+  assert.equal(producer.hidden, true);
+  shell.aside.querySelector("button[data-tab=producer]").click();
+  assert.equal(producer.querySelector(".daw__producer"), producerSlot);
   window.dispatchEvent(new window.CustomEvent('twobecomeone:studio-surface', { detail: { surface: 'performance' } }));
   assert.equal(producer.dataset.away, 'false');
   assert.equal(producer.querySelector('.stem-desk__producer-away').hidden, true);

@@ -136,6 +136,14 @@ function requireSourceBounds(draft, clip, asset, sourceOffsetSec, durationBeats)
  * Every UI action and every AI Producer proposal funnels through here.
  */
 const COMMANDS = {
+  restoreSnapshot(draft, { project }) {
+    const { playheadBeat, isPlaying } = draft.transport;
+    const restored = deserializeProject(JSON.stringify(project));
+    for (const key of Object.keys(draft)) delete draft[key];
+    Object.assign(draft, restored);
+    Object.assign(draft.transport, { playheadBeat, isPlaying });
+  },
+
   loadStemToTrack(draft, args, h) {
     const { trackIndex, audioFile, nativeBpm, startBeat = 0 } = args;
     requireTrackIndex(trackIndex);
@@ -885,6 +893,9 @@ export class EditEngine {
     return this._revision ?? 0;
   }
 
+  get nextUndo() { return this._past.at(-1)?.label; }
+  get nextRedo() { return this._future.at(-1)?.label; }
+
   get historyDepth() {
     return { past: this._past.length, future: this._future.length };
   }
@@ -929,7 +940,9 @@ export class EditEngine {
     // no undo step and does not clear Redo.
     if (JSON.stringify(draft) === JSON.stringify(previous)) return { result, warnings, noop: true };
     this._state = draft;
-    this._past.push(previous);
+    const label = command.name === 'batch' ? 'grouped edits'
+      : command.name.replace(/^set(?=[A-Z])/, '').replace(/([a-z])([A-Z])/g, '$1 $2').toLowerCase();
+    this._past.push({ state: previous, label });
     if (this._past.length > HISTORY_LIMIT) this._past.shift();
     this._future = [];
     this._gesture = null;
@@ -1104,8 +1117,8 @@ export class EditEngine {
   undo() {
     if (!this._past.length) return false;
     const current = this._state;
-    this._future.push(current);
-    const restored = this._past.pop();
+    const { state: restored, label } = this._past.pop();
+    this._future.push({ state: current, label });
     this._gesture = null;
     this._revision = (this._revision ?? 0) + 1;
     // Live transport markers are not editing state: carry them forward.
@@ -1119,8 +1132,8 @@ export class EditEngine {
   redo() {
     if (!this._future.length) return false;
     const current = this._state;
-    this._past.push(current);
-    const restored = this._future.pop();
+    const { state: restored, label } = this._future.pop();
+    this._past.push({ state: current, label });
     this._gesture = null;
     this._revision = (this._revision ?? 0) + 1;
     restored.transport.playheadBeat = current.transport.playheadBeat;

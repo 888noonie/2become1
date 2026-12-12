@@ -337,7 +337,7 @@ try {
   const askVisibleOnArrangement = await sidebar.getByRole('button', { name: 'Ask for a proposal' }).isVisible().catch(() => false);
   const awayNote = await sidebar.locator('.stem-desk__producer-away').innerText().catch(() => '');
   check('B4. on the Arrangement surface the desk Producer steps aside for the page\'s own Producer',
-    !askVisibleOnArrangement && /Arrangement has its own Producer/.test(awayNote), awayNote);
+    !askVisibleOnArrangement && await sidebar.locator('.daw__talk-input').isVisible(), awayNote);
   await page.getByRole('button', { name: 'Performance', exact: true }).click();
 
   // Crate: search text, open row and tab survive Hide/reopen and navigation.

@@ -12,8 +12,8 @@
 
 import { createElement, replaceChildren } from '../dom.js';
 import {
-  discardStagedStems, get, importStemSet, listJobs, listStems, listTracks, patch,
-  stageStemFile, submitSeparation, watchJob,
+  discardStagedStems, get, importSingleStem, importStemSet, listJobs, listStems,
+  listTracks, patch, stageStemFile, submitSeparation, watchJob,
 } from '../api.js';
 import { createCrateSource } from '../record-crate.js';
 import { mountRecordCrate } from './record-crate-panel.js';
@@ -56,8 +56,9 @@ function consoleRibbon() {
   return ribbon;
 }
 let deskInstance = 0;
-const STEM_ORDER = ['vocals', 'drums', 'bass', 'other', 'center', 'sides'];
+const STEM_ORDER = ['vocals', 'drums', 'bass', 'other', 'percussion', 'center', 'sides'];
 const QUAD_NAMES = ['vocals', 'drums', 'bass', 'other'];
+const SINGLE_NAMES = ['vocals', 'drums', 'bass', 'other', 'percussion'];
 const GROUP_IDS = ['A', 'B'];
 const FALLBACK_NOTE = 'Fallback split: center and sides are channel separations, not isolated vocals or instruments.';
 const SECTION_SECONDS = new Set(['30', '60', '90']);
@@ -99,6 +100,7 @@ function stemLabel(name) {
     case 'drums': return 'Drums';
     case 'bass': return 'Bass';
     case 'other': return 'Other';
+    case 'percussion': return 'Percussion';
     case 'center': return 'Center (mid)';
     case 'sides': return 'Sides';
     default: return name;
@@ -216,6 +218,7 @@ export function mountStemDeskPanel({
   submitSeparationImpl = submitSeparation,
   stageStemFileImpl = stageStemFile,
   importStemSetImpl = importStemSet,
+  importSingleStemImpl = importSingleStem,
   discardStagedStemsImpl = discardStagedStems,
   watchJobImpl = watchJob,
   createDesk = (options) => new StemDesk(options),
@@ -411,7 +414,13 @@ export function mountStemDeskPanel({
   ]);
   // Shown instead of the desk Producer's controls while another Producer is
   // in charge of the page (the Arrangement surface has its own).
-  const producerAway = createElement('p', { class: 'stem-desk__producer-away', hidden: 'true' });
+  const arrangementMount = railHost?.arrangementProducer;
+  const producerExpand = createElement('button', {
+    type: 'button', class: 'button button--sm producer-expand', text: 'Expand',
+    'aria-expanded': 'false',
+  });
+  const producerAway = createElement('div', { class: 'stem-desk__producer-away', hidden: 'true' });
+  if (arrangementMount) producerAway.append(producerExpand, arrangementMount);
   producer.appendChild(producerAway);
 
   // The right column holds two tabs: Producer and Crate. They take turns in
@@ -775,6 +784,17 @@ export function mountStemDeskPanel({
     )).length;
     const importedCount = countFor('imported');
     const demucsCount = countFor('demucs');
+    const singleNames = SINGLE_NAMES.filter((stemName) => (
+      !QUAD_NAMES.includes(stemName)
+      && variants.some((variant) => variant && variant.name === stemName && variant.method === 'imported')
+    ));
+    if (importedCount === 0 && singleNames.length) {
+      say(
+        `${name} has an owner-supplied ${singleNames.map(stemLabel).join(' and ')} stem, `
+        + `which is not a complete separated set. Load ${groupId} plays the lane that exists.`,
+      );
+      return;
+    }
     if (importedCount > 0 && importedCount >= demucsCount) {
       say(`${name} has ${importedCount} of 4 imported stems. The imported set is incomplete; Load ${groupId} plays only the lanes that exist.`);
       return;
@@ -1586,12 +1606,39 @@ export function mountStemDeskPanel({
           input,
         ]);
       }),
+      createElement('hr', { class: 'stem-desk__import-separator' }),
+      createElement('p', {
+        class: 'dialog__description',
+        text:
+          'Or attach one stem on its own. Choose its role explicitly — Percussion is '
+          + 'never guessed from a Drums or Other file. A single stem is not a complete '
+          + 'separated set; it cannot make a track ready for four-lane playback.',
+      }),
+      createElement('div', { class: 'stem-desk__import-row' }, [
+        createElement('span', { class: 'stem-desk__group-label', text: 'Single stem' }),
+        createElement('select', {
+          class: 'select', 'aria-label': 'Role for the single stem',
+        }, SINGLE_NAMES.map((role) => createElement('option', { value: role, text: stemLabel(role) }))),
+        createElement('input', {
+          type: 'file',
+          accept: '.wav,audio/wav,audio/x-wav',
+          'aria-label': 'Single stem WAV file',
+        }),
+      ]),
       status,
     ]);
+    const singleRole = body.querySelector('select[aria-label="Role for the single stem"]');
+    singleRole.prepend(createElement('option', { value: '', text: 'Choose role' }));
+    singleRole.value = '';
+    const singleInput = body.querySelector('input[aria-label="Single stem WAV file"]');
 
+    singleInput.style.gridColumn = '1 / -1';
     const cancel = createElement('button', { type: 'button', class: 'button', text: 'Cancel' });
     const commit = createElement('button', {
       type: 'button', class: 'button button--primary', text: 'Import four stems',
+    });
+    const commitSingle = createElement('button', {
+      type: 'button', class: 'button', text: 'Import one stem',
     });
     cancel.addEventListener('click', () => dialog.close());
     commit.addEventListener('click', async () => {
@@ -1602,6 +1649,7 @@ export function mountStemDeskPanel({
         return;
       }
       commit.disabled = true;
+      commitSingle.disabled = true;
       cancel.disabled = true;
       const stagedKeys = [];
       try {
@@ -1636,12 +1684,63 @@ export function mountStemDeskPanel({
           }
         }
       } finally {
-        commit.disabled = undefined;
-        cancel.disabled = undefined;
+        commit.disabled = false;
+        commitSingle.disabled = false;
+        cancel.disabled = false;
       }
     });
 
-    body.appendChild(createElement('div', { class: 'dialog__actions' }, [cancel, commit]));
+    commitSingle.addEventListener('click', async () => {
+      const role = singleRole.value;
+      if (!SINGLE_NAMES.includes(role)) {
+        status.textContent = 'Choose a role for your stem.';
+        singleRole.focus();
+        return;
+      }
+      const file = singleInput.files?.[0] || null;
+      if (!file) {
+        status.textContent = `Choose a WAV file for the ${stemLabel(role)} stem.`;
+        return;
+      }
+      commit.disabled = true;
+      commitSingle.disabled = true;
+      cancel.disabled = true;
+      let stagedKey = null;
+      try {
+        status.textContent = `Staging ${stemLabel(role)}…`;
+        const staged = await stageStemFileImpl(file);
+        stagedKey = staged.staging_key;
+        status.textContent = `Validating and publishing the ${stemLabel(role)} stem…`;
+        await importSingleStemImpl(trackId, {
+          role,
+          staging_key: staged.staging_key,
+          original_name: staged.original_name || file.name,
+        });
+        dialog.close();
+        say(
+          `Imported one owner-supplied ${stemLabel(role)} stem into ${title}. `
+          + `It is not a complete separated set; Load ${groupId} plays the lane that exists.`,
+        );
+        await reportReadiness(groupId, trackId);
+      } catch (err) {
+        status.textContent = `Could not import: ${err?.message || 'request failed'}.`;
+        if (stagedKey) {
+          try {
+            await discardStagedStemsImpl([stagedKey]);
+          } catch {
+            // Housekeeping only; the error above is what the owner needs.
+          }
+        }
+      } finally {
+        commit.disabled = false;
+        commitSingle.disabled = false;
+        cancel.disabled = false;
+      }
+    });
+
+    body.appendChild(
+      createElement('div', { class: 'dialog__actions' }, [cancel, commitSingle, commit]),
+    );
     dialog.appendChild(body);
     layer.appendChild(dialog);
     if (typeof dialog.showModal === 'function') dialog.showModal();
@@ -1893,7 +1992,9 @@ export function mountStemDeskPanel({
     rail.classList.toggle('desk-rail--expanded', open);
     crateExpand.setAttribute('aria-expanded', String(open));
     crateExpand.textContent = open ? 'Collapse' : 'Expand';
-    if (returnFocus) crateExpand.focus();
+    producerExpand.setAttribute('aria-expanded', String(open));
+    producerExpand.textContent = open ? 'Collapse' : 'Expand';
+    if (returnFocus) (rail.dataset.tab === 'crate' ? crateExpand : producerExpand).focus();
   }
 
   function selectTab(name, { focus = false } = {}) {
@@ -1905,7 +2006,7 @@ export function mountStemDeskPanel({
     crateTab.tabIndex = showCrate ? 0 : -1;
     producer.hidden = showCrate;
     cratePanel.hidden = !showCrate;
-    if (!showCrate) setExpanded(false);
+    setExpanded(false);
     if (showCrate) crate.activate();
     if (focus) (showCrate ? crateTab : producerTab).focus();
   }
@@ -1923,6 +2024,7 @@ export function mountStemDeskPanel({
     selectTab(next, { focus: true });
   });
   ideaStripButton.addEventListener('click', () => selectTab('producer', { focus: true }));
+  producerExpand.addEventListener('click', () => setExpanded(producerExpand.getAttribute('aria-expanded') !== 'true'));
   crateExpand.addEventListener('click', () => {
     const open = crateExpand.getAttribute('aria-expanded') !== 'true';
     setExpanded(open);
@@ -1986,12 +2088,11 @@ export function mountStemDeskPanel({
     setExpanded,
     isExpanded: () => rail.classList.contains('desk-rail--expanded'),
     tab: () => rail.dataset.tab,
-    /** Hide the desk Producer's controls (not its idea) behind a note. */
-    setProducerAway(text) {
-      const away = Boolean(text);
+    /** Both Producers stay mounted. Show only the active surface. */
+    setProducerAway(away) {
       producer.dataset.away = away ? 'true' : 'false';
       producerAway.hidden = !away;
-      producerAway.textContent = away ? text : '';
+      if (!away && rail.dataset.tab === 'producer') setExpanded(false);
     },
   };
   const detachRail = railHost?.attach?.(rail, railApi) || null;

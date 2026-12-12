@@ -27,7 +27,11 @@ from .common import NotFoundError, UserError
 FULL_VARIANT = "full"
 DEMUCS_VARIANTS = ("vocals", "drums", "bass", "other")
 CENTER_SIDE_VARIANTS = ("center", "sides")
-ALL_VARIANTS = (FULL_VARIANT,) + DEMUCS_VARIANTS + CENTER_SIDE_VARIANTS
+# A single owner-supplied stem may be a role no separator produces. The role
+# is never inferred: it is supplied with the file, and a complete separated set
+# still means the four Demucs roles above.
+OWNER_SINGLE_VARIANTS = ("percussion",)
+ALL_VARIANTS = (FULL_VARIANT,) + DEMUCS_VARIANTS + CENTER_SIDE_VARIANTS + OWNER_SINGLE_VARIANTS
 
 PITCH_MODES = ("preserve", "match")
 TEMPO_MODES = ("foundation", "lead", "custom")

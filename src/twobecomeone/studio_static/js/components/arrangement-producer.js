@@ -1,3 +1,4 @@
+import { lyricControls } from "./lyric-source.js";
 import { eclipseExport, previewRequest } from './eclipse-export.js';
 // js/components/arrangement-producer.js — the AI Producer inside the arrangement.
 //
@@ -455,7 +456,7 @@ const MOVE_WORDS = {
   'previous-vocal': 'the previous vocal', 'take-over': 'you taking over', surprise: 'a surprise',
 };
 
-export function mountArrangementProducer({ container, session, onAnnounce = () => {}, rerender = () => {}, selectedClipId = () => null, fetchImpl = null, bringIn = null, play = null, registry = null, panel: panelHooks = null, producerHooks = null, analysisWaitSec = ANALYSIS_WAIT_SEC, mountChat = mountProducerChat }) {
+export function mountArrangementProducer({ container, session, onAnnounce = () => {}, rerender = () => {}, selectedClipId = () => null, currentRegion = () => null, fetchImpl = null, bringIn = null, play = null, registry = null, panel: panelHooks = null, producerHooks = null, analysisWaitSec = ANALYSIS_WAIT_SEC, mountChat = mountProducerChat }) {
   // The Arrangement panel hands its Export and Full length hooks over as producerHooks.
   const panel = panelHooks ?? producerHooks;
   // The Studio's control registry (js/arrangement/action-registry.js). Loaded on
@@ -565,7 +566,27 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
       chat.line('you', `By ear I prefer the take ${verdict.preferred}${verdict.blind ? ' (blind)' : ''}.`);
     },
   });
-  const eclipse = eclipseExport(session, compare);
+  const lyrics = lyricControls(session, json, ({ commands, lines }) => {
+    followArrangement();
+    if (conv.busy || session.pendingTransitions || conv.decks) return 'Finish the current turn or take back the decks first.';
+    if (conv.mode === 'you-play') return 'Choose Jam together to try a vocal idea.';
+    if (idea && idea.hearing !== 'kept') return 'Keep or reject the current idea first.';
+    const built = controlIdeaFields(session, commands);
+    if (built.refusal) return built.refusal;
+    for (const f of built.fields) {
+      const i = Number(f.key.split(':')[0]);
+      if (f.key.endsWith(':gainPoints')) {
+        Object.assign(f, { envelope: true, trackIndex: i, anchorVolumeDb: session.state.tracks[i].volumeDb,
+          read: st => st.tracks[i].gainPoints ?? [], show: v => v.length ? v.length + ' points' : 'none' });
+      }
+      if (keptClips().some(c => c.trackIndex === i || f.key.startsWith(c.id + ':'))) return 'This plan would affect a kept vocal. Choose another part.';
+    }
+    if (!offer({ fields: built.fields, rationale: lines.join(' ') }, 'Nothing to change.')) return 'Could not offer this vocal plan.';
+    conv.spec = null;
+    idea.generation = session.generation;
+    return 'Press Hear it to try the vocal arrangement.';
+  });
+  const eclipse = eclipseExport(session, compare, currentRegion);
   container.replaceChildren(h('section', { class: 'daw__producer-card', 'aria-label': 'AI Producer' }, [
     h('h3', { class: 'daw__ins-title', text: 'AI Producer' }),
     h('p', { class: 'daw__ins-sub', text: 'You play, jam together, or hand me the decks. Hear it, compare it with yours, then keep it or go back. Your own moves always win.' }),
@@ -581,6 +602,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     details,
     status,
     compare.el,
+    lyrics.root,
     heardBox,
     h('div', { class: 'daw__ins-actions daw__producer-examples' }, [ask, askClip, makePage]),
   ]));
@@ -749,6 +771,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
 
   function sync() {
     eclipse.sync();
+    retireStaleInterpretation();
     // The session transport and the comparison never sound together.
     if (compare.playing && session.isPlaying?.()) compare.stop();
     // Another project is open or opening: these takes belong to the last one.
@@ -885,6 +908,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
 
   /** True (and the idea set aside) when another arrangement opened since the idea. */
   function ideaIsStale() {
+    if (retireStaleInterpretation()) { sync(); rerender(); return true; }
     if (conv.engine === session.edit) return false;
     const had = Boolean(idea);
     followArrangement();
@@ -931,6 +955,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
       // published and the ONE batch is written in this same tick.
       if (idea.compose && !commitComposition()) return false;
       if (writeAll((f) => f.value)) {
+        delete idea.pendingInterpretation;
         idea.hearing = 'idea';
         // The published audio is now live. A later failed re-Hear must not
         // take it away from clips the musician edited or copied.
@@ -2706,6 +2731,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     const asked = { think: pick.think, ...(pick.model ? { model: pick.model } : {}) };
     const startedAt = Date.now();
     const previewRevision = session.edit.revision;
+    const previewRegion = JSON.stringify(currentRegion());
     try {
       answer = await json('/api/producer/agent', {
         method: 'POST', headers: { 'content-type': 'application/json' },
@@ -2742,7 +2768,8 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     plan.reply = String(answer?.reply || '').trim() || (plan.actions.length ? '' : 'I looked, and have nothing to change.');
     const show = showFor(plan);
     if (plan.actions.some(action => action?.type === 'create_preview_page')) {
-      if (plan.actions.length !== 1 || !guard.still() || previewRevision !== session.edit.revision) {
+      const changedScope = plan.actions[0]?.source === 'selection' && previewRegion !== JSON.stringify(currentRegion());
+      if (changedScope || plan.actions.length !== 1 || !guard.still() || previewRevision !== session.edit.revision) {
         show('Please ask for a fresh HTML preview on its own.', 'is-local');
       } else {
         const text = await eclipse.create(plan.actions[0].source ?? 'auto', guard.still);
@@ -3915,9 +3942,37 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     return { groups, spec, project };
   }
 
+  // Before the first Hear it, even an unrelated edit changes the mix
+  // compared offline. Once applied, normal field ownership takes over.
+  function retireStaleInterpretation() {
+    if (conv.writing || !idea?.pendingInterpretation || idea.pendingInterpretation()) return false;
+    idea = null;
+    say('The comparison changed. Ask for a fresh pair.');
+    return true;
+  }
+
+  function offerInterpretation(style) {
+    const choice = eclipse.choice(style);
+    if (!choice) return 'No current comparison. Ask for a fresh spacious and driving pair.';
+    if (conv.mode === 'you-play') return 'You play is on. Jam together first to try this idea.';
+    if (idea && idea.hearing !== 'kept') return 'Keep or reject your current idea first.';
+    const built = controlIdeaFields(session, choice.commands);
+    if (built.refusal || !offer({ fields: built.fields, rationale: choice.label }, 'Nothing to change.')) {
+      return 'I could not offer that drum entrance. Your arrangement is unchanged.';
+    }
+    conv.spec = null;
+    idea.generation = session.generation;
+    idea.pendingInterpretation = () => eclipse.choice(style) === choice;
+    return choice.label + ' Press Hear it to try it, then Keep it or Hear mine.';
+  }
+
   async function converse(text) {
     followArrangement();
     const urgent = chorusUtterance(text);
+    if (['take-back', 'take-over', 'you-play'].includes(urgent?.kind)) {
+      eclipse.retireChoice();
+      retireStaleInterpretation();
+    }
     if (conv.busy) {
       if (urgent?.kind === 'take-back' || urgent?.kind === 'take-over' || urgent?.kind === 'you-play') {
         conv.cancelled = true;
@@ -3973,6 +4028,12 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
       // the model reads. Read again for the Converse fallback.
       const describe = describeNow;
       let { groups, spec, project } = describe();
+      const selection = /^offer (spacious|driving)[.!]?$/i.exec(message);
+      if (selection) {
+        conv.asking = false;
+        answer(offerInterpretation(selection[1].toLowerCase()));
+        return;
+      }
       const preview = previewRequest(message);
       if (preview) {
         conv.asking = false;
@@ -4155,10 +4216,12 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
   void refreshModel();
 
   sync();
+  lyrics.sync();
   let lastGroups = '';
   const timer = container.ownerDocument.defaultView.setInterval(() => {
     if (!container.isConnected) return;
     sync();
+    lyrics.sync();
     const groups = session.groups();
     const sig = JSON.stringify(groups);
     if (sig !== lastGroups) { lastGroups = sig; void analysesFor(groups).catch(() => {}); }

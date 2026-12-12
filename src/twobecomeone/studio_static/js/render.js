@@ -3,7 +3,7 @@
 import { submitRender } from './api.js';
 
 const VARIANTS = new Set([
-  'full', 'vocals', 'drums', 'bass', 'other', 'center', 'sides',
+  'full', 'vocals', 'drums', 'bass', 'other', 'percussion', 'center', 'sides',
 ]);
 const PITCH_MODES = new Set(['match', 'preserve']);
 const TEMPO_MODES = new Set(['foundation', 'lead', 'custom']);

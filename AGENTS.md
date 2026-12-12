@@ -56,6 +56,9 @@ real view functions with `node --test tests/frontend/*.js`.
   Equal durations are not treated as alignment; the UI says the owner is
   responsible for providing aligned files. A complete imported quad is ready in
   the desk, and Add / Process must not request Demucs while one exists.
+- A single owner WAV requires an explicit role. Percussion is owner-designated
+  only. Keep the four-file contract. Library and Crate also read individual
+  stems alongside the preferred set so a duplicate role never hides an import.
 - A Stem Desk entry nudge is a per-group millisecond offset applied on the
   next Play. Negative is earlier, positive is later, and Reset is zero. It
   moves the whole group together and does not change playback rate, pitch,
@@ -265,7 +268,9 @@ Evidence, playback policy and limits: `docs/never-lose-the-mix.md`.
   under the desk at 1100 px and narrower while the desk is on screen, and a
   modal sheet from the top-bar Producer & Crate button on every section. Never
   build a second Producer or Crate. On the Arrangement surface the desk
-  Producer's controls step aside for the page's own Producer; its idea stays.
+  Producer's controls step aside for the Arrangement Producer in the same tab.
+  Both instances stay mounted. Expand shares the Crate overlay behaviour.
+  See docs/phase-3-arrangement.md for verification and the listening walkthrough.
 
 ## Studio arrangement editor (OPERATION FULL HOUSE)
 
@@ -294,6 +299,9 @@ Evidence and the demo procedure: `docs/full-house-daw.md`.
   priming range plays and is reported as `STRETCH_UNQUALIFIED`.
 - Save writes `/api/arrangements/{id}` (1 MiB JSON limit, atomic replace).
   Reopening restores the exact ProjectState; undo history starts fresh.
+- Two named snapshots belong to one saved arrangement ID. Check source
+  availability before recall, stage decoding privately and apply through
+  restoreSnapshot in the same edit history. Never include PCM or chat.
 - Export saves first, renders that saved state through `renderOffline` (the
   accepted stretch-all bounce, limiter ceiling -0.3 dBFS, 0.5 s tail) and
   offers a 24-bit 48 kHz WAV download from the musician's own click. At most

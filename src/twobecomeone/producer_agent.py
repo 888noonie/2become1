@@ -2618,6 +2618,10 @@ def _resolve_cfg(model: str | None, think: str, env: Mapping[str, str] | None,
 
 _BAR_WORDS = ("one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
               "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen")
+# The preview modes the tool accepts and the browser can honour. ``selection``
+# is the arrangement ruler range: the browser owns its coordinates, refuses a
+# missing, silent or overlong range, and returns how the page was built.
+ECLIPSE_SOURCES = ("auto", "mix", "handoff", "selection")
 _ECLIPSE_TOOL = {"type": "function", "function": {
     "name": "create_preview_page",
     "description": (
@@ -2626,9 +2630,10 @@ _ECLIPSE_TOOL = {"type": "function", "function": {
         "This does not play, edit, reveal the order or create new takes."
     ),
     "parameters": {"type": "object", "properties": {
-        "source": {"type": "string", "enum": ["auto", "mix", "handoff"],
+        "source": {"type": "string", "enum": list(ECLIPSE_SOURCES),
                    "description": "Use mix for the current arrangement alone, handoff for the "
-                                  "measured pair, auto for a pinned comparison or default preview."},
+                                  "measured pair, selection for the range selected on the "
+                                  "Arrangement ruler, auto for a pinned comparison or default preview."},
     }, "additionalProperties": False},
 }}
 
@@ -2815,7 +2820,7 @@ def run(
         if any(_call_parts(call)[0] == "create_preview_page" for call in calls):
             args = _call_parts(calls[0])[1]
             valid = (isinstance(args, dict) and not args.keys() - {"source"}
-                     and args.get("source", "auto") in ("auto", "mix", "handoff"))
+                     and args.get("source", "auto") in ECLIPSE_SOURCES)
             if not eclipse_ready or len(calls) != 1 or not valid:
                 result = loop.result("Eclipse needs audio and a separate request.")
                 result["actions"] = []

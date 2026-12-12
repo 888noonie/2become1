@@ -238,6 +238,7 @@ export function mountStudio({ container, railHost = null }) {
         listStems,
         fetchJson: (url) => get(url),
         producer: mountArrangementProducer,
+        producerContainer: railHost?.arrangementProducer,
         sessionDeps: {
           fetchImpl: (url, init) => window.fetch(url, init),
           // Created ONLY by the Play button (a user gesture), never on load.

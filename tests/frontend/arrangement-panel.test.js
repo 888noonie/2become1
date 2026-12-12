@@ -253,3 +253,25 @@ test('Draw levels adds, moves and removes points over a clip without touching th
   key('g');
   assert.equal(toggle.getAttribute('aria-pressed'), 'false');
 });
+
+test('transport borders the timeline and each button moves exactly one step', async () => {
+  const { api, s, container } = await mounted();
+  const top = container.querySelector('.daw__top');
+  assert.ok(top.nextElementSibling.matches('.daw__body'));
+  const [undo, redo] = top.querySelectorAll('.daw__history button');
+  assert.equal(undo.textContent, 'Undo one');
+  assert.equal(redo.textContent, 'Redo one');
+  const depth = s.edit.historyDepth.past;
+  for (const trackIndex of [0, 1, 2]) s.apply({ name: 'setTrackMute', args: { trackIndex, mute: true } });
+  assert.equal(undo.title, 'Undo track mute');
+  for (let i = 2; i >= 0; i--) {
+    undo.click();
+    assert.deepEqual(s.edit.historyDepth, { past: depth + i, future: 3 - i });
+  }
+  for (let i = 1; i <= 3; i++) {
+    redo.click();
+    assert.deepEqual(s.edit.historyDepth, { past: depth + i, future: 3 - i });
+  }
+  assert.ok(redo.disabled);
+  api.dispose();
+});

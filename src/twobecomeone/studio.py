@@ -48,10 +48,14 @@ _TRACK_DISPLAY_NAME_LIMIT = 200
 # role token used by paths_json and the audio route. Same limit and character
 # rules as a track label; oversized text is rejected rather than cut.
 _STEM_DISPLAY_NAME_LIMIT = 200
-_STEM_NAME_ROLES = frozenset(projects.DEMUCS_VARIANTS) | frozenset(
-    projects.CENTER_SIDE_VARIANTS
+_STEM_NAME_ROLES = (
+    frozenset(projects.DEMUCS_VARIANTS)
+    | frozenset(projects.CENTER_SIDE_VARIANTS)
+    | frozenset(projects.OWNER_SINGLE_VARIANTS)
 )
-_STEM_ROLE_ORDER = ("vocals", "drums", "bass", "other", "center", "sides")
+_STEM_ROLE_ORDER = (
+    "vocals", "drums", "bass", "other", "percussion", "center", "sides",
+)
 # The Stem Desk plays through one 48 kHz context. A window is estimated at
 # the higher of the file rate and that context rate, so a section is refused
 # before ffmpeg runs when the decoded float buffer would not fit.
@@ -179,6 +183,10 @@ MAX_UPLOAD_BYTES = MAX_MEDIA_BYTES
 # Owner-supplied, already separated stems. The four roles are explicit: a role
 # is never inferred from a filename.
 STEM_IMPORT_ROLES = ("vocals", "drums", "bass", "other")
+# One file may be attached on its own. Percussion has no separator equivalent:
+# it is allowed only when the owner names it explicitly, never inferred from a
+# Drums or Other file.
+STEM_SINGLE_IMPORT_ROLES = ("vocals", "drums", "bass", "other", "percussion")
 # Two exports from the same timeline can differ by a few samples; 10 ms is the
 # measured ceiling this importer accepts. It is a sanity bound, not proof that
 # the PM supplied musically aligned files.
@@ -1403,7 +1411,11 @@ class StudioService:
 
     _CRATE_QUAD_ROLES = projects.DEMUCS_VARIANTS
     _CRATE_CHANNEL_ROLES = projects.CENTER_SIDE_VARIANTS
-    _CRATE_ROLE_ORDER = projects.DEMUCS_VARIANTS + projects.CENTER_SIDE_VARIANTS
+    _CRATE_ROLE_ORDER = (
+        projects.DEMUCS_VARIANTS
+        + projects.CENTER_SIDE_VARIANTS
+        + projects.OWNER_SINGLE_VARIANTS
+    )
     _CRATE_ACTIVE_SEPARATION = frozenset({"queued", "running"})
     _CRATE_ACTION_ORDER = (
         "open", "preview", "choose_A", "choose_B", "separate",
@@ -3592,7 +3604,26 @@ class StudioService:
 
         stems = sorted({"full", *available.keys()})
         variants.sort(key=lambda v: stems.index(v["name"]))
-        return {"track_id": track_id, "stems": stems, "variants": variants}
+        result = {"track_id": track_id, "stems": stems, "variants": variants}
+        # Library can offer individual files even when a preferred quad owns
+        # the same role. Desk consumers still see only one set in variants.
+        shown = {v["stem_set_id"] for v in variants}
+        for row in rows:
+            if row["method"] != "imported" or row["id"] in shown:
+                continue
+            paths = self._read_stem_paths(row)
+            if len(paths) != 1:
+                continue
+            name, rel = next(iter(paths.items()))
+            if name not in STEM_SINGLE_IMPORT_ROLES or self._validated_stem_path(rel, name) is None:
+                continue
+            names = self._stem_display_names(row)
+            result.setdefault("individual", []).append({
+                "name": name, "display_name": names.get(name) or name, "custom_name": name in names,
+                "stem_set_id": row["id"], "method": "imported", "device": "user",
+                "audio_url": f"/api/stems/{row['id']}/audio?name={name}",
+            })
+        return result
 
     @staticmethod
     def _stem_display_names(row: sqlite3.Row) -> dict[str, str]:
@@ -4032,13 +4063,24 @@ class StudioService:
         otherwise. It never resamples, time-stretches, auto-aligns, separates
         or calls a model.
         """
+        return self._import_owner_stems(track_id, entries, STEM_IMPORT_ROLES)
+
+    def import_single_stem(self, track_id: str, entry: dict) -> dict:
+        """Attach one explicitly designated WAV without constructing a quad."""
+        role = str(entry.get("role") or "").strip() if isinstance(entry, dict) else ""
+        if role not in STEM_SINGLE_IMPORT_ROLES:
+            raise UserError("unknown stem role, choose " + ", ".join(STEM_SINGLE_IMPORT_ROLES))
+        result = self._import_owner_stems(track_id, [dict(entry, role=role)], (role,))
+        return {**result, "single": True, "percussion": role == "percussion"}
+
+    def _import_owner_stems(self, track_id: str, entries: list[dict], roles: tuple[str, ...]) -> dict:
         if self._closed:
             raise UserError("studio service is closed")
         self.get_track(track_id)
-        if not isinstance(entries, list) or len(entries) != len(STEM_IMPORT_ROLES):
+        if not isinstance(entries, list) or len(entries) != len(roles):
             raise UserError(
-                f"supply exactly {len(STEM_IMPORT_ROLES)} stems: "
-                + ", ".join(STEM_IMPORT_ROLES)
+                f"supply exactly {len(roles)} stems: "
+                + ", ".join(roles)
             )
 
         seen: set[str] = set()
@@ -4049,9 +4091,9 @@ class StudioService:
             if not isinstance(entry, dict):
                 raise UserError("each stem entry must name a role and a staged file")
             role = str(entry.get("role") or "").strip()
-            if role not in STEM_IMPORT_ROLES:
+            if role not in roles:
                 raise UserError(
-                    f"unknown stem role '{role}'; choose " + ", ".join(STEM_IMPORT_ROLES)
+                    f"unknown stem role '{role}'; choose " + ", ".join(roles)
                 )
             if role in seen:
                 raise UserError(f"stem role '{role}' was supplied more than once")
@@ -4067,7 +4109,7 @@ class StudioService:
             path = self._resolve_staging_key(key)
             if path.suffix.lower() not in {".wav"}:
                 raise UserError(
-                    f"stem role '{role}' must be a WAV file; export the four stems as WAV"
+                    f"stem role '{role}' must be a WAV file; export the stems as WAV"
                 )
             if path.is_symlink() or not path.is_file():
                 raise UserError(f"stem role '{role}' is not a readable staged file")
@@ -4082,7 +4124,7 @@ class StudioService:
             entry["_path"] = path
             entry["_original"] = original or role
 
-        missing = [role for role in STEM_IMPORT_ROLES if role not in seen]
+        missing = [role for role in roles if role not in seen]
         if missing:
             raise UserError("missing stem role(s): " + ", ".join(missing))
 
@@ -4148,7 +4190,7 @@ class StudioService:
             )
 
         set_hash = hashlib.sha256(
-            "\n".join(f"{role}={facts[role]['sha256']}" for role in STEM_IMPORT_ROLES).encode()
+            "\n".join(f"{role}={facts[role]['sha256']}" for role in roles).encode()
         ).hexdigest()
         # The schema needs a model identity for its cache key. Nothing produced
         # these files, so the honest value is the set hash, not a model name.
@@ -4161,14 +4203,14 @@ class StudioService:
             def _lane_intact(role: str) -> bool:
                 resolved = self._validated_stem_path(cached_paths.get(role, ""), role)
                 return resolved is not None and self._stem_file_looks_valid(resolved)
-            intact = all(_lane_intact(role) for role in STEM_IMPORT_ROLES)
+            intact = all(_lane_intact(role) for role in roles)
             if not intact:
                 # Repair in place: rewrite only the missing lanes into the same
                 # set directory. The set id stays valid for anything that refers
                 # to it (for example saved stem-crate entries).
                 repair_dir = self.stem_dir / cached["id"]
                 repair_dir.mkdir(parents=True, exist_ok=True)
-                for role in STEM_IMPORT_ROLES:
+                for role in roles:
                     target = repair_dir / f"{role}.wav"
                     if not _lane_intact(role):
                         staging = repair_dir / f".{role}.wav.repair"
@@ -4180,7 +4222,7 @@ class StudioService:
                             raise
                 if all(
                     self._validated_stem_path(cached_paths.get(role, ""), role) is not None
-                    for role in STEM_IMPORT_ROLES
+                    for role in roles
                 ):
                     for path in staged:
                         try:
@@ -4190,7 +4232,7 @@ class StudioService:
                     return {
                         "stem_set_id": cached["id"], "cached": True, "repaired": True,
                         "method": "imported", "set_hash": set_hash,
-                        "roles": list(STEM_IMPORT_ROLES),
+                        "roles": list(roles),
                     }
                 cached = None
         if cached is not None:
@@ -4204,7 +4246,7 @@ class StudioService:
                 "cached": True,
                 "method": "imported",
                 "set_hash": set_hash,
-                "roles": list(STEM_IMPORT_ROLES),
+                "roles": list(roles),
             }
 
         stem_set_id = uuid.uuid4().hex
@@ -4213,7 +4255,7 @@ class StudioService:
         relative_paths: dict[str, str] = {}
         try:
             staging_dir.mkdir(parents=True, exist_ok=False)
-            for role in STEM_IMPORT_ROLES:
+            for role in roles:
                 target = staging_dir / f"{role}.wav"
                 # Copy the supplied bytes unchanged: no resample, no re-encode.
                 shutil.copyfile(staged_by_role[role], target)
@@ -4231,8 +4273,9 @@ class StudioService:
                 "sample_rate": facts[role]["sample_rate"],
                 "channels": facts[role]["channels"],
                 "duration": facts[role]["duration"],
+                **({"import_mode": "single", "role_source": "owner"} if len(roles) == 1 else {}),
             }
-            for role in STEM_IMPORT_ROLES
+            for role in roles
         }
         try:
             with self._connect() as conn:
@@ -4258,7 +4301,7 @@ class StudioService:
                     pass
             return {
                 "stem_set_id": winner["id"], "cached": True, "method": "imported",
-                "set_hash": set_hash, "roles": list(STEM_IMPORT_ROLES),
+                "set_hash": set_hash, "roles": list(roles),
             }
         except Exception:
             # Nothing may stay published without a row that lists it.
@@ -4277,7 +4320,7 @@ class StudioService:
             "cached": False,
             "method": "imported",
             "set_hash": set_hash,
-            "roles": list(STEM_IMPORT_ROLES),
+            "roles": list(roles),
             "device": "user",
             "stems": list(relative_paths.keys()),
         }

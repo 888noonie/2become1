@@ -1,0 +1,76 @@
+/* styles/arrangement-identity.css — OPERATION THE RECORD SLEEVES, Phase 3A.
+   Arrangement lane and clip identity only. The role token, capital letter and
+   written role always travel together; the bank badge is a separate marker.
+   Clip labels name the recording and the live stem label, and a short clip
+   exposes its full name through the quiet hint line, never a neighbour. */
+
+/* Percussion is its own display role. The colour token lives with the other
+   role tokens in studio.css; this keeps the patchbay mapping in one place. */
+[data-role-token="percussion"] { --role-color: var(--color-role-percussion); }
+
+/* ---- Lane header ------------------------------------------------------ */
+
+.daw__head-index {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  white-space: nowrap;
+}
+.daw__head-bank {
+  padding: 0 4px;
+  border: 1px solid currentColor;
+  border-radius: 3px;
+  color: var(--color-muted);
+  font-size: 9px;
+  line-height: 14px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+.daw__head-bank--A { color: var(--color-anchor); }
+.daw__head-bank--B { color: var(--color-lead); }
+.daw__head-lane {
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  color: var(--color-muted);
+}
+.daw__head-identity {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+.daw__head-role {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+  height: 18px;
+  padding: 0 4px;
+  border: 1px solid color-mix(in srgb, var(--role-color, var(--color-role-unknown)) 65%, transparent);
+  border-radius: var(--radius-sm);
+  color: var(--role-color, var(--color-role-unknown));
+}
+.daw__head-role.is-neutral {
+  border-style: dashed;
+  color: var(--color-role-unknown);
+}
+.daw__head-role .role-glyph { color: currentColor; }
+.daw__head-role-letter {
+  font: 700 10px/1 var(--font-mono);
+  letter-spacing: 0.02em;
+}
+.daw__head-title {
+  min-width: 0;
+}
+
+/* ---- Clip label ------------------------------------------------------- */
+
+.daw__clip-source { font-weight: 600; }
+.daw__clip-stem { color: color-mix(in srgb, var(--role-color, var(--color-text)) 62%, white); }
+.daw__clip-badges { opacity: 0.85; }
+
+@media (forced-colors: active) {
+  .daw__head-bank,
+  .daw__head-role { border-color: CanvasText; color: CanvasText; forced-color-adjust: auto; }
+}

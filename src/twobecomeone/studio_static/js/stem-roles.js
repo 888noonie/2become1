@@ -17,6 +17,9 @@ export const ROLE_TOKENS = Object.freeze({
   bass: Object.freeze({ token: 'bass', label: 'Bass', glyph: 'low-slab', signature: 'low slab' }),
   vocals: Object.freeze({ token: 'vocals', label: 'Vocals', glyph: 'diamond', signature: 'diamond' }),
   other: Object.freeze({ token: 'other', label: 'Other', glyph: 'harmonic-rings', signature: 'harmonic rings' }),
+  // Percussion is only shown when the owner or a trusted source designated it.
+  // It is its own role, never a relabel of Drums or Other.
+  percussion: Object.freeze({ token: 'percussion', label: 'Percussion', glyph: 'hand-drum', signature: 'hand drum' }),
   center: Object.freeze({ token: 'split', label: 'Center', glyph: 'split-center', signature: 'channel split', neutral: true }),
   sides: Object.freeze({ token: 'split', label: 'Sides', glyph: 'split-sides', signature: 'channel split', neutral: true }),
 });
@@ -54,6 +57,13 @@ const SHAPES = {
     svgEl('circle', { cx: 8, cy: 8, r: 6.5, fill: 'none', stroke: 'currentColor', 'stroke-width': 1.3 }),
     svgEl('circle', { cx: 8, cy: 8, r: 3.8, fill: 'none', stroke: 'currentColor', 'stroke-width': 1.3 }),
     svgEl('circle', { cx: 8, cy: 8, r: 1.4, fill: 'currentColor' }),
+  ],
+  // A hand drum with two mallets: percussion, never a second drums glyph.
+  'hand-drum': () => [
+    svgEl('circle', { cx: 8, cy: 9.5, r: 5, fill: 'none', stroke: 'currentColor', 'stroke-width': 1.3 }),
+    svgEl('path', { d: 'M3 9.5 A5 5 0 0 1 13 9.5', fill: 'none', stroke: 'currentColor', 'stroke-width': 2.2, 'stroke-linecap': 'round' }),
+    svgEl('line', { x1: 3.5, y1: 2, x2: 6.5, y2: 4.5, stroke: 'currentColor', 'stroke-width': 1.5, 'stroke-linecap': 'round' }),
+    svgEl('line', { x1: 12.5, y1: 2, x2: 9.5, y2: 4.5, stroke: 'currentColor', 'stroke-width': 1.5, 'stroke-linecap': 'round' }),
   ],
   // Channel split: the middle (center) or the two edges (sides) of a circle.
   'split-center': () => [

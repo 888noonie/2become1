@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { checkEclipseRange } from './eclipse_range.js';
 // OPERATION FIRST HEARING: the Producer renders and measures its take in the
 // real Studio, in Chromium, through the real export path (compileRenderPlan,
 // renderOffline, Signalsmith, limiter). Setup is the Maestro journey's: two
@@ -159,7 +160,7 @@ function check(name, ok, detail = '') {
 
 let server;
 let browser;
-try {
+async function runJourney() {
   const songA = join(work, 'song-a.wav');
   const songB = join(work, 'song-b.wav');
   await runPython(WAV_WRITER, [songA, 'a']);
@@ -267,15 +268,23 @@ try {
   const imported = await page.evaluate(() => window.__arrangement.session.state.clips.length);
   check('both songs are on the eight lanes', imported === 8, `clips ${imported}`);
 
-  async function tell(text) {
+  async function tell(text, timeout = 20000) {
     const input = page.getByLabel('Tell the Producer');
     await input.fill(text);
     await input.press('Enter');
     await waitFor(async () => {
       const lines = await page.locator('.daw__talk-log li').allTextContents();
       return lines.at(-1) && lines.at(-1) !== text ? lines.at(-1) : null;
-    }, `reply to ${text}`, 20000);
+    }, `reply to ${text}`, timeout);
     return page.locator('.daw__talk-log li').last().textContent();
+  }
+  const creative = process.argv.includes('--creative-pair');
+  if (creative || process.argv.includes('--eclipse-range')) {
+    const run = creative ? (await import('./creative_check.js')).checkCreativePair : checkEclipseRange;
+    await run({ page, browser, dataDir, tell, check });
+    check('no page errors', pageErrors.length === 0, pageErrors.join(' | '));
+    check('no Producer model call', !apiCalls.some(line => /producer\/(agent|converse|creative)/.test(line)));
+    return;
   }
   const clips = () => page.evaluate(() => window.__arrangement.session.state.clips.map((clip) => ({
     id: clip.id,
@@ -507,6 +516,10 @@ try {
   check('the lanes changed only by the take itself', beforeTake !== lanesBefore);
   if (EVIDENCE) writeFileSync(join(EVIDENCE, 'first-hearing-evidence.json'), JSON.stringify(evidence, null, 2));
   console.log(JSON.stringify({ reply, chosen: audition?.chosen, reason: audition?.reason, planned: planned?.measures, alternative: alt?.measures, renders: fh.renders, takeMs, identity, landedDrums: landed.drums, exported }, null, 2));
+}
+
+try {
+  await runJourney();
 } catch (error) {
   check('journey completed', false, error.stack || error.message);
 } finally {

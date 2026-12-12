@@ -326,6 +326,11 @@ export function importStemSet(trackId, files) {
   return post(`/api/tracks/${trackId}/stem-import`, { files });
 }
 
+/** Attach ONE staged stem under an explicit role (including percussion). */
+export function importSingleStem(trackId, entry) {
+  return post(`/api/tracks/${trackId}/stem-import/single`, entry);
+}
+
 export function listTracks(params, signal) {
   const qs = new URLSearchParams();
   if (params.limit) qs.set('limit', params.limit);

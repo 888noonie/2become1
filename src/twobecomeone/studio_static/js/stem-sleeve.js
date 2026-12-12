@@ -19,9 +19,12 @@
 import { createElement, replaceChildren } from './dom.js';
 import { roleChip, roleToken } from './stem-roles.js';
 
-export const STEM_ROLES = Object.freeze(['vocals', 'drums', 'bass', 'other', 'center', 'sides']);
+export const STEM_ROLES = Object.freeze([
+  'vocals', 'drums', 'bass', 'other', 'percussion', 'center', 'sides',
+]);
 export const ROLE_LABELS = Object.freeze({
   vocals: 'Vocals', drums: 'Drums', bass: 'Bass', other: 'Other',
+  percussion: 'Percussion',
   center: 'Center (channel split)', sides: 'Sides (channel split)',
 });
 export const STEM_NAME_LIMIT = 200;
@@ -75,7 +78,7 @@ export function stemsFromVariants(response, { trackId, trackName }) {
   const variants = Array.isArray(response?.variants) ? response.variants : [];
   // list_stems only lists roles whose file validated, so a listed stem is
   // available; anything malformed is dropped by normalizeStem.
-  return variants
+  return variants.concat(Array.isArray(response?.individual) ? response.individual : [])
     .filter((v) => v && v.name !== 'full')
     .map((v) => normalizeStem(v, { trackId, trackName, available: true }))
     .filter(Boolean);

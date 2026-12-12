@@ -708,3 +708,32 @@ test('#5 the Producer\'s Play reaches the session with its own transport reserva
   assert.ok(calls.length >= 1, 'the Producer asked the session to play');
   assert.equal(typeof calls.at(-1).transport, 'number', 'the reserved transport id is forwarded');
 });
+
+test('a creative offer expires on Take over or a hand edit before Hear it', async t => {
+  const { s, tell, btn } = await mounted();
+  for (const clip of [...s.state.clips]) {
+    if (clip.trackIndex >= 4) s.apply({ name: 'deleteClip', args: { clipId: clip.id } });
+  }
+  s.setLoop(0, 8);
+  const { fetch, Blob } = globalThis;
+  t.after(() => Object.assign(globalThis, { fetch, Blob }));
+  globalThis.Blob = (await import('node:buffer')).Blob;
+  globalThis.fetch = async () => new Response('null /*DATA*/');
+  const request = 'Give me a spacious version and a driving version of this chorus';
+  for (const cancel of ['takeover', 'edit']) {
+    const revision = s.edit.revision;
+    const originalFade = aDrums(s).fadeInBeats;
+    assert.match(await tell(request), /Eclipse is ready/);
+    assert.match(await tell('Offer driving'), /Hear it/);
+    assert.equal(s.edit.revision, revision);
+    const hear = btn('Hear it');
+    assert.ok(hear);
+    if (cancel === 'takeover') await tell('I’ll take over');
+    else s.apply({ name: 'setClipGain', args: { clipId: s.state.clips[0].id, gainDb: -2 } });
+    const after = s.edit.revision;
+    hear.click();
+    assert.equal(s.edit.revision, after);
+    assert.equal(aDrums(s).fadeInBeats, originalFade);
+    assert.match(await tell('Offer spacious'), /fresh/);
+  }
+});

@@ -9,7 +9,7 @@ import { stemMatch } from './stem-sleeve.js';
 
 export const CRATE_PAGE_SIZE = 20;
 const QUAD_ROLES = ['vocals', 'drums', 'bass', 'other'];
-const STEM_ROLES = new Set([...QUAD_ROLES, 'center', 'sides']);
+const STEM_ROLES = new Set([...QUAD_ROLES, 'percussion', 'center', 'sides']);
 const ACTIVE_JOB = new Set(['queued', 'running']);
 const ENDED_JOB = new Set(['failed', 'interrupted', 'cancelled']);
 const SOURCE_LABELS = Object.freeze({ upload: 'Upload', local: 'Local file', youtube: 'YouTube import' });

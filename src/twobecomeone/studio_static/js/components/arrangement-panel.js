@@ -1,3 +1,4 @@
+import { snapshotControls } from './arrangement-snapshots.js';
 // js/components/arrangement-panel.js — the Studio arrangement editor.
 //
 // OPERATION FULL HOUSE. The musician's eight-lane, non-linear working surface:
@@ -13,6 +14,9 @@
 // itself: the AudioContext is created by the Play button.
 
 import { createElement as h, replaceChildren } from '../dom.js';
+import { mountLyricLens } from './lyric-lens.js';
+import { wordsFor, lyricNote, subscribeLyrics } from './lyric-source.js';
+import { vocalMap } from '../arrangement/vocal-map.js';
 import {
   DawSession, GROUP_BASE, ROLES, ROLE_LABEL, SAMPLE_RATE, peaksFor,
 } from '../arrangement/daw-session.js';
@@ -120,7 +124,8 @@ export function completeQuad(variants) {
 
 /**
  * @param {object} opts {container, onAnnounce?, session? (tests inject one),
- *   sessionDeps?, listTracks, listStems, saveFile?, producer?}
+ *   sessionDeps?, listTracks, listStems, saveFile?, producer?,
+ *   producerContainer? (the shell sidebar's mount; omitted = panel column)}
  */
 export function mountArrangementPanel(opts) {
   const { container, onAnnounce = () => {} } = opts;
@@ -152,6 +157,7 @@ export function mountArrangementPanel(opts) {
   };
 
   let session = opts.session ?? null;
+  let lens = null; // the lyric lens, mounted beside the lane handlers
   const focusListeners = new Set(); // OPERATION STUDIO SURGEON: an open clip Focus panel
   const tellFocus = (kind) => { for (const fn of [...focusListeners]) { try { fn(kind); } catch (err) { console.error(err); } } };
   const onChange = (kind) => {
@@ -189,6 +195,65 @@ export function mountArrangementPanel(opts) {
   const clipById = (id) => session.state.clips.find((c) => c.id === id) ?? null;
   const trackGroup = (i) => (i < 4 ? 'A' : 'B');
 
+  // ---- Record-sleeves identity (OPERATION THE RECORD SLEEVES) ----------
+  // A lane header names the role in the material on that lane. Repeated
+  // default "Track N" names are replaced; a custom lane name is kept. The role
+  // glyph, its capital letter and the written role always travel together,
+  // and the bank badge stays visually separate from the role badge.
+  const DEFAULT_TRACK_NAME = /^Track \d+$/;
+  const ROLE_LETTERS = Object.freeze({ drums: 'D', bass: 'B', vocals: 'V', other: 'O', percussion: 'P' });
+  function laneIdentity(trackIndex) {
+    const track = session.state.tracks[trackIndex];
+    const roles = [...new Set(session.state.clips
+      .filter((c) => c.trackIndex === trackIndex)
+      .map((c) => session.state.assets[c.assetId]?.source?.role)
+      .filter((r) => typeof r === 'string' && r.length > 0))];
+    // One role on the lane can be named; several roles are genuinely mixed.
+    const role = roles.length === 1 ? roles[0] : null;
+    const custom = Boolean(track.name?.trim()) && !DEFAULT_TRACK_NAME.test(track.name.trim());
+    const written = role ? roleLabel(role) : (roles.length ? 'Mixed stems' : 'Empty lane');
+    return {
+      role,
+      roles,
+      custom,
+      neutral: !role,
+      token: roleToken(role),
+      letter: role ? ROLE_LETTERS[role] ?? null : null,
+      title: custom ? track.name : written,
+    };
+  }
+  /** What the mute/solo/fader controls call this lane. */
+  const laneName = (trackIndex) => {
+    const id = laneIdentity(trackIndex);
+    if (id.custom) return id.title;
+    return id.role ? `${id.title}` : `Lane ${trackIndex + 1}`;
+  };
+  /** The full accessible name: bank, lane, custom name and role. */
+  const laneAria = (trackIndex) => {
+    const id = laneIdentity(trackIndex);
+    return [
+      `Lane ${trackIndex + 1}`,
+      `bank ${trackGroup(trackIndex)}`,
+      id.custom ? `name ${id.title}` : null,
+      id.role ? `role ${roleLabel(id.role)}` : (id.roles.length ? 'mixed stems' : 'empty lane'),
+    ].filter(Boolean).join(', ');
+  };
+  /** The recording's own stored title; never derived from a filename. */
+  function sourceTitleOf(asset) {
+    const title = asset?.source?.title;
+    return typeof title === 'string' && title.trim() ? title.trim() : null;
+  }
+  /** A clip's heading: the recording title, else the musician's custom lane name. */
+  function clipHeading(clip, asset) {
+    const id = laneIdentity(clip.trackIndex);
+    return sourceTitleOf(asset) ?? (id.custom ? id.title : null) ?? 'Untitled source';
+  }
+  /** The stem word on a clip: the owner's live label, else the written role. */
+  function clipStemText(asset) {
+    const role = asset?.source?.role ?? null;
+    return stemLabelOf(asset) ?? (role ? roleLabel(role) : null);
+  }
+
   // ------------------------------------------------------------- skeleton
 
   const root = h('section', {
@@ -217,8 +282,8 @@ export function mountArrangementPanel(opts) {
     'aria-keyshortcuts': 'G',
     title: 'Draw volume changes over time (G): click a lane to add a point, drag to move it, double-click to remove. Clips are held still while this is on; Esc returns to clip editing.',
   });
-  const undoBtn = h('button', { type: 'button', class: 'button', text: 'Undo', 'aria-keyshortcuts': 'Control+Z' });
-  const redoBtn = h('button', { type: 'button', class: 'button', text: 'Redo', 'aria-keyshortcuts': 'Control+Shift+Z' });
+  const undoBtn = h('button', { type: 'button', class: 'button', text: 'Undo one', 'aria-keyshortcuts': 'Control+Z' });
+  const redoBtn = h('button', { type: 'button', class: 'button', text: 'Redo one', 'aria-keyshortcuts': 'Control+Shift+Z' });
   const masterRange = h('input', {
     type: 'range', min: String(MIN_VOLUME_DB), max: String(MAX_VOLUME_DB), step: '0.5', 'aria-label': 'Master level (exported)',
   });
@@ -226,6 +291,7 @@ export function mountArrangementPanel(opts) {
   const monitorRange = h('input', { type: 'range', min: '-48', max: '0', step: '1', 'aria-label': 'Listening level (not exported)' });
   const monitorOut = h('output', { class: 'daw__value' });
 
+  const historyDepth = h('small', { class: 'daw__note' });
   const transport = h('div', { class: 'daw__transport', role: 'group', 'aria-label': 'Transport' }, [
     h('div', { class: 'daw__transport-buttons' }, [playBtn, pauseBtn, stopBtn]),
     readout,
@@ -234,7 +300,7 @@ export function mountArrangementPanel(opts) {
     h('div', { class: 'daw__field daw__zoom', role: 'group', 'aria-label': 'Zoom' }, ['Zoom', zoomOut, zoomText, zoomIn]),
     loopBtn,
     levelsBtn,
-    h('div', { class: 'daw__history', role: 'group', 'aria-label': 'Edit history' }, [undoBtn, redoBtn]),
+    h('div', { class: 'daw__history', role: 'group', 'aria-label': 'Edit history' }, [undoBtn, redoBtn, historyDepth]),
   ]);
 
   const levels = h('div', { class: 'daw__levels' }, [
@@ -250,8 +316,9 @@ export function mountArrangementPanel(opts) {
   const newBtn = h('button', { type: 'button', class: 'button', text: 'New' });
   const exportBtn = h('button', { type: 'button', class: 'button button--primary', text: 'Export WAV' });
   const saveState = h('span', { class: 'daw__save-state', 'data-field': 'save-state' });
+  const snapshots = snapshotControls(session, currentRegion);
   const projectRow = h('div', { class: 'daw__project', role: 'group', 'aria-label': 'Project' }, [
-    nameInput, saveBtn, openSelect, openBtn, newBtn, exportBtn, saveState, levels,
+    nameInput, saveBtn, openSelect, openBtn, newBtn, exportBtn, saveState, snapshots.root, levels,
   ]);
 
   // Import ("Bring in stems")
@@ -326,10 +393,12 @@ export function mountArrangementPanel(opts) {
   const hintLine = h('p', { class: 'daw__tip', 'data-field': 'hint', role: 'note' });
   const timelineWrap = h('div', { class: 'daw__timeline-wrap' }, [timeline, hintLine]);
 
-  // Inspector + producer
+  // Inspector + producer. The shell sidebar can own the Producer
+  // (`opts.producerContainer`); without one the panel keeps its own column,
+  // so an isolated panel still has a Producer.
   const inspector = h('aside', { class: 'daw__inspector', 'aria-label': 'Inspector' });
-  const producerMount = h('div', { class: 'daw__producer' });
-  const side = h('div', { class: 'daw__side' }, [inspector, producerMount]);
+  const producerMount = opts.producerContainer ?? h('div', { class: 'daw__producer' });
+  const side = h('div', { class: 'daw__side' }, opts.producerContainer ? [inspector] : [inspector, producerMount]);
 
   const messages = h('ul', { class: 'daw__messages', role: 'log', 'aria-live': 'polite', 'aria-label': 'Arrangement messages' });
   const honesty = h('p', {
@@ -340,10 +409,10 @@ export function mountArrangementPanel(opts) {
   const menuEl = h('div', { class: 'daw__menu', role: 'menu', 'aria-label': 'Edit', hidden: 'true' });
 
   root.append(
-    h('div', { class: 'daw__top' }, [transport]),
     projectRow,
     importBox,
     placeBox,
+    h('div', { class: 'daw__top' }, [transport]),
     h('div', { class: 'daw__body' }, [timelineWrap, side]),
     honesty,
     messages,
@@ -412,6 +481,7 @@ export function mountArrangementPanel(opts) {
 
   function updatePlayhead() {
     const beat = session.playheadBeat();
+    lens?.highlight(beat);
     const x = beat * pxPerBeat();
     playhead.style.transform = `translateX(${x}px)`;
     const cueBeat = session.cueBeat;
@@ -523,6 +593,9 @@ export function mountArrangementPanel(opts) {
     ].filter(Boolean).join(' · ');
     const role = asset?.source?.role ?? null;
     const token = role ? roleToken(role) : null;
+    const heading = clipHeading(clip, asset);
+    const stemText = clipStemText(asset);
+    const fullLabel = [heading, stemText, badges].filter(Boolean).join(' · ');
     const el = h('div', {
       class: `daw__clip daw__clip--${group}${selected ? ' is-selected' : ''}${token ? ' has-role' : ''}`,
       role: 'button',
@@ -530,12 +603,16 @@ export function mountArrangementPanel(opts) {
       'aria-pressed': String(selected),
       'aria-keyshortcuts': 'F',
       'data-role-token': token?.token,
-      'aria-label': `${stemLabelOf(asset) ? `${stemLabelOf(asset)}, ` : ''}${asset?.name ?? clip.id}, ${musicalPosition(clip.timelineStartBeat, beatsPerBar())}, ${fmtBeats(clip.durationBeats)}`,
-      dataset: { clipId: clip.id },
+      'aria-label': `${fullLabel}, ${musicalPosition(clip.timelineStartBeat, beatsPerBar())}, ${fmtBeats(clip.durationBeats)}`,
+      dataset: { clipId: clip.id, fullLabel },
       style: { left: `${left}px`, width: `${width}px` },
     }, [
       token ? h('span', { class: 'daw__clip-role', 'aria-hidden': 'true' }, [roleGlyph(role, { size: 12 })]) : null,
-      h('span', { class: 'daw__clip-label', text: `${session.state.tracks[clip.trackIndex].name}${stemLabelOf(asset) ? ` · ${stemLabelOf(asset)}` : ''}${badges ? ` · ${badges}` : ''}` }),
+      h('span', { class: 'daw__clip-label' }, [
+        h('span', { class: 'daw__clip-source', text: heading }),
+        stemText ? h('span', { class: 'daw__clip-stem', text: ` · ${stemText}` }) : null,
+        badges ? h('span', { class: 'daw__clip-badges', text: ` · ${badges}` }) : null,
+      ]),
       canvas, fadeIn, fadeOut,
       h('span', { class: 'daw__handle daw__handle--start', dataset: { grip: 'start' }, 'aria-hidden': 'true' }),
       h('span', { class: 'daw__handle daw__handle--end', dataset: { grip: 'end' }, 'aria-hidden': 'true' }),
@@ -544,7 +621,8 @@ export function mountArrangementPanel(opts) {
       h('span', { class: 'daw__gain-grip', dataset: { grip: 'gain' }, title: 'Clip gain: drag up or down (Alt for fine). Track level is separate.', 'aria-hidden': 'true', text: fmtDb(clip.clipGainDb), hidden: width < 96 ? 'true' : undefined }),
       h('span', { class: 'daw__slip-grip', dataset: { grip: 'slip' }, title: 'Slip: drag to choose which part of the stem plays here. The clip does not move.', 'aria-hidden': 'true' }),
     ]);
-    el.title = 'Drag to move this clip. Shift-drag slips the audio inside it. Drag its edges to trim.';
+    el.title = `${fullLabel}. Drag to move this clip. Shift-drag slips the audio inside it. Drag its edges to trim.`;
+    lens?.decorate(el, clip.id);
     win.requestAnimationFrame(() => drawWaveform(canvas, clip, width));
     return el;
   }
@@ -855,6 +933,7 @@ export function mountArrangementPanel(opts) {
   }
 
   function renderLanes() {
+    lens?.rebuild();
     const ppb = pxPerBeat();
     const bpb = beatsPerBar();
     const endBeat = Math.max(session.arrangementEndBeat() + 8 * bpb, 32 * bpb);
@@ -884,7 +963,7 @@ export function mountArrangementPanel(opts) {
         class: `daw__lane daw__lane--${trackGroup(track.trackIndex)}${ui.selectedTrack === track.trackIndex ? ' is-selected' : ''}`,
         dataset: { track: String(track.trackIndex) },
         role: 'group',
-        'aria-label': `Lane ${track.name}`,
+        'aria-label': laneAria(track.trackIndex),
       });
       row.append(envelopeLayer(track, width));
       for (const clip of session.state.clips) if (clip.trackIndex === track.trackIndex) row.append(clipEl(clip));
@@ -915,27 +994,43 @@ export function mountArrangementPanel(opts) {
     replaceChildren(headers, session.state.tracks.map((track) => {
       const i = track.trackIndex;
       const group = trackGroup(i);
+      const id = laneIdentity(i);
       const mute = h('button', {
-        type: 'button', class: 'daw__ms', 'aria-pressed': String(track.mute), 'aria-label': `Mute ${track.name}`, text: 'M',
+        type: 'button', class: 'daw__ms', 'aria-pressed': String(track.mute), 'aria-label': `Mute ${laneName(i)}`, text: 'M',
       });
       const solo = h('button', {
-        type: 'button', class: 'daw__ms', 'aria-pressed': String(track.solo), 'aria-label': `Solo ${track.name}`, text: 'S',
+        type: 'button', class: 'daw__ms', 'aria-pressed': String(track.solo), 'aria-label': `Solo ${laneName(i)}`, text: 'S',
       });
       mute.addEventListener('click', () => session.apply({ name: 'setTrackMute', args: { trackIndex: i, mute: !track.mute } }));
       solo.addEventListener('click', () => session.apply({ name: 'setTrackSolo', args: { trackIndex: i, solo: !track.solo } }));
       const vol = h('input', {
         type: 'range', min: String(MIN_VOLUME_DB), max: String(MAX_VOLUME_DB), step: '0.5',
-        value: String(track.volumeDb), 'aria-label': `${track.name} level`, class: 'daw__head-fader',
+        value: String(track.volumeDb), 'aria-label': `${laneName(i)} level`, class: 'daw__head-fader',
       });
       bindGesture(vol, `vol:${i}`, (v) => ({ name: 'setTrackVolume', args: { trackIndex: i, volumeDb: v } }));
       const audible = anySolo ? track.solo : !track.mute;
       const head = h('div', {
         class: `daw__head daw__head--${group}${ui.selectedTrack === i ? ' is-selected' : ''}${audible ? '' : ' is-silent'}`,
         role: 'listitem',
+        dataset: { track: String(i) },
       }, [
-        h('button', { type: 'button', class: 'daw__head-name', 'aria-label': `Select ${track.name}`, dataset: { trackSelect: String(i) } }, [
-          h('span', { class: 'daw__head-index', text: `TRACK ${i + 1} · ${group}` }),
-          h('strong', { text: track.name }),
+        h('button', { type: 'button', class: 'daw__head-name', 'aria-label': `Select ${laneAria(i)}`, dataset: { trackSelect: String(i) } }, [
+          h('span', { class: 'daw__head-index' }, [
+            h('span', { class: `daw__head-bank daw__head-bank--${group}`, text: `Bank ${group}` }),
+            h('span', { class: 'daw__head-lane', text: `Lane ${i + 1}` }),
+          ]),
+          h('span', { class: 'daw__head-identity' }, [
+            h('span', {
+              class: `daw__head-role${id.neutral ? ' is-neutral' : ''}`,
+              dataset: { roleToken: id.token.token },
+              title: id.role ? `${id.letter ? `${id.letter} · ` : ''}${id.title}` : id.title,
+              'aria-hidden': 'true',
+            }, [
+              roleGlyph(id.role, { size: 14 }),
+              id.letter ? h('span', { class: 'daw__head-role-letter', text: id.letter }) : null,
+            ]),
+            h('strong', { class: 'daw__head-title', text: id.title }),
+          ]),
         ]),
         h('div', { class: 'daw__head-ms' }, [mute, solo]),
         vol,
@@ -968,9 +1063,10 @@ export function mountArrangementPanel(opts) {
     const i = ui.selectedTrack;
     const track = session.state.tracks[i];
     const group = trackGroup(i);
+    const id = laneIdentity(i);
     replaceChildren(inspector, [
-      h('h3', { class: `daw__ins-title daw__ins-title--${group}`, text: `Track · ${track.name}` }),
-      h('p', { class: 'daw__ins-sub', text: `Lane ${i + 1} · bank ${group}. Select a clip to edit it.` }),
+      h('h3', { class: `daw__ins-title daw__ins-title--${group}`, text: `Track · ${id.title}` }),
+      h('p', { class: 'daw__ins-sub', text: `Lane ${i + 1} · bank ${group}${id.custom ? '' : ' · role from the stems on this lane'}. Select a clip to edit it.` }),
       selectedPointLine(track),
       rangeRow('Level', {
         min: MIN_VOLUME_DB, max: MAX_VOLUME_DB, step: 0.5, value: track.volumeDb, format: fmtDb,
@@ -1112,9 +1208,17 @@ export function mountArrangementPanel(opts) {
       ? `${asset.nativeBpm} BPM (${asset.nativeBpmSource === 'owner' ? 'entered' : 'measured'})`
       : 'unknown';
 
+    const id = laneIdentity(clip.trackIndex);
     replaceChildren(inspector, [
-      h('h3', { class: `daw__ins-title daw__ins-title--${group}`, text: `Clip · ${session.state.tracks[clip.trackIndex].name}` }),
-      h('p', { class: 'daw__ins-sub', text: [src.title, src.method, src.stemSetId ? `set ${String(src.stemSetId).slice(0, 8)}` : null, `lane ${clip.trackIndex + 1}`].filter(Boolean).join(' · ') }),
+      h('h3', { class: `daw__ins-title daw__ins-title--${group}`, text: `Clip · ${clipHeading(clip, asset)}` }),
+      h('p', {
+        class: 'daw__ins-sub',
+        text: [
+          `Lane ${clip.trackIndex + 1} · bank ${trackGroup(clip.trackIndex)}`,
+          id.custom ? id.title : null,
+          src.method, src.stemSetId ? `set ${String(src.stemSetId).slice(0, 8)}` : null,
+        ].filter(Boolean).join(' · '),
+      }),
       src.stemSetId && src.role ? h('p', {
         class: 'daw__ins-sub daw__ins-stem', 'data-field': 'stem-identity',
         text: `Stem: ${stemLabelOf(asset) ?? src.role} · ${roleLabel(src.role)} of “${src.title || src.trackId || 'its recording'}”`,
@@ -1203,6 +1307,7 @@ export function mountArrangementPanel(opts) {
   }
 
   function renderProject() {
+    snapshots.sync();
     if (doc.activeElement !== nameInput) nameInput.value = session.projectName;
     saveState.textContent = session.projectId
       ? (session.dirty ? 'unsaved changes' : 'all edits saved')
@@ -1220,7 +1325,12 @@ export function mountArrangementPanel(opts) {
       : 'Loop off';
     undoBtn.disabled = !session.edit.canUndo;
     redoBtn.disabled = !session.edit.canRedo;
-    undoBtn.textContent = `Undo${session.edit.canUndo ? ` (${session.edit.historyDepth.past})` : ''}`;
+    const { past, future } = session.edit.historyDepth;
+    historyDepth.textContent = `${past} back · ${future} forward`;
+    undoBtn.title = session.edit.nextUndo ? `Undo ${session.edit.nextUndo}` : 'Nothing to undo';
+    redoBtn.title = session.edit.nextRedo ? `Redo ${session.edit.nextRedo}` : 'Nothing to redo';
+    undoBtn.setAttribute('aria-description', undoBtn.title);
+    redoBtn.setAttribute('aria-description', redoBtn.title);
     const master = session.state.master?.volumeDb ?? 0;
     if (doc.activeElement !== masterRange) masterRange.value = String(master);
     masterOut.textContent = fmtDb(master);
@@ -1470,6 +1580,14 @@ export function mountArrangementPanel(opts) {
   // ------------------------------------------------------------- pointer gestures
 
   const beatAt = (clientX) => (clientX - content.getBoundingClientRect().left) / pxPerBeat();
+
+  // Lyric lens: read-only, silent. It never calls session.apply.
+  lens = mountLyricLens({
+    doc, host: root, lanes, beatAtX: beatAt, getState: () => session.state, getBeatsPerBar: beatsPerBar,
+    vocalMap, wordsFor, lyricNote, subscribeLyrics,
+    isBusy: () => Boolean(ui.drag || ui.envDrag), onAnnounce,
+  });
+  lens.rebuild();
   const laneHeight = () => lanes.firstElementChild?.offsetHeight || LANE_HEIGHT;
   const laneAt = (clientY) => {
     const r = lanes.getBoundingClientRect();
@@ -1722,7 +1840,13 @@ export function mountArrangementPanel(opts) {
     if (ev.target.closest?.('.daw__ruler')) key = 'ruler';
     else if (ui.drawLevels) key = 'levels';
     else if (grip && HINTS[grip]) key = grip;
-    else if (ev.target.closest?.('.daw__clip')) key = 'move';
+    else if (ev.target.closest?.('.daw__clip')) {
+      // Short clips cannot show their full name. The quiet line under the
+      // timeline carries it on hover and touch without covering a neighbour.
+      const over = ev.target.closest('.daw__clip');
+      hintLine.textContent = over.dataset.fullLabel ? `${over.dataset.fullLabel}. ${HINTS.move}` : HINTS.move;
+      return;
+    }
     hintLine.textContent = HINTS[key];
   });
   on(timeline, 'pointerleave', () => { if (!ui.drag) hintLine.textContent = ui.drawLevels ? HINTS.levels : HINTS.idle; });
@@ -1780,6 +1904,7 @@ export function mountArrangementPanel(opts) {
   });
   on(lanes, 'focusin', (ev) => {
     const el = ev.target.closest?.('.daw__clip');
+    if (el?.dataset.fullLabel) hintLine.textContent = `${el.dataset.fullLabel}. ${HINTS.move}`;
     if (el && ui.selectedClipId !== el.dataset.clipId && !ui.drag) {
       ui.selectedClipId = el.dataset.clipId;
       ui.selectedTrack = clipById(el.dataset.clipId)?.trackIndex ?? ui.selectedTrack;
@@ -1790,6 +1915,9 @@ export function mountArrangementPanel(opts) {
         c.setAttribute('aria-pressed', String(sel));
       });
     }
+  });
+  on(lanes, 'focusout', () => {
+    if (!ui.drag) hintLine.textContent = ui.drawLevels ? HINTS.levels : HINTS.idle;
   });
 
   // ------------------------------------------------------------- toolbar wiring
@@ -1814,8 +1942,14 @@ export function mountArrangementPanel(opts) {
   playBtn.addEventListener('click', () => { void play(); });
   pauseBtn.addEventListener('click', () => session.pause());
   stopBtn.addEventListener('click', () => session.stop());
-  undoBtn.addEventListener('click', () => { if (session.undo()) onAnnounce('Undone.'); });
-  redoBtn.addEventListener('click', () => { if (session.redo()) onAnnounce('Redone.'); });
+  function stepHistory(forward) {
+    const label = forward ? session.edit.nextRedo : session.edit.nextUndo;
+    if (forward ? session.redo() : session.undo()) {
+      onAnnounce(`${forward ? 'Redid' : 'Undid'} ${label}.`);
+    }
+  }
+  undoBtn.addEventListener('click', () => stepHistory(false));
+  redoBtn.addEventListener('click', () => stepHistory(true));
   snapSelect.addEventListener('change', () => { ui.snap = snapSelect.value; });
   zoomIn.addEventListener('click', () => setZoom(ui.zoomIndex + 1));
   zoomOut.addEventListener('click', () => setZoom(ui.zoomIndex - 1));
@@ -2130,7 +2264,10 @@ export function mountArrangementPanel(opts) {
     if (offer) placeBox.open = true;
   });
   listeners.push(offStemOffer);
-  listeners.push(onStemCard(() => { if (!ui.disposed && root.isConnected) render(); }));
+  listeners.push(onStemCard(card => {
+    if (ui.disposed || !root.isConnected || ui.drag || ui.envDrag) return;
+    if (Object.values(session.state.assets).some(a => a.source?.stemSetId === card.stem_set_id)) render();
+  }));
 
   // ------------------------------------------------------------- Stem-Focus (clip mode)
   // OPERATION STUDIO SURGEON. The shared Focus panel drives THIS clip through
@@ -2330,9 +2467,9 @@ export function mountArrangementPanel(opts) {
       if (session.isPlaying()) session.stop(); else void play();
     } else if (mod && (ev.key === 'z' || ev.key === 'Z')) {
       ev.preventDefault();
-      if (ev.shiftKey) session.redo(); else session.undo();
+      stepHistory(ev.shiftKey);
     } else if (mod && (ev.key === 'y' || ev.key === 'Y')) {
-      ev.preventDefault(); session.redo();
+      ev.preventDefault(); stepHistory(true);
     } else if (mod && (ev.key === 'd' || ev.key === 'D')) {
       ev.preventDefault(); duplicateSelected();
     } else if (mod && !ev.shiftKey && !ev.altKey && (ev.key === 'x' || ev.key === 'X' || ev.key === 'c' || ev.key === 'C')
@@ -2405,7 +2542,7 @@ export function mountArrangementPanel(opts) {
   // through the same command path.
   // OPERATION THE LISTENING ROOM: the producer may also draw its idea on the
   // timeline (outlines of clips that are not playing yet).
-  producerHandle = opts.producer?.({ container: producerMount, session, onAnnounce, rerender: () => (ui.envDrag ? paintLiveEnvelope(ui.envDrag.trackIndex) : render()), selectedClipId: () => ui.selectedClipId, bringIn: (group, args, guard) => producerImport(group, args, guard), play: (guard) => play(guard), producerHooks }) ?? null;
+  producerHandle = opts.producer?.({ container: producerMount, session, onAnnounce, rerender: () => (ui.envDrag ? paintLiveEnvelope(ui.envDrag.trackIndex) : render()), selectedClipId: () => ui.selectedClipId, currentRegion, bringIn: (group, args, guard) => producerImport(group, args, guard), play: (guard) => play(guard), producerHooks }) ?? null;
   const producerDispose = typeof producerHandle === 'function' ? producerHandle : producerHandle?.dispose ?? null;
   producerPreview = typeof producerHandle?.preview === 'function' ? producerHandle.preview : () => [];
   producerEnvelopes = typeof producerHandle?.envelopes === 'function' ? producerHandle.envelopes : () => [];
@@ -2433,8 +2570,10 @@ export function mountArrangementPanel(opts) {
     },
     placeOffered,
     dispose() {
+      snapshots.dispose();
       if (ui.disposed) return;
       ui.disposed = true;
+      lens?.dispose();
       if (ui.rafId !== null) win.cancelAnimationFrame(ui.rafId);
       for (const off of listeners) off();
       producerDispose?.();
