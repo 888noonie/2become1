@@ -318,6 +318,15 @@ export function mountProducerChat({ fetchJson, onStop = () => {}, onAnnounce = (
       turn.meta = text;
       li.append(h('small', { class: 'daw__chat-meta', text }));
     },
+    /** "Read the Living Score: N bars, timing only." under the Producer's turn, only when the server used one. */
+    noteScore(text) {
+      const turn = history.turns.at(-1);
+      if (!text || !turn || turn.role !== 'producer' || turn.score) return;
+      const li = turn.lines.at(-1)?.el;
+      if (!li) return;
+      turn.score = text;
+      li.append(h('small', { class: 'daw__chat-score', text }));
+    },
     /** New or Open: a different project, a new conversation. */
     clear() {
       history.clear();

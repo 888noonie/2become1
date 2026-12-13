@@ -1,4 +1,5 @@
-import { lyricControls } from "./lyric-source.js";
+import { lyricControls, wordsFor } from "./lyric-source.js";
+import { producerScoreFor, scoreUsedLine } from '../arrangement/score-reasons.js';
 import { eclipseExport, previewRequest } from './eclipse-export.js';
 // js/components/arrangement-producer.js — the AI Producer inside the arrangement.
 //
@@ -456,7 +457,7 @@ const MOVE_WORDS = {
   'previous-vocal': 'the previous vocal', 'take-over': 'you taking over', surprise: 'a surprise',
 };
 
-export function mountArrangementProducer({ container, session, onAnnounce = () => {}, rerender = () => {}, selectedClipId = () => null, currentRegion = () => null, fetchImpl = null, bringIn = null, play = null, registry = null, panel: panelHooks = null, producerHooks = null, analysisWaitSec = ANALYSIS_WAIT_SEC, mountChat = mountProducerChat }) {
+export function mountArrangementProducer({ container, session, onAnnounce = () => {}, rerender = () => {}, selectedClipId = () => null, currentRegion = () => null, fetchImpl = null, bringIn = null, play = null, registry = null, panel: panelHooks = null, producerHooks = null, analysisWaitSec = ANALYSIS_WAIT_SEC, mountChat = mountProducerChat, scoreDeps = {} }) {
   // The Arrangement panel hands its Export and Full length hooks over as producerHooks.
   const panel = panelHooks ?? producerHooks;
   // The Studio's control registry (js/arrangement/action-registry.js). Loaded on
@@ -474,7 +475,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
   /** idea: { fields, before: Map, last: Map, touched: Set, hearing: 'idea'|'mine'|'kept', spec? } */
   let idea = null;
   const fetcher = fetchImpl ?? session.deps?.fetchImpl ?? ((...a) => fetch(...a));
-  const conv = { spec: null, analyses: {}, sources: null, wait: null, busy: false, model: null, absorbed: null, pending: null, mode: 'jam', harmony: null, decks: null, epoch: 0, turn: 0, loadAbort: null, confirm: null, cards: new Set(), statusOwner: null, turnAbort: null, turnMeta: null, thinkingModel: '', writeError: null };
+  const conv = { spec: null, analyses: {}, sources: null, wait: null, busy: false, model: null, absorbed: null, pending: null, mode: 'jam', harmony: null, decks: null, epoch: 0, turn: 0, loadAbort: null, confirm: null, cards: new Set(), statusOwner: null, turnAbort: null, turnMeta: null, scoreUsed: null, scoreSent: null, thinkingModel: '', writeError: null };
 
   function captureAuthority() {
     const { turn, epoch, mode } = conv;
@@ -608,6 +609,12 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
   ]));
 
   /** `owner` (an operation's guard) is remembered so only it may clear its own words. */
+  /** The Living Score for a request body, built at send time (never cached); {} when there is none. */
+  function scoreField() {
+    const score = producerScoreFor(session, { peaksFor, wordsFor, ...scoreDeps });
+    conv.scoreSent = { score, noClips: session.state.clips.length === 0 };
+    return score ? { score } : {};
+  }
   function say(text, owner = null) { status.textContent = text; conv.statusOwner = owner; onAnnounce(text); }
 
   // A line written after New or Open first starts that project's conversation.
@@ -2736,7 +2743,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
       answer = await json('/api/producer/agent', {
         method: 'POST', headers: { 'content-type': 'application/json' },
         // Send the source table and its allocation watermark on every turn.
-        body: JSON.stringify({ message, project: { ...project, ...sourceTable(), eclipseReady: Boolean(session.state.clips.length) }, history: chat.history.forModel(), ...asked }),
+        body: JSON.stringify({ message, project: { ...project, ...sourceTable(), eclipseReady: Boolean(session.state.clips.length) }, history: chat.history.forModel(), ...asked, ...scoreField() }),
         signal: conv.turnAbort?.signal,
       });
     } catch (err) {
@@ -2751,6 +2758,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     }
     conv.asking = false;
     if (guard.status() === 'retired') return true;
+    conv.scoreUsed = answer?.scoreUsed ?? null;
     adoptSources(answer); // the server may have minted or retired handles
     // Which model answered, how it thought and how long it took: shown small under the turn.
     const answeredBy = typeof answer?.model === 'string' ? answer.model : (answer?.model?.name ?? pick.model);
@@ -3825,6 +3833,8 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     conv.asking = true;
     conv.turnAbort = auth.abort;
     conv.turnMeta = null;
+    conv.scoreUsed = null;
+    conv.scoreSent = null;
     sync();
     line('you', wait.message, 'is-continued');
     const live = () => auth.alive();
@@ -3843,6 +3853,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
         conv.asking = false;
         sync();
         chat.finishTurn(conv.turnMeta);
+        chat.noteScore(scoreUsedLine(conv.scoreUsed, conv.scoreSent ?? undefined));
       }
     }
   }
@@ -4018,6 +4029,8 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     // as they are at Send. A composition is only good for these.
     const compose = captureCompose(conv.turnAbort);
     conv.turnMeta = null;
+    conv.scoreUsed = null;
+    conv.scoreSent = null;
     conv.asking = true;
     conv.thinkingModel = chat.selection().model || conv.model?.model || '';
     conv.busy = true;
@@ -4118,8 +4131,9 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
           const authority = captureAuthority();
           conv.askedModel = true;
           const classified = await json('/api/producer/creative', {
-            method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ message, project }),
+            method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ message, project, ...scoreField() }),
           });
+          conv.scoreUsed = classified?.scoreUsed ?? null;
           if (!authority.current()) {
             answer('The decks are yours, so I have not placed it.');
             return;
@@ -4149,9 +4163,10 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
       const pick = chat.selection();
       const modelAnswer = await json('/api/producer/converse', {
         method: 'POST', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ message, project, history: chat.history.forModel(), think: pick.think, ...(pick.model ? { model: pick.model } : {}) }),
+        body: JSON.stringify({ message, project, history: chat.history.forModel(), think: pick.think, ...(pick.model ? { model: pick.model } : {}), ...scoreField() }),
         signal: conv.turnAbort?.signal,
       });
+      conv.scoreUsed = modelAnswer?.scoreUsed ?? null;
       if (!sameProject()) return;
       await analysesFor(groups);
       if (!sameProject()) return;
@@ -4171,6 +4186,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
         conv.asking = false;
         sync();
         chat.finishTurn(conv.turnMeta);
+        chat.noteScore(scoreUsedLine(conv.scoreUsed, conv.scoreSent ?? undefined));
         if (conv.askedModel) { conv.askedModel = false; void refreshModel(); }
       }
     }

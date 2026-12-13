@@ -59,18 +59,19 @@ function stubRegistry(plan) {
   };
 }
 
-async function mounted({ onAgent = () => ({ status: 200, body: { reply: '', steps: [], actions: [] } }), models = { status: 200, body: MODELS }, registry = null, groups = ['A', 'B'] } = {}) {
+async function mounted({ onAgent = () => ({ status: 200, body: { reply: '', steps: [], actions: [] } }), models = { status: 200, body: MODELS }, registry = null, groups = ['A', 'B'], scoreDeps = {}, onConverse = null, modelInfo = {} } = {}) {
   const calls = [];
   const reply = (status, body) => ({ ok: status < 400, status, json: async () => body, arrayBuffer: async () => new ArrayBuffer(8) });
   let s = null;
   const fetchImpl = async (url, init = {}) => {
     calls.push({ url, method: init.method ?? 'GET', body: init.body ? JSON.parse(init.body) : null, signal: init.signal });
-    if (url === '/api/producer/model') return reply(200, { provider: 'ollama', model: 'deep:cloud', local: false, available: true, agent: true, note: 'ok' });
+    if (url === '/api/producer/model') return reply(200, { provider: 'ollama', model: 'deep:cloud', local: false, available: true, agent: true, note: 'ok', ...modelInfo });
     if (url === '/api/producer/models') { if (models.throws) throw new Error(models.throws); return reply(models.status, models.body); }
     if (url === '/api/producer/agent') {
       const out = await onAgent(JSON.parse(init.body), calls, init.signal);
       return reply(out.status, out.body);
     }
+    if (url === '/api/producer/converse' && onConverse) { const out = onConverse(JSON.parse(init.body)); return reply(out.status, out.body); }
     if (url.startsWith('/api/arrangements/')) return reply(200, { id: 'saved-x', name: 'Saved', project: JSON.parse(s.edit.serialize()) });
     if (url.endsWith('/listening')) return reply(404, { error: { code: 'NOT_ANALYSED', message: 'not yet' } });
     return reply(200, {});
@@ -86,7 +87,7 @@ async function mounted({ onAgent = () => ({ status: 200, body: { reply: '', step
     fetchJson: async (url) => ({ id: url.split('/').pop(), name: 'T', bpm: 63.8 }),
     listStems: async () => ({ variants: [] }),
     // The real panel passes its own producerHooks; nothing is injected here (Opus, merge review).
-    producer: (o) => mountArrangementProducer({ ...o, registry }),
+    producer: (o) => mountArrangementProducer({ ...o, registry, scoreDeps }),
   });
   const info = { A: ['tA', 'Looking For Love', 63], B: ['tB', 'Need To Feel Loved', 63.8] };
   for (const g of groups) {
@@ -483,4 +484,79 @@ test('the owner button receives the Arrangement panel’s own Export and Full le
   assert.equal(given.length, 1);
   assert.equal(typeof given[0]?.exportMix, 'function', 'the panel hooks reached the registry');
   assert.equal(typeof given[0]?.chooseFullLength, 'function');
+});
+
+// ---------------------------------------------------------------- 2E-1: the Living Score on every request
+
+const scoreLine = (prod) => prod.querySelector('.daw__chat-score')?.textContent ?? null;
+
+test('the agent request carries the score, timing only, and no word text', async () => {
+  const words = [{ w: 'zebrafish', start: 31, end: 32, p: 0.9 }, { w: 'quiltwork', start: 32.2, end: 33, p: 0.9 }];
+  const m = await mounted({ onAgent: () => answer([]), scoreDeps: { wordsFor: () => words } });
+  await m.tell('hello');
+  const body = agentCalls(m.calls)[0].body;
+  assert.equal(body.score.v, 'sm1');
+  assert.ok(body.score.bars > 0);
+  assert.equal(body.score.lanes.length, 8);
+  const raw = JSON.stringify(body);
+  assert.doesNotMatch(raw, /zebrafish|quiltwork/, 'no word text leaves the browser');
+  assert.ok(body.score.phrases.length > 0 && body.score.phrases.every((p) => !('t' in p)), 'phrase timing is present, text is not');
+});
+
+test('the converse request carries the score', async () => {
+  const m = await mounted({
+    modelInfo: { agent: false, agentOff: true },
+    onConverse: () => ({ status: 200, body: { intent: { action: 'none', reply: 'plain' }, resolved: {}, model: { name: 'm' }, scoreUsed: { bars: 8, words: false, reduced: [] } } }),
+  });
+  await m.tell('hello');
+  const call = m.calls.find((c) => c.url === '/api/producer/converse');
+  assert.equal(call.body.score.v, 'sm1');
+  assert.equal(scoreLine(m.prod), 'Read the Living Score: 8 bars, timing only.');
+});
+
+test('the Read the Living Score line shows only when scoreUsed is present', async () => {
+  let n = 0;
+  const m = await mounted({ onAgent: () => { n += 1; return answer([], n === 1 ? { scoreUsed: { bars: 16, words: false, reduced: ['cells-2-bar'] } } : {}); } });
+  await m.tell('first');
+  assert.equal(scoreLine(m.prod), 'Read the Living Score: 16 bars, timing only, at 2-bar detail.');
+  await m.tell('second');
+  const texts = [...m.prod.querySelectorAll('.daw__chat-score')].map((e) => e.textContent);
+  assert.deepEqual(texts, ['Read the Living Score: 16 bars, timing only, at 2-bar detail.', 'Living Score not used.'], 'the second turn never claims a read');
+});
+
+test('a sent score the server did not use says so', async () => {
+  const m = await mounted({ onAgent: () => answer([]) });
+  await m.tell('hello');
+  assert.equal(scoreLine(m.prod), 'Living Score not used.');
+});
+
+test('no clips: no score field, and the line says there is no score yet', async () => {
+  const m = await mounted({ groups: [], onAgent: () => answer([]) });
+  await m.tell('hello');
+  const body = agentCalls(m.calls)[0].body;
+  assert.equal('score' in body, false);
+  assert.equal(scoreLine(m.prod), 'No Living Score yet (no clips).');
+});
+
+test('a builder exception still sends the message, without a score, and no line', async () => {
+  const quiet = console.warn;
+  const logged = [];
+  console.warn = (...a) => logged.push(a);
+  try {
+    const m = await mounted({ onAgent: () => answer([]), scoreDeps: { peaksFor: () => { throw new Error('peaks exploded'); } } });
+    await m.tell('hello');
+    const body = agentCalls(m.calls)[0].body;
+    assert.equal(body.message, 'hello');
+    assert.equal('score' in body, false);
+    assert.equal(scoreLine(m.prod), null);
+    assert.ok(logged.length >= 1);
+  } finally { console.warn = quiet; }
+});
+
+test('NO_PEAKS in the sent score adds "some stems not measured"', async () => {
+  const m = await mounted({ onAgent: () => answer([], { scoreUsed: { bars: 8, words: false, reduced: [] } }), scoreDeps: { peaksFor: () => null } });
+  await m.tell('hello');
+  const body = agentCalls(m.calls)[0].body;
+  assert.ok(body.score.notes.some((x) => String(x).startsWith('NO_PEAKS')));
+  assert.equal(scoreLine(m.prod), 'Read the Living Score: 8 bars, timing only; some stems not measured.');
 });

@@ -1804,3 +1804,15 @@ for (const name of ['Take over', 'Take back']) {
     assert.equal(s.state.clips.filter((clip) => String(clip.id).startsWith('idea-')).length, 0, 'the stalled take placed nothing');
   });
 }
+
+test('the creative request carries the Living Score, timing only', async () => {
+  globalThis.creativeReply = { move: 'surprise', model: 'fixture', local: true };
+  const { tell, calls } = await mounted();
+  await tell('Take the decks');
+  await tell('Give it some sparkle');
+  const call = calls.find((c) => c.url === '/api/producer/creative');
+  assert.ok(call, 'the creative route was asked');
+  assert.equal(call.body.score.v, 'sm1');
+  assert.ok(call.body.score.lanes.length > 0);
+  assert.ok(call.body.score.phrases.every((p) => !('t' in p)));
+});
