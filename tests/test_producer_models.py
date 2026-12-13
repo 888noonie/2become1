@@ -523,7 +523,8 @@ def test_the_models_route_reports_the_daemons_reason(client, monkeypatch):
 
 
 def _recorder(seen: dict):
-    def fake_run(message, project, history, *, service, model=None, think="off", score=None):
+    def fake_run(message, project, history, *, service, model=None, think="off", score=None,
+                 privacy=None):
         seen.update(message=message, project=project, history=history,
                     service=service, model=model, think=think, score=score)
         return {"reply": "ok", "steps": [], "actions": [], "notes": [], "refused": [],
@@ -605,7 +606,7 @@ def test_the_listening_room_route_still_accepts_its_history(client, monkeypatch)
     seen: dict = {}
 
     def fake_converse(message, project, analyses, history=None, *, model=None, think="off",
-                       score=None):
+                       score=None, privacy=None):
         seen.update(message=message, history=history, model=model, think=think)
         return {"intent": {"action": "answer", "reply": "OK."}}
 
@@ -623,7 +624,7 @@ def test_the_converse_route_passes_the_chosen_model_and_think(client, monkeypatc
     seen: dict = {}
 
     def fake_converse(message, project, analyses, history=None, *, model=None, think="off",
-                       score=None):
+                       score=None, privacy=None):
         seen.update(message=message, model=model, think=think)
         return {"intent": {"action": "answer", "reply": "OK."}}
 

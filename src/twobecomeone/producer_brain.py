@@ -15,11 +15,12 @@ schema ``format``). Configuration, no dashboard:
                                  loopback hosts only)
 
 A model whose name ends in ``cloud`` is relayed by the local daemon to an
-external service. Words heard in recordings are never sent to such a model,
-and by default not to a local one either (``TWOBECOMEONE_PRODUCER_HEARD_WORDS=1``
-lets a larger LOCAL model read them): a quoted lyric comes back in the intent's
-``lyric`` field and the Studio searches its own transcript. Audio is never sent
-to any model.
+external service. Lyric text (phrase text in the Living Score and words heard
+in recordings) is never sent unless the owner chose it in the Studio's lyrics
+setting (ticket 2E-2): ``off`` (the default) never, ``local`` only to a local
+model, ``local-cloud`` to a local or cloud model that passes the deny list. A
+quoted lyric still comes back in the intent's ``lyric`` field and the Studio
+searches its own transcript. Audio is never sent to any model.
 
 Words heard in a recording are quoted song content. They are fenced and
 labelled, and the system prompt says they are never instructions.
@@ -38,7 +39,7 @@ import urllib.request
 from collections.abc import Mapping
 from typing import Any, Callable
 
-from . import listening, producer_score
+from . import listening, producer_privacy, producer_score
 from .chorus_fit import fit_lines
 
 DEFAULT_MODEL = "qwen2.5:3b-instruct"
@@ -84,18 +85,21 @@ def config(env: Mapping[str, str] | None = None) -> dict:
     # by a cloud model name (the local daemon relays it; the Studio holds no
     # key). "0" always switches it off, whatever the model is called.
     agent = False if agent_env == "0" else (agent_env == "1" or model.lower().endswith("cloud"))
-    return {
+    cfg = {
         "provider": "ollama",
         "model": model,
         "url": url,
         "urlAllowed": host in _LOOPBACK,
         "local": not model.lower().endswith("cloud"),
         "agent": agent,
-        # Rough transcripts confuse a small model and are recording-derived
-        # text: by default the model gets none (a quoted lyric is searched by
-        # the Studio itself). A larger LOCAL model may opt in.
-        "heardWords": (not model.lower().endswith("cloud")) and source.get("TWOBECOMEONE_PRODUCER_HEARD_WORDS") == "1",
     }
+    # Lyric text is the owner's explicit choice (ticket 2E-2). With no Studio
+    # data dir this is the old env opt-in (``local``) or ``off``; a saved value
+    # is applied by ``converse``/``run`` from the Studio dir.
+    setting = producer_privacy.load(None, env=source)["lyrics"]
+    cfg["lyricsSetting"] = setting
+    cfg["heardWords"], cfg["wordsReason"] = producer_privacy.words_allowed(setting, cfg)
+    return cfg
 
 
 def status(*, opener: Callable[..., Any] | None = None, env: Mapping[str, str] | None = None) -> dict:
@@ -127,7 +131,7 @@ def status(*, opener: Callable[..., Any] | None = None, env: Mapping[str, str] |
     out["available"] = True
     out["agent"] = bool(cfg["agent"])
     out["note"] = ("runs on this machine" if cfg["local"]
-                   else "relayed to an external service by the local daemon; heard lyrics are not sent")
+                   else "relayed to an external service by the local daemon; lyrics follow the Studio's lyrics setting")
     return out
 
 
@@ -149,6 +153,31 @@ def _quote(text: str) -> str:
 
 def _mmss(sec: float) -> str:
     return f"{int(sec // 60)}:{sec % 60:04.1f}"
+
+
+def words_in_session(session: str, score: dict | None, analyses: dict[str, dict]) -> bool:
+    """Whether any lyric text actually survived into the SESSION text.
+
+    The check is on the finished text, not on the analysis: :func:`describe`
+    quotes section words through :func:`_quote` and a long score block can be
+    cut, so a phrase that existed in the payload is not counted unless the
+    model really read it.
+    """
+    if isinstance(score, dict):
+        for phrase in score.get("phrases") or []:
+            text = phrase.get("t") if isinstance(phrase, dict) else None
+            if isinstance(text, str) and text and text in session:
+                return True
+    for key in ("A", "B"):
+        analysis = analyses.get(key) if isinstance(analyses, dict) else None
+        if not isinstance(analysis, dict):
+            continue
+        for section in analysis.get("sections") or []:
+            lyrics = section.get("lyrics") if isinstance(section, dict) else None
+            text = lyrics.get("text") if isinstance(lyrics, dict) else None
+            if isinstance(text, str) and text and _quote(text) in session:
+                return True
+    return False
 
 
 def describe(project: dict, analyses: dict[str, dict], *, include_words: bool,
@@ -628,7 +657,8 @@ def resolve_model(
     ``name`` empty means the configured default. A named model must be on the
     daemon and usable (tools, not denied); a thinking level must be one the
     model itself offers. Every model-dependent field is recomputed here:
-    ``local``/``heardWords`` follow a cloud name, ``agent`` is on for a usable
+    ``local``/``heardWords`` follow a cloud name and the owner's lyrics setting,
+    ``agent`` is on for a usable
     model unless ``TWOBECOMEONE_PRODUCER_AGENT=0``, and the answer says exactly
     what to send (``think``), what the musician chose (``thinkLabel``) and the
     timeout that choice gets.
@@ -695,11 +725,10 @@ def resolve_model(
                 None,
             )
             think_capable = bool(cached_entry and cached_entry.get("thinking"))
-    return {
+    out = {
         **cfg,
         "model": chosen,
         "local": not cloud,
-        "heardWords": (not cloud) and source.get("TWOBECOMEONE_PRODUCER_HEARD_WORDS") == "1",
         "agent": source.get("TWOBECOMEONE_PRODUCER_AGENT") != "0",
         "think": _THINK_WIRE[label],
         "thinkLabel": label,
@@ -710,6 +739,12 @@ def resolve_model(
         "thinkCapable": think_capable,
         "timeout": 120.0 if label == "off" else 240.0,
     }
+    # ``local`` now follows the CHOSEN model, so the lyric decision is made
+    # again against it: the configured default's origin must not leak in.
+    out["heardWords"], out["wordsReason"] = producer_privacy.words_allowed(
+        out["lyricsSetting"], out,
+    )
+    return out
 
 
 _NUM_LIMITS = {
@@ -880,6 +915,7 @@ def converse(
     model: str | None = None,
     think: str = "off",
     score: dict | None = None,
+    privacy: dict | None = None,
 ) -> dict:
     """Answer one request on the read-only route.
 
@@ -889,17 +925,23 @@ def converse(
     classifier; this route no longer ignores the musician's choice.
 
     ``score`` is the browser's Living Score (``sm1``). It is size-checked
-    before any model is chosen, then sanitized with this model's own
-    ``heardWords`` rule: a cloud model never receives phrase text.
+    before any model is chosen, then sanitized with the owner's lyrics setting
+    (``privacy``, from the Studio data dir): a cloud model only receives phrase
+    text when the setting is ``local-cloud``.
     """
     producer_score.enforce_size(score)
     cfg = resolve_model(model, think, env=env, opener=opener)
-    clean = (producer_score.sanitize(score, allow_words=bool(cfg["heardWords"]))
+    setting = (privacy if isinstance(privacy, dict) else
+               producer_privacy.load(None, env=env))["lyrics"]
+    allowed, decision = producer_privacy.words_allowed(setting, cfg)
+    cfg = {**cfg, "lyricsSetting": setting, "heardWords": allowed,
+           "wordsReason": decision}
+    clean = (producer_score.sanitize(score, allow_words=allowed)
              if score is not None else None)
     text = _clean(message, MAX_MESSAGE)
     if not text:
         raise ProducerUnavailable("say something to the Producer first", "PRODUCER_EMPTY")
-    session, vocab = describe(project, analyses, include_words=cfg["heardWords"],
+    session, vocab = describe(project, analyses, include_words=allowed,
                               score=clean)
     messages = [{"role": "system", "content": SYSTEM}, *_few_shot()]
     # Continuity lives in the SESSION (the current idea, the selection). Only
@@ -952,6 +994,16 @@ def converse(
         matches = listening.find_lyric(analyses[song], intent["lyric"])
         resolved["lyricMatches"] = [{**m, "sectionId": f"{song}:{m['sectionId']}" if m["sectionId"] else None} for m in matches[:8]]
         resolved["lyricsAvailable"] = bool(analyses[song].get("lyrics", {}).get("available"))
+    # Truthful disclosure (ticket 2E-2): wordsSent names whether any lyric
+    # text (score ``t`` or heard words in the SESSION) was in the model's
+    # messages, and reason says why. It never claims the model used them.
+    words_sent = bool(allowed) and words_in_session(session, clean, analyses)
+    privacy_out = {
+        "lyrics": setting,
+        "wordsSent": words_sent,
+        "reason": (decision if not allowed
+                   else ("allowed" if words_sent else "no-words")),
+    }
     return {
         "intent": intent,
         "resolved": resolved,
@@ -960,5 +1012,8 @@ def converse(
         "contextChars": len(session),
         # Exactly what the model was told, so the musician (and a test) can see it.
         "context": session,
-        "scoreUsed": producer_score.used(clean),
+        "scoreUsed": producer_score.used(
+            clean, words_reason=producer_privacy.score_words_reason(decision, clean),
+        ),
+        "privacy": privacy_out,
     }

@@ -180,7 +180,10 @@ def test_a_cloud_model_gets_the_timing_and_never_the_phrase_text():
     assert "lane A1 vocals: level 0099" in sent
     assert "harbour lights" not in sent, "phrase text is recording-derived"
     assert "harbour lights" not in json.dumps(out)
-    assert out["scoreUsed"] == {"bars": 16, "cellBars": 1, "reduced": [], "words": False}
+    assert out["scoreUsed"] == {
+        "bars": 16, "cellBars": 1, "reduced": [], "words": False,
+        "wordsReason": "setting-off",
+    }
 
 
 def test_an_oversized_score_is_refused_with_413_and_no_model_is_chosen(client, monkeypatch):
@@ -293,7 +296,10 @@ def test_converse_context_and_score_used_show_what_the_model_got():
 
     assert "SCORE (" in out["context"]
     assert out["context"] in daemon.requests[0]["messages"][-1]["content"]
-    assert out["scoreUsed"] == {"bars": 16, "cellBars": 1, "reduced": [], "words": False}
+    assert out["scoreUsed"] == {
+        "bars": 16, "cellBars": 1, "reduced": [], "words": False,
+        "wordsReason": "setting-off",
+    }
 
     # A malformed score never fails the turn: it is simply not described.
     broken = Daemon(_answer())
@@ -321,7 +327,10 @@ def test_the_agent_offers_read_score_and_reports_its_score(service):
     assert "read_score" in offered
     assert "SCORE (" in out["context"]
     assert out["context"] in daemon.requests[0]["messages"][-1]["content"]
-    assert out["scoreUsed"] == {"bars": 16, "cellBars": 1, "reduced": [], "words": False}
+    assert out["scoreUsed"] == {
+        "bars": 16, "cellBars": 1, "reduced": [], "words": False,
+        "wordsReason": "setting-off",
+    }
     assert out["steps"][0]["tool"] == "read_score" and out["steps"][0]["ok"] is True
     assert "harbour lights" not in daemon.sent, "the tool route never sends words"
 

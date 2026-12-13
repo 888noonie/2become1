@@ -10,7 +10,8 @@ version ``sm1``) and may send it with a Producer request as the optional
 * :func:`sanitize` rebuilds a NEW dict from an allow-list. The input is never
   passed through, every string is validated, and anything essential that is
   malformed returns ``None`` so the turn goes ahead without a score. Phrase
-  text is kept only when the caller's own ``heardWords`` rule allows it.
+  text is kept only when the caller's own lyrics decision
+  (``producer_privacy.words_allowed``) allows it.
 * :func:`render` is the compact SESSION block, :func:`window` is the per-bar
   answer ``read_score`` gives, and :func:`used` is the short ``scoreUsed``
   summary both Producer responses carry.
@@ -313,17 +314,27 @@ def sanitize(score: Any, *, allow_words: bool) -> dict[str, Any] | None:
     }
 
 
-def used(score: dict[str, Any] | None) -> dict[str, Any] | None:
-    """The short ``scoreUsed`` summary the converse and agent responses carry."""
+def used(score: dict[str, Any] | None, *, words_reason: str | None = None) -> dict[str, Any] | None:
+    """The short ``scoreUsed`` summary the converse and agent responses carry.
+
+    ``words_reason`` is the caller's own lyrics decision (ticket 2E-2). When it
+    is given, ``wordsReason`` says, truthfully, why phrase text was or was not
+    in the score: ``allowed`` only when text really survived, ``no-words`` when
+    the setting allowed words but the score carried none, and the refusal's own
+    reason (``setting-off``, ``cloud-not-allowed``, ``tool-route``) otherwise.
+    """
     if not score:
         return None
-    return {
+    out = {
         "bars": score["bars"],
         "cellBars": score["cellBars"],
         "reduced": list(score["reduced"]),
         "words": any(isinstance(item.get("t"), str) and item["t"]
                      for item in score["phrases"]),
     }
+    if words_reason is not None:
+        out["wordsReason"] = words_reason
+    return out
 
 
 # ------------------------------------------------------------------ render

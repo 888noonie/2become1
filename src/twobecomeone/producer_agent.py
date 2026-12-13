@@ -42,8 +42,9 @@ composition if one part is invalid. Nothing here starts an analysis or a
 separation.
 
 Honesty: the model never hears audio. Tool results carry measured numbers only
-(no paths, hashes, provenance or URLs), a cloud model gets no heard words, and
-the reply is expected to cite the stretch it needs and the key relation rather
+(no paths, hashes, provenance or URLs); lyric text reaches a model only under
+the owner's lyrics setting, and on this tool route only under ``local-cloud``.
+The reply is expected to cite the stretch it needs and the key relation rather
 than claim any listening.
 
 Response contract (``POST /api/producer/agent``, 200)::
@@ -57,6 +58,11 @@ Response contract (``POST /api/producer/agent``, 200)::
       "refused": [{"tool": str, "error": str}],  # refused ACTION tools only
       "think": str,          # the thinking level the model ran at, "off" for none
       "seconds": float,      # wall time in the model's calls, rounded to 0.1
+      "scoreUsed": {bars, cellBars, reduced, words, wordsReason} | null,
+      "privacy": {"lyrics": "off"|"local"|"local-cloud",
+                  "wordsSent": bool,
+                  "reason": "allowed"|"setting-off"|"cloud-not-allowed"|
+                            "tool-route"|"no-words"},
       "model": {"provider", "name", "local", "elapsedMs",
                 "model", "think", "seconds"}
     }
@@ -102,7 +108,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Callable
 
-from . import listening, matching, producer_brain, producer_score
+from . import listening, matching, producer_brain, producer_privacy, producer_score
 from .common import UserError
 
 QUAD = ("vocals", "drums", "bass", "other")
@@ -895,15 +901,31 @@ class _Loop:
                  opener: Callable[..., Any]) -> None:
         self.service = service
         self.project = project if isinstance(project, dict) else {}
-        # The tool-capable route NEVER sends heard words, whatever
-        # TWOBECOMEONE_PRODUCER_HEARD_WORDS says and whatever the model is: a
-        # tool can copy a lyric into a lane or arrangement name, and that name
-        # is later shown to a cloud model. Heard words stay possible only on
-        # the read-only Listening Room route (item 1, new blocker 1).
-        self.cfg = {**cfg, "heardWords": False}
+        # The tool-capable route sends lyric text ONLY under the owner's
+        # ``local-cloud`` setting. Under ``local`` it stays off even for a local
+        # model, because a tool can copy a lyric into a lane or arrangement
+        # name, and that name is later shown to a cloud model: a tool result is
+        # not a private read-only view (ticket 2E-2). The decision is still
+        # ``producer_privacy.words_allowed``; this is the one place that adds
+        # the tool-route rule on top of it.
+        setting = cfg.get("lyricsSetting")
+        if setting is None:
+            setting = producer_privacy.load(None, env=env)["lyrics"]
+        allowed, decision = producer_privacy.words_allowed(setting, cfg)
+        tool_allowed = allowed and setting == "local-cloud"
+        self.cfg = {
+            **cfg,
+            "lyricsSetting": setting,
+            "heardWords": tool_allowed,
+            "wordsReason": (decision if not allowed
+                            else ("allowed" if tool_allowed else "tool-route")),
+        }
         self.env = env
         self.opener = opener
         self.started = time.monotonic()
+        # Whether any lyric text (score ``t`` or heard words from an analysis)
+        # was put in a message this turn. Reported as ``privacy.wordsSent``.
+        self.words_sent = False
         # The Living Score this turn may read, already sanitized with the rule
         # above (so the tool route never carries phrase text). ``session`` is
         # the exact SESSION text the model was given, reported back verbatim.
@@ -1072,14 +1094,18 @@ class _Loop:
 
     def session_text(self) -> str:
         listed, omitted = self._listed_project()
+        analyses = self.analyses_for(self.project)
         try:
             session, _vocab = producer_brain.describe(
-                listed, self.analyses_for(self.project),
+                listed, analyses,
                 include_words=bool(self.cfg.get("heardWords")),
                 score=self.score,
             )
         except (KeyError, TypeError, ValueError):
             session = "PROJECT: the session could not be described."
+        if self.cfg.get("heardWords") and producer_brain.words_in_session(
+                session, self.score, analyses):
+            self.words_sent = True
         room = MAX_SESSION_CHARS - len(session) - 60
         header = "LANE POSITIONS AND CLIPS (control lane ids; bars count from 1):"
         listed_clips = sum(
@@ -1928,6 +1954,9 @@ class _Loop:
         from_bar = _whole_int(args.get("from_bar"))
         to_bar = _whole_int(args.get("to_bar"))
         payload = producer_score.window(self.score, from_bar, to_bar)
+        if any(isinstance(item.get("text"), str) and item["text"]
+               for item in payload["phrases"]):
+            self.words_sent = True
         summary = (f"Read the estimated score for bars {payload['fromBar']}-{payload['toBar']}")
         return payload, summary
 
@@ -2116,6 +2145,7 @@ class _Loop:
                     section.get("lyrics"), dict) else None)
                 if text:
                     entry["heard_words"] = producer_brain._quote(text)
+                    self.words_sent = True
             sections.append(entry)
         payload = {
             "track_id": track_id,
@@ -2573,6 +2603,14 @@ class _Loop:
             "off" if self.cfg.get("think") in (None, "off") else str(self.cfg.get("think"))
         )
         seconds = round(self.model_seconds, 1)
+        # Truthful disclosure (ticket 2E-2): the setting, whether any lyric
+        # text really reached the model's messages, and why. A setting that
+        # allows words but had none to send says ``no-words``, never
+        # ``allowed``.
+        route_reason = self.cfg.get("wordsReason") or producer_privacy.REASON_NO_WORDS
+        reason = (producer_privacy.REASON_NO_WORDS
+                  if route_reason == producer_privacy.REASON_ALLOWED and not self.words_sent
+                  else route_reason)
         return {
             "reply": _reply_text(reply),
             "steps": self.steps,
@@ -2587,7 +2625,16 @@ class _Loop:
             # Exactly the SESSION text the model was given, and the short
             # summary of the Living Score block inside it (None without one).
             "context": self.session,
-            "scoreUsed": producer_score.used(self.score),
+            "scoreUsed": producer_score.used(
+                self.score,
+                words_reason=producer_privacy.score_words_reason(
+                    route_reason, self.score),
+            ),
+            "privacy": {
+                "lyrics": self.cfg.get("lyricsSetting") or producer_privacy.DEFAULT_LYRICS,
+                "wordsSent": self.words_sent,
+                "reason": reason,
+            },
             "model": {
                 "provider": self.cfg["provider"],
                 "name": self.cfg["model"],
@@ -2769,6 +2816,7 @@ def run(
     env: Mapping[str, str] | None = None,
     timeout_s: float | None = None,
     score: dict | None = None,
+    privacy: dict | None = None,
 ) -> dict:
     """Answer one request with at most six model rounds and validated actions.
 
@@ -2777,8 +2825,9 @@ def run(
     daemon on loopback.
 
     ``score`` is the browser's Living Score (``sm1``). It is size-checked
-    before any model is chosen, then sanitized with this route's own rule,
-    which never carries phrase text: the tool route never sends heard words.
+    before any model is chosen, then sanitized with this route's own rule: the
+    owner's lyrics setting (``privacy``, from the Studio dir), and on this tool
+    route phrase text only under ``local-cloud``.
     """
     producer_score.enforce_size(score)
     cfg = _resolve_cfg(model, think, env, opener)
@@ -2801,6 +2850,10 @@ def run(
         )
     timeout = (float(timeout_s) if timeout_s is not None
                else float(cfg.get("timeout") or 120.0))
+    # The owner's setting comes from the Studio dir (or, without one, the old
+    # env opt-in). It is never read from the request body.
+    setting = (privacy if isinstance(privacy, dict) else
+               producer_privacy.load(None, env=env))["lyrics"]
 
     # A cloud model never receives a Producer reply, whatever the transcript
     # opt-in says: a producer turn is unchecked free text and can echo heard
@@ -2820,11 +2873,13 @@ def run(
                  if not (isinstance(item, dict) and item.get("role") == "producer")]
 
     loop = _Loop(
-        service=service, project=project, cfg=cfg, env=env,
+        service=service, project=project,
+        cfg={**cfg, "lyricsSetting": setting}, env=env,
         opener=opener or urllib.request.urlopen,
     )
-    # The tool route refuses heard words whatever the transcript opt-in says,
-    # so the score is sanitized with the loop's own rule: timing only.
+    # ``_Loop`` applied the owner's lyrics setting (and the tool-route rule):
+    # under ``local-cloud`` the sanitized score carries phrase text, otherwise
+    # timing only.
     loop.score = (producer_score.sanitize(score, allow_words=bool(loop.cfg.get("heardWords")))
                   if score is not None else None)
     if dropped_producer_history:

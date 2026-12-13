@@ -27,7 +27,7 @@ from .common import NotFoundError, UserError
 from .contracts import TERMINAL_JOB_STATES
 from .http_safety import RequestSafetyMiddleware
 from .arrangements import ArrangementStore
-from . import listening, producer_agent, producer_brain, producer_score, stem_lyrics
+from . import listening, producer_agent, producer_brain, producer_privacy, producer_score, stem_lyrics
 from .chorus_fit import rank_fit
 from .studio import RenderOptions, StudioService
 
@@ -299,6 +299,13 @@ class ConverseBody(BaseModel):
     # The browser's compact Living Score ("sm1"). Optional, size-checked and
     # sanitized by the Producer itself; creative accepts and ignores it.
     score: dict[str, Any] | None = None
+
+
+class ProducerPrivacyBody(BaseModel):
+    """The owner's lyrics setting. ``extra="forbid"`` makes any other field 422."""
+
+    model_config = ConfigDict(extra="forbid")
+    lyrics: Literal["off", "local", "local-cloud"]
 
 
 class ChorusFitSection(BaseModel):
@@ -801,6 +808,24 @@ def create_app(data_dir: str | Path | None = None, *, bind_host: str | None = No
     def producer_model():
         return producer_brain.status()
 
+    @app.get("/api/producer/privacy")
+    def producer_privacy_get():
+        """The owner's lyrics setting, where it came from, and the choices."""
+        saved = producer_privacy.load(service.data_dir)
+        return {**saved, "choices": list(producer_privacy.LYRICS_CHOICES)}
+
+    @app.put("/api/producer/privacy")
+    def producer_privacy_put(body: ProducerPrivacyBody):
+        """Save the lyrics setting atomically. Any other value or field is 422."""
+        try:
+            saved = producer_privacy.save(service.data_dir, body.lyrics)
+        except OSError as exc:
+            err = UserError("the lyrics setting could not be saved",
+                            code="PRIVACY_NOT_SAVED")
+            err.status = 500
+            raise err from exc
+        return {**saved, "choices": list(producer_privacy.LYRICS_CHOICES)}
+
     @app.get("/api/producer/models")
     def producer_models():
         """The models the loopback daemon can run, and why one cannot be used."""
@@ -843,6 +868,7 @@ def create_app(data_dir: str | Path | None = None, *, bind_host: str | None = No
                 body.message, body.project, analyses,
                 [item.model_dump() for item in body.history],
                 model=body.model, think=body.think, score=body.score,
+                privacy=producer_privacy.load(service.data_dir),
             )
         except producer_brain.ProducerUnavailable as exc:
             err = UserError(str(exc), code=exc.code)
@@ -864,6 +890,7 @@ def create_app(data_dir: str | Path | None = None, *, bind_host: str | None = No
             return producer_agent.run(
                 body.message, body.project, [item.model_dump() for item in body.history],
                 service=service, model=body.model, think=body.think, score=body.score,
+                privacy=producer_privacy.load(service.data_dir),
             )
         except producer_brain.ProducerUnavailable as exc:
             err = UserError(str(exc), code=exc.code)
