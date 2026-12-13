@@ -494,6 +494,20 @@ Evidence, measures and limits: `docs/first-hearing.md`.
 - The reply gives the numbers and says they are measurement, not listening.
   Never say the Producer heard, liked or judged the music.
 
+### The Living Score (OPERATION THE LIVING SCORE)
+
+Contract, evidence and limits: `docs/living-score.md`.
+
+- The Producer's lyric search reads the Lyric Lens words first
+  (`stem_lyrics.stored_words`, read-only) and labels `wordsSource`. Never add a
+  second lyric store.
+- `js/arrangement/score-matrix.js` is the ONE timing and activity reading for
+  the canvas and the Producer. Peaks come from `peaksFor(asset.bufferReference)`;
+  a section cut is indexed from its own first sample. Never let a missing
+  reading pass as silence, and never call the estimate measured loudness.
+- The pop-out moves one node into a same-origin popup or docks it. One
+  project, one transport, one undo history; the popup never creates audio.
+
 ## Static assets
 
 - There is no byte ceiling. Record the total uncompressed bytes under
