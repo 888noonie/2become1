@@ -150,3 +150,23 @@
 .score-popup > .score { height: 100vh; }
 
 .daw__score-launch { display: grid; gap: var(--space-2); margin-top: var(--space-2); }
+
+/* CALL & RESPONSE: one opening lit on the call and answer columns, the others dimmed.
+ * A span, a stronger edge and the written note carry the meaning, not colour alone. */
+.score__highlight-note { flex-basis: 100%; margin: 0; font-size: var(--text-xs); color: var(--color-text); font-weight: 600; }
+.score__grid[data-highlight='on'] .is-hl-dim { opacity: 0.35; }
+.score__grid[data-highlight='on'] .score__head.is-hl-lane { box-shadow: inset 0 -3px 0 var(--color-action); }
+.score__opening, .score__callphrase { position: absolute; top: 0; bottom: 0; pointer-events: none; z-index: 1; box-sizing: border-box; }
+.score__opening {
+  background: color-mix(in srgb, var(--color-action) 22%, transparent);
+  border-inline: 2px solid var(--color-action);
+  border-block: 1px dashed var(--color-action);
+}
+.score__callphrase {
+  background: color-mix(in srgb, var(--color-text) 12%, transparent);
+  border-bottom: 3px solid var(--color-text);
+}
+@media (forced-colors: active) {
+  .score__opening { border-color: Highlight; background: transparent; }
+  .score__callphrase { border-color: CanvasText; background: transparent; }
+}

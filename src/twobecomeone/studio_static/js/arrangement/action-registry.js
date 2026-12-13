@@ -287,6 +287,18 @@ const MAPPINGS = {
   },
   project_tempo: (a) => ({ ...edit('setMasterBpm', { masterBpm: a.bpm }), said: `Set the project tempo to ${num(a.bpm)} BPM.` }),
 
+  // Not an edit command: the Producer runs its own Call & Response engine and
+  // offers ONE idea (kind 'callResponse'). Lanes become track indexes here.
+  call_response: (a, c) => {
+    const call = a.call === undefined ? null : c.lane(a.call);
+    const answer = a.answer === undefined ? null : c.lane(a.answer);
+    if (call !== null && call === answer) return { error: 'the call and the answer must be different lanes' };
+    return {
+      kind: 'callResponse', call, answer, next: a.next === true,
+      said: a.next === true ? 'Looking for the next answer.' : 'Looking for a place where one voice can answer the other.',
+    };
+  },
+
   clip_delete: (a, c) => {
     return {
       ...edit('deleteClip', { clipId: a.clip }),
@@ -384,11 +396,11 @@ const norm = (name) => String(name ?? '').trim().toLowerCase();
  * idea, in the order they were given: nothing changes before Hear it.
  * Transport and save stay free.
  *
- * @returns {Promise<{free: object[], idea: {commands: object[], said: string[], items: object[]},
+ * @returns {Promise<{free: object[], idea: {commands: object[], said: string[], items: object[]}, callResponse: object[],
  *   confirm: object[], owner: object[], refused: {name, code, said}[]}>}
  */
 export async function planTurn(controls, { session }) {
-  const out = { free: [], idea: { commands: [], said: [], items: [] }, confirm: [], owner: [], refused: [] };
+  const out = { free: [], idea: { commands: [], said: [], items: [] }, callResponse: [], confirm: [], owner: [], refused: [] };
   // The turn's own draft: each edit control is validated AND run here in
   // order, so a later control sees the state the earlier ones leave behind
   // (a one-sided fade after a trim, a move of a clip an earlier split made).
@@ -432,7 +444,8 @@ export async function planTurn(controls, { session }) {
         item.saveAs = true;
       }
     }
-    if (item.tier === 'free') out.free.push(item);
+    if (item.kind === 'callResponse') out.callResponse.push(item); // its own engine, never a command of the draft
+    else if (item.tier === 'free') out.free.push(item);
     else if (item.tier === 'idea') out.idea.items.push(item);
     else if (item.tier === 'confirm') out.confirm.push(item);
     else if (item.tier === 'owner') out.owner.push(item);

@@ -119,6 +119,8 @@ export function createScoreWindow({ doc, win = doc.defaultView, dockParent = doc
     pd.body.className = `${doc.body.className} score-popup`.trim();
   }
   function onPopupKey(ev) {
+    // Escape anywhere in the popup puts a lit Call & Response opening back (view state only).
+    if (ev.key === 'Escape') { try { content?.clearHighlight?.(); } catch (err) { console.error(err); } return; }
     if (forwardedKey(ev)) onKey?.(ev);
   }
   function attachPopup(p) {

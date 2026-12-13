@@ -75,6 +75,8 @@ export function mountScoreColumns({
   const empty = h('p', { class: 'score__empty', text: 'Place a stem on a lane to see it here.' });
   const body = h('div', { class: 'score__body', tabindex: '0', 'aria-label': 'Score: one column per lane, one row per bar' }, [grid, empty]);
   const tools = h('div', { class: 'score__tools' });
+  // CALL & RESPONSE: one sentence that says what is lit and how to clear it.
+  const hlNote = h('p', { class: 'score__highlight-note', role: 'status', hidden: true });
   const root = h('div', { class: 'score__content' }, [tools, body]);
 
   let model = { basis: 'arrangement', bpb: 4, cellsPerBar: 16, bars: 0, cols: [], notes: [], label: LABEL, grid: 'project-bars', dataKey: '' };
@@ -348,6 +350,7 @@ export function mountScoreColumns({
       seg('Timeline', BASES, prefs.basis, setBasis),
       ghostRow,
       h('p', { class: 'score__basis', role: 'status', text: basisText }),
+      hlNote,
       legend,
     );
     restoreFocus(keep);
@@ -453,8 +456,100 @@ export function mountScoreColumns({
     playLines = [];
     syncCanvases();
     updatePlayhead();
+    applyHighlight();
     restoreFocus(keep);
   }
+
+  // ---- CALL & RESPONSE: light one opening ------------------------------------
+  //
+  // Presentation only: classes and overlay nodes on cells that already exist.
+  // The beats come from the Producer's proposal (the matrix's own reading); this
+  // file computes no timing. The highlight is view state: it is never saved,
+  // never enters ProjectState, and a rebuild re-applies it.
+  let hl = null; // { lanes:Set, fromBeat, toBeat, callLane, answerLane, callFromBeat, callToBeat }
+  let hlMarks = []; // overlay nodes
+  const hlLabels = new Map(); // cell -> its aria-label before the highlight
+  const finite = (v) => typeof v === 'number' && Number.isFinite(v);
+
+  function spanMark(cls, ci, fromBeat, toBeat) {
+    const bpb = model.bpb;
+    const first = Math.max(0, Math.floor(fromBeat / bpb + 1e-9));
+    const last = Math.min(model.bars - 1, Math.ceil(toBeat / bpb - 1e-9) - 1);
+    for (let bar = first; bar <= last; bar += 1) {
+      const cell = cellGrid[ci]?.[bar];
+      if (!cell) continue;
+      const left = (Math.max(fromBeat, bar * bpb) - bar * bpb) / bpb;
+      const right = (Math.min(toBeat, (bar + 1) * bpb) - bar * bpb) / bpb;
+      const mark = h('div', { class: cls, 'aria-hidden': 'true', style: { left: `${(left * 100).toFixed(2)}%`, width: `${((right - left) * 100).toFixed(2)}%` } });
+      cell.append(mark);
+      hlMarks.push(mark);
+      if (cls === 'score__opening' && !hlLabels.has(cell)) {
+        hlLabels.set(cell, cell.getAttribute('aria-label'));
+        cell.setAttribute('aria-label', `${cell.getAttribute('aria-label')} (the opening for an answer)`);
+      }
+    }
+  }
+  function clearHighlightDom() {
+    for (const mark of hlMarks) mark.remove();
+    hlMarks = [];
+    for (const [cell, label] of hlLabels) { if (label === null) cell.removeAttribute('aria-label'); else cell.setAttribute('aria-label', label); }
+    hlLabels.clear();
+    for (const el of grid.querySelectorAll('.is-hl-lane, .is-hl-dim')) el.classList.remove('is-hl-lane', 'is-hl-dim');
+    delete grid.dataset.highlight;
+    hlNote.hidden = true;
+    hlNote.textContent = '';
+  }
+  function applyHighlight() {
+    clearHighlightDom();
+    if (!hl || prefs.basis !== 'arrangement') return;
+    grid.dataset.highlight = 'on';
+    model.cols.forEach((col, ci) => {
+      const on = hl.lanes.has(col.lane);
+      const head = grid.querySelector(`.score__head[data-column="${col.id}"]`);
+      for (const el of [head, ...(cellGrid[ci] ?? [])]) el?.classList.add(on ? 'is-hl-lane' : 'is-hl-dim');
+      if (!on) return;
+      if (col.lane === hl.callLane && finite(hl.callFromBeat) && finite(hl.callToBeat) && hl.callToBeat > hl.callFromBeat) spanMark('score__callphrase', ci, hl.callFromBeat, hl.callToBeat);
+      spanMark('score__opening', ci, hl.fromBeat, hl.toBeat);
+    });
+    const bpb = model.bpb;
+    const bar = (beat) => Math.floor(beat / bpb + 1e-9) + 1;
+    const lastBar = Math.max(bar(hl.fromBeat), Math.ceil(hl.toBeat / bpb - 1e-9));
+    hlNote.textContent = `Lit: the opening in bar${lastBar > bar(hl.fromBeat) ? `s ${bar(hl.fromBeat)} to ${lastBar}` : ` ${bar(hl.fromBeat)}`}, on the call and the answer columns. The other columns are dimmed. Escape or a click clears it.`;
+    hlNote.hidden = false;
+  }
+  function scrollToHighlight() {
+    if (!hl || prefs.basis !== 'arrangement' || !model.bars) return;
+    const start = finite(hl.callFromBeat) ? Math.min(hl.callFromBeat, hl.fromBeat) : hl.fromBeat;
+    const row = Math.min(model.bars - 1, Math.max(0, Math.floor(start / model.bpb + 1e-9)));
+    body.scrollTop = Math.max(0, rowTop(row) - headHeight() - ROW_H);
+    autoTop = body.scrollTop;
+    lastUserScroll = now(); // the playhead does not pull the view away from what was just shown
+    schedule('range');
+  }
+  /** Light one opening. Returns false (and lights nothing) for a span that is not a span. */
+  function highlight(spec) {
+    if (disposed || !spec || !finite(spec.fromBeat) || !finite(spec.toBeat) || !(spec.toBeat > spec.fromBeat)) return false;
+    const lanes = new Set((Array.isArray(spec.lanes) ? spec.lanes : []).filter(Number.isInteger));
+    if (!lanes.size) return false;
+    hl = {
+      lanes, fromBeat: spec.fromBeat, toBeat: spec.toBeat,
+      callLane: Number.isInteger(spec.callLane) ? spec.callLane : null, answerLane: Number.isInteger(spec.answerLane) ? spec.answerLane : null,
+      callFromBeat: finite(spec.callFromBeat) ? spec.callFromBeat : null, callToBeat: finite(spec.callToBeat) ? spec.callToBeat : null,
+    };
+    // Beats belong to the arrangement; the Source view has none.
+    if (prefs.basis !== 'arrangement') { prefs.basis = 'arrangement'; refresh(true); } else applyHighlight();
+    scrollToHighlight();
+    return true;
+  }
+  function clearHighlight() {
+    if (!hl) return false;
+    hl = null;
+    applyHighlight();
+    return true;
+  }
+  // Escape, or the next click, anywhere in the score.
+  root.addEventListener('keydown', (ev) => { if (ev.key === 'Escape' && hl) clearHighlight(); });
+  root.addEventListener('click', () => { clearHighlight(); });
 
   // ---- model ---------------------------------------------------------------
   function refresh(force = false) {
@@ -600,6 +695,10 @@ export function mountScoreColumns({
     setView,
     setBasis,
     prefs: () => ({ view: prefs.view, basis: prefs.basis, ghosts: [...prefs.ghosts] }),
+    highlight,
+    clearHighlight,
+    /** What is lit now (a copy), or null. */
+    highlighted: () => (hl ? { ...hl, lanes: [...hl.lanes] } : null),
     model: () => model,
     stats: () => ({ ...stats }),
     /** Rows (zero-based) that currently have a canvas. */

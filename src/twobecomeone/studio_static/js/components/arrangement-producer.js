@@ -78,6 +78,83 @@ function trackField(f) {
   };
 }
 
+// ------------------------------------------------------------ CALL & RESPONSE
+//
+// The pure engine (js/arrangement/call-response.js, findCallResponse) finds the
+// proposals; this file only offers one as an ordinary idea. A proposal becomes
+// ONE clip field (a single loadStemToTrack that reuses the answer asset), so
+// Hear it / Hear mine / Keep / Undo, the kept-clip rule and the musician's
+// ownership of what they touch are the existing ones.
+
+/** At most this many proposals are asked for; Try another walks them. */
+const CR_MAX = 8;
+/** A recheck asks for more, so a still-valid opening is never lost to a cap. */
+const CR_RECHECK_MAX = 64;
+
+const crNorm = (text) => String(text ?? '').toLowerCase().replace(/&/g, ' and ').replace(/[“”"’']/g, '').replace(/[^a-z0-9]+/g, ' ').trim();
+const CR_ASK = /\bcall (?:and )?response\b|\banswer (?:her|him|them)\b|\b(?:let|have) them answer each other\b/;
+const CR_NEXT = /^(?:(?:please )?try )?(?:another|a different|the next|next)(?: (?:answer|one|opening|place|reply))?$|^(?:give me )?(?:a )?(?:different|another) answer$/;
+
+/**
+ * The words that ask for a call and response, read from the words alone (a
+ * keyword map like creativeDirection: no model, and the reply says so).
+ * `next` is read only while an answer is on offer: "try another" is not a
+ * global phrase. Returns {kind: 'ask'|'next', words} or null.
+ */
+export function callResponseDirection(text, { next = false } = {}) {
+  const n = crNorm(text);
+  if (!n) return null;
+  const ask = n.match(CR_ASK);
+  if (ask) return { kind: 'ask', words: ask[0] };
+  if (next && CR_NEXT.test(n)) return { kind: 'next', words: n };
+  return null;
+}
+
+/** The idea field for one proposal, or {refusal}. The clip id is `idea-cr-<id>`, made unique on the lanes. */
+function callResponseField(state, proposal) {
+  const place = proposal?.place;
+  const asset = state.assets?.[place?.assetId];
+  if (!asset) return { refusal: 'The audio for that answer is not on the lanes any more, so I have not placed it.' };
+  const lane = place.trackIndex;
+  const numbers = [place.timelineStartBeat, place.durationBeats, place.sourceOffsetSec, place.fadeInBeats, place.fadeOutBeats];
+  if (!Number.isInteger(lane) || lane < 0 || lane > 7 || !numbers.every((n) => Number.isFinite(n)) || !(place.durationBeats > 0)) {
+    return { refusal: 'That answer did not come with a placement I can check, so I have not placed it.' };
+  }
+  const fit = place.stretch === 'beat_sync';
+  if (fit && !(asset.nativeBpm > 0)) return { refusal: 'That answer asked to be fitted to the tempo, but its song has no measured tempo, so I have not placed it.' };
+  const base = `idea-cr-${String(proposal.id ?? 'x').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 40) || 'x'}`;
+  let clipId = base;
+  for (let n = 2; state.clips.some((c) => c.id === clipId); n += 1) clipId = `${base}-${n}`;
+  const bpb = state.transport.timeSignature[0];
+  // Key order is clipObject's, so what the lanes read back compares equal.
+  const want = {
+    exists: true, ref: asset.bufferReference, trackIndex: lane, startBeat: place.timelineStartBeat, sourceOffsetSec: place.sourceOffsetSec,
+    durationBeats: place.durationBeats, pitch: 0, fadeIn: place.fadeInBeats, fadeOut: place.fadeOutBeats, gainDb: 0, speed: fit ? 'fit' : 'natural',
+  };
+  // The SAME asset: reuseAsset matches on reference, tempo and length.
+  const audioFile = { name: asset.name, durationSec: asset.durationSec, bufferReference: asset.bufferReference, nativeBpm: asset.nativeBpm ?? null };
+  const title = asset.source?.title || asset.name || 'The answer';
+  return {
+    clipId,
+    field: {
+      key: `${clipId}:clip`, value: want, clip: true,
+      label: () => `${title} answer`,
+      read: (st) => clipObject(st, clipId),
+      command: (st, v) => {
+        const have = clipObject(st, clipId).exists;
+        if (!v.exists) return have ? [{ name: 'deleteClip', args: { clipId } }] : [];
+        if (have) return [];
+        return [
+          { name: 'loadStemToTrack', args: { trackIndex: v.trackIndex, newClipId: clipId, startBeat: v.startBeat, reuseAsset: true, naturalSpeed: v.speed === 'natural', sourceOffsetSec: v.sourceOffsetSec, durationBeats: v.durationBeats, audioFile } },
+          { name: 'setClipFades', args: { clipId, fadeInBeats: v.fadeIn, fadeOutBeats: v.fadeOut } },
+        ];
+      },
+      show: (v) => (v?.exists ? `${fmtPos(v.startBeat, bpb)}, ${Math.round(v.durationBeats * 100) / 100} beats, ${v.speed === 'fit' ? 'fitted to the project tempo' : 'at its own speed'}` : 'not on the lanes'),
+      preview: { trackIndex: lane, startBeat: place.timelineStartBeat, durationBeats: place.durationBeats, label: `${title} · answer`, clipId },
+    },
+  };
+}
+
 const rt9 = (v) => Math.round(v * 1e9) / 1e9;
 
 /** The ordinary commands that take an existing clip from what it is to `want` (no loading). */
@@ -457,7 +534,7 @@ const MOVE_WORDS = {
   'previous-vocal': 'the previous vocal', 'take-over': 'you taking over', surprise: 'a surprise',
 };
 
-export function mountArrangementProducer({ container, session, onAnnounce = () => {}, rerender = () => {}, selectedClipId = () => null, currentRegion = () => null, fetchImpl = null, bringIn = null, play = null, registry = null, panel: panelHooks = null, producerHooks = null, analysisWaitSec = ANALYSIS_WAIT_SEC, mountChat = mountProducerChat, scoreDeps = {} }) {
+export function mountArrangementProducer({ container, session, onAnnounce = () => {}, rerender = () => {}, selectedClipId = () => null, currentRegion = () => null, fetchImpl = null, bringIn = null, play = null, registry = null, panel: panelHooks = null, producerHooks = null, analysisWaitSec = ANALYSIS_WAIT_SEC, mountChat = mountProducerChat, scoreDeps = {}, callResponse = null }) {
   // The Arrangement panel hands its Export and Full length hooks over as producerHooks.
   const panel = panelHooks ?? producerHooks;
   // The Studio's control registry (js/arrangement/action-registry.js). Loaded on
@@ -532,6 +609,12 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
   const keep = h('button', { type: 'button', class: 'button button--primary', text: 'Keep it' });
   const reject = h('button', { type: 'button', class: 'button', text: 'Reject' });
   const details = h('ul', { class: 'daw__producer-list' });
+  // CALL & RESPONSE: the button, and the card that shows the sentence for the answer on offer.
+  const callBtn = h('button', { type: 'button', class: 'button', text: 'Call & Response', title: 'Find a place where one singer answers another. It may find none, and says so.' });
+  const crSentence = h('button', { type: 'button', class: 'daw__cr-sentence', title: 'Show this opening in the Living Score' });
+  const crNext = h('button', { type: 'button', class: 'button', text: 'Try another', title: 'The next answer I would stand behind' });
+  const crHint = h('p', { class: 'daw__hint daw__cr-hint', text: 'Press the sentence to see the opening in the Living Score. Escape clears it. The words stay on this machine.' });
+  const crCard = h('div', { class: 'daw__cr-card', role: 'group', 'aria-label': 'Call and response idea', hidden: true }, [crSentence, crHint, crNext]);
   // The chat panel (producer-chat.js) is the one conversation view: transcript,
   // model and thinking choices, input, Thinking / Stop. The Producer below owns
   // the turn; the panel owns only what is drawn and remembered per project.
@@ -601,11 +684,12 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     eclipse.link,
     h('div', { class: 'daw__ins-actions' }, [hear, keep, reject]),
     details,
+    crCard,
     status,
     compare.el,
     lyrics.root,
     heardBox,
-    h('div', { class: 'daw__ins-actions daw__producer-examples' }, [ask, askClip, makePage]),
+    h('div', { class: 'daw__ins-actions daw__producer-examples' }, [ask, askClip, callBtn, makePage]),
   ]));
 
   /** `owner` (an operation's guard) is remembered so only it may clear its own words. */
@@ -794,6 +878,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     makePage.disabled = !ready || conv.busy || Boolean(session.pendingTransitions);
     ask.disabled = !ready;
     askClip.disabled = !ready;
+    callBtn.disabled = !ready;
     for (const [button, on] of [[youPlay, conv.mode === 'you-play'], [jam, conv.mode === 'jam'], [decks, conv.mode === 'decks']]) {
       button.classList.toggle('is-on', on);
       button.setAttribute('aria-pressed', on ? 'true' : 'false');
@@ -807,6 +892,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     reject.disabled = !idea || idea.hearing === 'kept';
     hear.textContent = idea?.hearing === 'idea' ? 'Hear mine' : 'Hear it';
     keep.textContent = !idea ? 'Keep it' : idea.hearing === 'kept' ? 'Undo' : idea.hearing === 'mine' ? 'Keep mine' : 'Keep it';
+    syncCallResponseCard();
     replaceChildren(details, idea ? idea.fields.map((f) => h('li', {
       class: idea.touched.has(f.key) ? 'is-yours' : '',
       dataset: { field: f.key },
@@ -1053,6 +1139,200 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     rerender();
     return true;
   }
+
+  // ------------------------------------------------------------ call & response
+
+  // The engine is read once. An injected one (a test, a worker) wins; otherwise
+  // the module loads on first use, so a Studio that never asks never loads it.
+  let crEngine = typeof callResponse === 'function' ? callResponse : null;
+  let crLoad = null;
+  const loadCrEngine = () => {
+    crLoad ??= import('../arrangement/call-response.js').then((m) => (typeof m.findCallResponse === 'function' ? m.findCallResponse : null), () => null);
+    return crLoad;
+  };
+  const crDeps = () => ({ peaksFor, wordsFor, ...scoreDeps });
+  const crAsk = (state, args, max) => crEngine(state, { ...crDeps(), call: args.call ?? null, answer: args.answer ?? null, keptClipIds: keptClips().map((clip) => clip.id), max });
+  // Lit in the Living Score right now (the sentence was pressed), and what clears it.
+  let crLit = null; // { proposalId, content, off }
+
+  /** The card shows the sentence while an answer is on offer (waiting or heard). */
+  function syncCallResponseCard() {
+    const cr = idea?.callResponse;
+    const show = Boolean(cr) && idea.hearing !== 'kept';
+    crCard.hidden = !show;
+    if (show && crSentence.textContent !== cr.proposal.sentence) crSentence.textContent = cr.proposal.sentence;
+    crNext.disabled = !show || conv.crBusy === true;
+    if (crLit && (!show || crLit.proposalId !== cr.proposal.id)) clearOpening();
+  }
+
+  function clearOpening() {
+    const lit = crLit;
+    crLit = null;
+    if (!lit) return;
+    lit.off();
+    try { lit.content?.clearHighlight?.(); } catch (err) { console.error(err); }
+  }
+
+  /** Pressing the sentence: open or focus the Living Score, scroll to the opening and light it. */
+  function showOpening(ev) {
+    const cr = idea?.callResponse;
+    if (!cr || idea.hearing === 'kept') return false;
+    const host = session.livingScore ?? null;
+    if (!host || typeof host.open !== 'function') { say('The Living Score is not available here, so I cannot show the opening. The sentence says where it is.'); return false; }
+    clearOpening();
+    host.open();
+    const content = host.content?.() ?? null;
+    if (typeof content?.highlight !== 'function') { say('The Living Score did not open, so I cannot show the opening.'); return false; }
+    const p = cr.proposal;
+    const lit = content.highlight({
+      lanes: [...new Set([p.callPhrase.lane, p.place.trackIndex])], fromBeat: p.opening.startBeat, toBeat: p.opening.endBeat,
+      callLane: p.callPhrase.lane, answerLane: p.place.trackIndex, callFromBeat: p.callPhrase.startBeat, callToBeat: p.callPhrase.endBeat,
+    });
+    if (lit === false) { say('I could not light that opening in the Living Score.'); return false; }
+    // Escape anywhere in the Studio, or the next click here, puts the score back.
+    const doc = container.ownerDocument;
+    const onKey = (key) => { if (key.key === 'Escape') clearOpening(); };
+    const onClick = (click) => { if (click !== ev) clearOpening(); };
+    doc.addEventListener('keydown', onKey);
+    doc.addEventListener('click', onClick, true);
+    crLit = { proposalId: p.id, content, off: () => { doc.removeEventListener('keydown', onKey); doc.removeEventListener('click', onClick, true); } };
+    say('The opening is lit in the Living Score. Escape or a click clears it.');
+    return true;
+  }
+
+  /**
+   * A waiting answer is checked again when Hear it is pressed: if the musician
+   * changed the lanes since it was found, the engine must still offer the same
+   * answer, or the idea is set aside and nothing is written.
+   */
+  function crStillOpen() {
+    const cr = idea?.callResponse;
+    if (!cr || idea.hearing !== 'mine' || typeof crEngine !== 'function') return true;
+    let found = null;
+    try { found = crAsk(session.state, cr.args, CR_RECHECK_MAX); } catch { found = null; }
+    if ((found?.proposals ?? []).some((p) => p.id === cr.proposal.id)) return true;
+    idea = null;
+    conv.spec = null;
+    say('The lanes changed after I found that opening, so it is not free any more. I have set the idea aside and nothing was applied. Ask again and I will look again.');
+    return false;
+  }
+
+  /**
+   * THE one function behind the button, the typed words and the tool. It finds
+   * an answer with the pure engine, then offers ONE idea through offer(): a
+   * single clip, dry-run, never applied until Hear it. `next` replaces the
+   * answer on offer with the next one (a heard one is replaced as ONE undo
+   * step). Compute and offer happen in the same tick; if the lanes move while
+   * the engine runs, it runs again, and an opening that is no longer free is
+   * dropped. Returns {ok, offered, text, sentence?}.
+   */
+  async function callAndResponse({ call = null, answer = null, next = false } = {}) {
+    followArrangement();
+    const refuse = (text) => ({ ok: false, offered: false, text });
+    if (conv.mode === 'you-play') return refuse('You play is on, so I have not looked for an answer. The lanes stay yours.');
+    if (conv.decks) return refuse('I am holding the decks. Take over or take back first, then ask for a call and response.');
+    if ((session.pendingTransitions ?? 0) > 0) return refuse('An arrangement is opening, so I have not looked for an answer.');
+    if (!session.state.clips.length) return refuse('Bring stems onto the lanes first.');
+    if (conv.crBusy) return refuse('I am already looking for an answer.');
+    noteHumanMoves();
+    const current = idea?.callResponse && idea.hearing !== 'kept' ? idea : null;
+    if (idea && idea.hearing === 'idea' && !current) return refuse('An idea is on the lanes right now. Keep it or press Hear mine, then ask again.');
+    if (next && !current) return refuse('There is no answer on offer to replace. Ask for a call and response first.');
+    if (next && current.hearing === 'idea' && current.touched.size) {
+      return refuse('You changed the answer you are hearing, so it is yours now. Keep it, or press Hear mine, then ask again.');
+    }
+    const args = { call: call ?? (next ? current.callResponse.args.call : null), answer: answer ?? (next ? current.callResponse.args.answer : null) };
+    const authority = captureAuthority();
+    conv.crBusy = true;
+    syncCallResponseCard();
+    try {
+      if (!crEngine) {
+        crEngine = await loadCrEngine();
+        if (!crEngine) return refuse('The call and response engine is not available here, so I have not looked for an answer.');
+        if (!authority.current()) return refuse('Something else was asked while I got ready, so I have not placed an answer.');
+      }
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const revision = session.edit.revision;
+        // The lanes as the musician has them: a heard answer is taken back first, on a scratch copy.
+        let view;
+        try {
+          if (next && current.hearing === 'idea') {
+            const engine = session.edit.scratch();
+            const commands = restoreCommands(engine, current);
+            if (commands.length) engine.run({ name: 'batch', args: { commands } });
+            view = { engine, state: engine.state, prior: current };
+          } else view = { engine: session.edit, state: session.state, prior: null };
+        } catch (err) { return refuse(`I could not put your version back to look again, so I have not changed anything: ${refusalText(err).replace(/[.\s]+$/, '')}.`); }
+        let found;
+        try { found = crAsk(view.state, args, CR_MAX); } catch (err) {
+          return refuse(`I could not look for an answer: ${String(err?.message ?? err).replace(/[.\s]+$/, '')}. Nothing was placed.`);
+        }
+        if (!authority.current()) return refuse('The arrangement changed while I was looking, so I have not placed an answer.');
+        // The musician (or an edit) moved the lanes while the engine ran: what it found is not about these lanes.
+        if (session.edit.revision !== revision) continue;
+        const proposals = Array.isArray(found?.proposals) ? found.proposals : [];
+        if (found?.declined || !proposals.length) {
+          const why = String(found?.declined?.reason ?? 'I did not find an opening I would stand behind.').trim();
+          return refuse(next ? `I have no other answer I would stand behind. ${why} The one you have stays as it is.` : `${why} I have placed nothing.`);
+        }
+        const shown = next ? (conv.crShown ??= new Set()) : (conv.crShown = new Set());
+        const pick = proposals.find((p) => !shown.has(p.id));
+        if (!pick) return refuse('That was the last answer I would stand behind. The one you have stays as it is.');
+        const made = callResponseField(view.state, pick);
+        if (made.refusal) return refuse(made.refusal);
+        const meta = { proposal: pick, args, count: proposals.length };
+        const finish = () => { idea.callResponse = meta; idea.generation = session.generation; conv.spec = null; shown.add(pick.id); };
+        if (!view.prior) {
+          idea?.compose?.stage?.clear();
+          if (!offer({ fields: [made.field], rationale: pick.sentence }, 'Nothing to change.')) return refuse(status.textContent);
+          finish();
+          sync();
+          rerender();
+          return { ok: true, offered: true, sentence: pick.sentence, text: `Idea: ${pick.sentence} Nothing changes until you press Hear it.` };
+        }
+        // The answer being heard is replaced by the next one as ONE undo step.
+        const built = buildCommands(view.engine, [made.field], (f) => f.value);
+        if (!built.ok) return refuse(`The next answer did not validate: ${refusalText(built.error)}`);
+        const dry = built.commands.length ? view.engine.propose({ name: 'batch', args: { commands: built.commands } }) : { status: 'pending' };
+        if (dry.status !== 'pending') return refuse(`The next answer did not validate: ${refusalText(dry.errors?.[0] ?? dry.error)}`);
+        const old = idea;
+        const key = `producer-${Date.now()}`;
+        if (!writeAll((f) => old.before.get(f.key), true, key)) { session.endGesture(); return refuse(restoreFailureText()); }
+        if (!offer({ fields: [made.field], rationale: pick.sentence }, 'Nothing to change.')) {
+          const why = status.textContent;
+          idea = old;
+          writeAll((f) => f.value, false, key);
+          session.endGesture();
+          return refuse(why);
+        }
+        finish();
+        const heard = writeAll((f) => f.value, false, key);
+        session.endGesture();
+        if (heard) idea.hearing = 'idea';
+        say(heard ? `Hearing the next answer: ${pick.sentence}` : `The next answer is ready: ${pick.sentence} Press Hear it to listen.`);
+        sync();
+        rerender();
+        return { ok: true, offered: true, sentence: pick.sentence, text: heard ? `Now hearing the next answer: ${pick.sentence}` : `The next answer is ready: ${pick.sentence} Press Hear it to listen.` };
+      }
+      return refuse('The lanes kept changing while I looked, so I have not placed an answer. Ask again.');
+    } finally {
+      conv.crBusy = false;
+      syncCallResponseCard();
+    }
+  }
+
+  /** The button's and the card's own presses: the answer goes into the conversation. */
+  async function askCallResponse(options) {
+    followArrangement();
+    const result = await callAndResponse(options);
+    line('producer', result.text, 'is-local');
+    say(result.text);
+    sync();
+    return result;
+  }
+  callBtn.addEventListener('click', () => { void askCallResponse({}); });
+  crNext.addEventListener('click', () => { void askCallResponse({ next: true }); });
+  crSentence.addEventListener('click', (ev) => { showOpening(ev); });
 
   youPlay.addEventListener('click', () => {
     // A take still loading or measuring is retired exactly as Take over
@@ -1527,6 +1807,8 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     if (ideaIsStale()) return false;
     if (conv.mode === 'you-play') { say('You play is on, so I have not placed it.'); return false; }
     if (dropBankExpiredIdea()) { sync(); rerender(); return false; }
+    // A call and response answer is only good while its opening is still free.
+    if (!crStillOpen()) { sync(); rerender(); return false; }
     if (idea && idea.hearing !== 'idea' && idea.hearing !== 'kept') {
       const next = followTempo(conv.spec);
       if (next && (next !== conv.spec || previewHitsKept())) {
@@ -3001,6 +3283,18 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
           }
         }
       }
+      // call_response: the same function as the button and the typed words. One idea per turn.
+      const crItems = ctlList(ctl.callResponse);
+      if (crItems.length) {
+        if (proposed) account.push('I can place one idea per turn, and this turn already has one, so I did not look for an answer. Ask again once you have heard it.');
+        else {
+          if (crItems.length > 1) account.push('I look for one answer per turn, so I used only the first request.');
+          const found = await callAndResponse({ call: crItems[0].call ?? null, answer: crItems[0].answer ?? null, next: crItems[0].next === true });
+          if (guard.status() === 'retired') return;
+          account.push(found.text);
+          if (found.offered) { proposed = true; rationale = found.sentence ?? ''; }
+        }
+      }
       let free = ctlList(ctl.free);
       // A refused control anywhere in the turn stops Play: half a request is not played.
       if (plan.refused.length && free.some((item) => item.kind === 'transport' && item.op === 'play')) {
@@ -3021,7 +3315,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
         }
       }
       if (!failed) {
-        const items = [...free, ...ctlList(ctl.idea?.items), ...ctlList(ctl.confirm), ...ctlList(ctl.owner)];
+        const items = [...free, ...ctlList(ctl.idea?.items), ...ctlList(ctl.callResponse), ...ctlList(ctl.confirm), ...ctlList(ctl.owner)];
         for (const item of items) {
           const why = String(item?.why ?? '').replace(/\s+/g, ' ').trim().slice(0, 300);
           if (why) whys.push(`Why: ${sentenceEnd(why)}`);
@@ -4057,6 +4351,14 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
         answer(await eclipse.create(preview, sameProject));
         return;
       }
+      // Call and response, by its words alone: no model, and the reply says so.
+      const asked = callResponseDirection(message, { next: Boolean(idea?.callResponse && idea.hearing !== 'kept') });
+      if (asked) {
+        conv.asking = false;
+        const result = await callAndResponse({ next: asked.kind === 'next' });
+        answer(`${result.text} I read “${asked.words}” as ${asked.kind === 'next' ? 'a request for another answer' : 'a call and response request'} from the words alone; no model was used.`);
+        return;
+      }
       const local = localCommand(message, project);
       if (local?.transport && typeof session[local.transport] === 'function') {
         let reply;
@@ -4255,6 +4557,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
       conv.epoch += 1;
       if (conv.wait) { conv.wait.abort.abort(); retireWait('the panel closed'); }
       idea?.compose?.stage.clear();
+      clearOpening();
       container.ownerDocument.defaultView.clearInterval(timer);
       chat.dispose();
     },
