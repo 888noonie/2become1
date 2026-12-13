@@ -82,10 +82,16 @@ export const MIN_SCORE = 0.45;
 /** Default proposal cap. */
 export const MAX_PROPOSALS = 5;
 
-/** Every reason the engine can put in `considered.rejected`. */
+/**
+ * Every reason the engine can put in `considered.rejected`.
+ *
+ * `opening_too_short` (rule 3: the SPACE was too short) and `too_short` (rule 5:
+ * the ANSWER was too short) are different failures of different things, so they
+ * are different codes and are said in different sentences.
+ */
 export const REJECTION_CODES = Object.freeze([
-  'too_long', 'too_short', 'low_confidence', 'fragment', 'unmeasured',
-  'active', 'kept_clip', 'occupied', 'score',
+  'too_long', 'too_short', 'opening_too_short', 'low_confidence', 'fragment',
+  'unmeasured', 'active', 'kept_clip', 'occupied', 'score',
 ]);
 
 const r6 = (v) => Math.round(v * 1e6) / 1e6;
@@ -263,33 +269,69 @@ function countsOf(considered) {
   };
 }
 
-const REASON_CLAUSES = {
+/**
+ * Rule 3's failures belong to the OPENING (the space itself); rule 5's and
+ * placement's belong to the ANSWER voice's phrases. They are counted and said
+ * apart, so a short opening can never be reported as "B's phrases were shorter
+ * than the space allowed".
+ */
+const OPENING_CLAUSES = {
+  opening_too_short: {
+    one: `was shorter than ${fmt(MIN_OPENING_BEATS)} beats`,
+    many: `were shorter than ${fmt(MIN_OPENING_BEATS)} beats`,
+  },
+  unmeasured: {
+    one: 'fell where a lane was not measured',
+    many: 'fell where a lane was not measured',
+  },
+  active: {
+    one: 'fell where another voice was still sounding',
+    many: 'fell where another voice was still sounding',
+  },
+};
+
+const ANSWER_CLAUSES = {
   too_short: (n) => `were shorter than the space allowed (${n})`,
   too_long: (n) => `were longer than the space (${n})`,
   low_confidence: (n) => `were low-confidence in the transcript (${n})`,
   fragment: (n) => `were fragments (${n})`,
-  unmeasured: (n) => `fell where a lane was not measured (${n})`,
-  active: (n) => `fell where another voice was still sounding (${n})`,
   kept_clip: (n) => `would have landed on a Producer clip you kept (${n})`,
   occupied: (n) => `would have landed on a clip you placed (${n})`,
   score: (n) => `did not fit convincingly (${n})`,
 };
+
+function clauseList(clauses) {
+  if (clauses.length === 1) return clauses[0];
+  return `${clauses.slice(0, -1).join(', ')}, or ${clauses[clauses.length - 1]}`;
+}
 
 /** A plain reason, built from the counts only. No musical claim is invented. */
 function declineReason({ callLabel, answerLabel, considered }) {
   const openings = considered.openings;
   const plural = openings === 1 ? 'opening' : 'openings';
   const head = `I found ${openings} ${plural} after ${callLabel}'s phrases`;
-  const clauses = [];
-  for (const code of Object.keys(REASON_CLAUSES)) {
-    const n = considered.rejected?.[code] ?? 0;
-    if (n > 0) clauses.push(REASON_CLAUSES[code](n));
+  const halves = [];
+
+  let openingFails = 0;
+  for (const code of Object.keys(OPENING_CLAUSES)) openingFails += considered.rejected?.[code] ?? 0;
+  if (openingFails > 0) {
+    const one = openings === 1 || openingFails === 1;
+    const subject = openings === 1 ? 'it' : `${openingFails} of them`;
+    const clauses = Object.keys(OPENING_CLAUSES)
+      .filter((code) => (considered.rejected?.[code] ?? 0) > 0)
+      .map((code) => OPENING_CLAUSES[code][one ? 'one' : 'many']);
+    halves.push(`${subject} ${clauseList(clauses)}`);
   }
-  if (clauses.length) {
-    const list = clauses.length === 1
-      ? clauses[0]
-      : `${clauses.slice(0, -1).join(', ')}, or ${clauses.at(-1)}`;
-    return `${head}, and ${answerLabel}'s phrases ${list}. I'd rather not force one in.`;
+
+  const answerClauses = [];
+  for (const code of Object.keys(ANSWER_CLAUSES)) {
+    const n = considered.rejected?.[code] ?? 0;
+    if (n > 0) answerClauses.push(ANSWER_CLAUSES[code](n));
+  }
+  if (answerClauses.length) halves.push(`${answerLabel}'s phrases ${clauseList(answerClauses)}`);
+
+  if (halves.length) {
+    return `${head}, and ${halves.join('; ')}. I'd rather not force one in.`;
   }
   if (considered.candidates === 0) {
     return `${head}, but ${answerLabel} has no whole phrase inside what is placed on its lane. I'd rather not force one in.`;
@@ -696,10 +738,22 @@ export function findCallResponse(state, opts = {}) {
       bound = { kind: 'clip', lane: callLane };
     }
     const openingBeats = endBeat - callPhrase.endBeat;
-    if (!(openingBeats >= MIN_OPENING_BEATS - EPSILON)) { reject('too_short'); continue; }
-    // ONE reading, at the opening's own beats: facts, sentence and the
-    // cell-by-cell free check all come from explainOpening's beat mode.
-    const explained = explainOpening(matrix, { lane: callLane, fromBeat: callPhrase.endBeat, toBeat: endBeat });
+    // Rule 3, clarified. An opening begins at the call phrase's last word end and
+    // ends where the next singer begins, so the partial beat cells at its two
+    // edges hold those phrases' own audio: the call's last word runs right up to
+    // the phrase end, and the answering singer is already sounding in the cell it
+    // starts in. Those edge cells belong to the bounding phrases, so the
+    // measured-free reading covers ONLY the whole beat cells inside the opening:
+    // ceil(start) to floor(end). With no whole cell there is nothing honest to
+    // read, and an opening is never an unread space.
+    const cellFrom = Math.ceil(callPhrase.endBeat - EPSILON);
+    const cellTo = Math.floor(endBeat + EPSILON);
+    if (!(cellTo > cellFrom)) { reject('opening_too_short'); continue; }
+    if (!(openingBeats >= MIN_OPENING_BEATS - EPSILON)) { reject('opening_too_short'); continue; }
+    // ONE reading, over that whole-cell window: facts, sentence and the
+    // cell-by-cell free check all come from explainOpening's beat mode. The
+    // proposal keeps the true transcript edges below, for placement and breath.
+    const explained = explainOpening(matrix, { lane: callLane, fromBeat: cellFrom, toBeat: cellTo });
     const failure = openingFailure(explained.facts);
     if (failure) { reject(failure); continue; }
     const opening = {

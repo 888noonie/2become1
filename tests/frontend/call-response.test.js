@@ -204,25 +204,29 @@ test('happy path: one clip of B answers A inside bars 3-4, whole phrase, half-be
     answerBeats: 6.46, openingBeats: 8.5, ratio: 0.76, breathBeats: BREATH_MIN_BEATS, tailBeats: 1.54,
   });
 
-  // The facts are explainOpening's own, over the opening's exact beats: the
-  // beat-resolved reading is the one Call & Response shows.
+  // The facts are explainOpening's own, over the WHOLE beat cells inside the
+  // opening (rule 3, clarified): the partial cell at the call's edge holds that
+  // phrase's last word, so it belongs to the phrase and is not checked. The
+  // opening is 7.5..16, so the reading covers cells 8..16.
   const beat = buildScore(fixture.state, {
     mode: 'arrangement', resolution: 'beat', peaksFor: fixture.peaksFor, wordsFor: fixture.wordsFor,
   });
-  const expected = explainOpening(beat, { lane: 0, fromBeat: 7.5, toBeat: 16 });
+  const expected = explainOpening(beat, { lane: 0, fromBeat: 8, toBeat: 16 });
   assert.deepEqual(proposal.facts, expected.facts);
   assert.equal(proposal.facts.kind, 'vocal-opening');
   assert.equal(proposal.facts.measuredFree, true);
-  assert.equal(proposal.facts.fromBeat, 7.5);
+  assert.equal(proposal.facts.fromBeat, 8);
   assert.equal(proposal.facts.toBeat, 16);
-  assert.equal(proposal.facts.freeBeats, 8.5);
+  assert.equal(proposal.facts.freeBeats, 8);
   assert.equal(proposal.facts.freeBars, undefined, 'beat facts speak beats, not bars');
 
   // The sentence names both phrases and the breath, and is built from facts.
-  // Positions are the Studio's own words, at bar and beat.
-  assert.match(proposal.sentence, /^Bar 2, beat 4½ to bar 5: room for another singer\./);
+  // Positions are the Studio's own words, at bar and beat, over the checked
+  // whole cells (bar 3 to bar 5).
+  assert.match(proposal.sentence, /^Bar 3 to bar 5: room for another singer\./);
   assert.match(proposal.sentence, /"carry me home"/);
   assert.match(proposal.sentence, /"I remember you now"/);
+  assert.match(proposal.sentence, /in the 8\.5-beat space after A's "I remember you now"/);
   assert.match(proposal.sentence, /with a half-beat breath/);
   assert.match(proposal.sentence, /then 1.54 beats of space before A's clip ends/);
   assert.match(proposal.sentence, /plays at its own speed/);
@@ -504,7 +508,7 @@ test('a 3-beat answer in an 8-beat hole is accepted, leaving its space after it'
   assert.match(proposal.sentence, /with a half-beat breath, then 4\.5 beats of space before A returns\./);
 });
 
-test('a 1.5-beat opening is still too_short', () => {
+test('a 1.5-beat opening is opening_too_short', () => {
   // The phrase ends on beat 6.5 and A's clip stops at beat 8: 1.5 beats is
   // under the 2-beat minimum, whatever the answer holds.
   const result = declinedWith(reference({
@@ -517,8 +521,217 @@ test('a 1.5-beat opening is still too_short', () => {
   }));
   assert.equal(result.declined.code, 'NO_CONVINCING_ANSWER');
   assert.equal(result.declined.considered.openings, 1);
-  assert.equal(result.declined.considered.rejected.too_short, 1);
+  assert.equal(result.declined.considered.rejected.opening_too_short, 1);
+  assert.equal(result.declined.considered.rejected.too_short, undefined, 'the answer was never weighed');
+  assert.match(result.declined.reason, /shorter than 2 beats/);
   assert.ok(MIN_OPENING_BEATS > 1.5);
+});
+
+// ---------------------------------------------------------------------------
+// Real-audio edges: the partial beat cells belong to the bounding phrases
+// ---------------------------------------------------------------------------
+
+test('real-audio edges: a 2.6-beat opening whose edge cells hold the singers gets a proposal', () => {
+  // The QA shape, at 120 BPM (0.5 s per beat). A's last word ends at 3.47 s =
+  // beat 6.94 and its audio is loud right up to that end, so the first cell the
+  // opening touches (cell 6) holds the call's own word. B's first word starts at
+  // 4.77 s = beat 9.54, exactly where the opening ends, and is loud from its
+  // onset, so the last cell the opening touches (cell 9) holds the next singer.
+  // Both cells belong to those phrases: only the whole cells 7 and 8 are read.
+  const fixture = reference({
+    skipA2: true,
+    aClipBeats: 16,
+    aWords: [W('call', 0.5, 3.47)],
+    aPeaks: [[0.5, 3.47]],
+    bWords: [W('an', 4.77, 5.35)],
+    bPeaks: [[4.77, 5.35]],
+  });
+  const result = run(fixture);
+  assert.equal(result.declined, null, result.declined?.reason);
+  assert.equal(result.proposals.length, 1);
+  const [proposal] = result.proposals;
+
+  // The true transcript edges stay the opening: placement, breath and tail use
+  // them, and the 2-beat rule is measured on them.
+  assert.deepEqual(proposal.opening, {
+    lane: 0, startBeat: 6.94, endBeat: 9.54, fromBar: 1, toBar: 3,
+  });
+  assert.equal(proposal.fit.openingBeats, 2.6);
+
+  // The facts describe the whole-cell interior only.
+  assert.equal(proposal.facts.fromBeat, 7);
+  assert.equal(proposal.facts.toBeat, 9);
+  assert.equal(proposal.facts.freeBeats, 2);
+  assert.equal(proposal.facts.measuredFree, true);
+  assert.equal(proposal.facts.kind, 'vocal-opening');
+
+  // ...and so does the sentence, while the fit still counts the true 2.6 beats.
+  assert.match(proposal.sentence, /^Bar 2, beat 4 to bar 3, beat 2: room for another singer\./);
+  assert.match(proposal.sentence, /in the 2\.6-beat space after A's "call"/);
+
+  // The edge cells really do sound: this is exactly what the old window read
+  // and refused as `active`.
+  const beat = buildScore(fixture.state, {
+    mode: 'arrangement', resolution: 'beat', peaksFor: fixture.peaksFor, wordsFor: fixture.wordsFor,
+  });
+  const aCells = beat.lanes.find((l) => l.index === 0).cells;
+  const bCells = beat.lanes.find((l) => l.index === 3).cells;
+  assert.notEqual(aCells.level[6], 0, "cell 6 holds the call's last word");
+  assert.notEqual(bCells.level[9], 0, "cell 9 holds the next singer's onset");
+  for (const cell of [7, 8]) {
+    assert.equal(aCells.level[cell], 0);
+    assert.equal(aCells.density[cell], 0);
+    assert.equal(bCells.level[cell], 0);
+    assert.equal(bCells.density[cell], 0);
+  }
+
+  // Placement still ends at least TAIL_MIN_BEATS before the true opening end.
+  assert.ok(proposal.place.timelineStartBeat + proposal.place.durationBeats
+    <= proposal.opening.endBeat - TAIL_MIN_BEATS + 1e-9);
+});
+
+test('one whole free cell is enough: an opening whose edges are partial cells', () => {
+  // 3.9..5.95 beats: 2.05 beats long, so the 2-beat rule passes, and
+  // ceil(3.9) = 4 to floor(5.95) = 5 leaves exactly ONE whole cell ([4,5)).
+  // The partial cell 3 holds A's last word (loud to 1.95 s = beat 3.9); the
+  // partial cell 5 holds B's onset at 2.975 s = beat 5.95. (An opening of 2
+  // beats or more always contains a whole cell, so "no whole cell" is a short
+  // opening, never this one.)
+  const fixture = reference({
+    skipA2: true,
+    aClipBeats: 16,
+    aWords: [W('call', 0.5, 1.95)],
+    aPeaks: [[0.5, 1.95]],
+    bWords: [W('an', 2.975, 3.15), W('swer', 3.18, 3.25)],
+    bPeaks: [[2.975, 3.25]],
+  });
+  const result = run(fixture);
+  assert.equal(result.declined, null, result.declined?.reason);
+  const [proposal] = result.proposals;
+  assert.deepEqual(proposal.opening, {
+    lane: 0, startBeat: 3.9, endBeat: 5.95, fromBar: 0, toBar: 2,
+  });
+  assert.equal(proposal.facts.fromBeat, 4);
+  assert.equal(proposal.facts.toBeat, 5);
+  assert.equal(proposal.facts.freeBeats, 1);
+  assert.equal(proposal.facts.measuredFree, true);
+  // The answer starts inside that one checked cell, on the half-beat grid.
+  assert.equal(proposal.place.timelineStartBeat, 4.5);
+  assert.match(proposal.sentence, /^Bar 2 to bar 2, beat 2: room for another singer\./);
+  assert.match(proposal.sentence, /in the 2\.05-beat space after A's "call"/);
+  assert.ok(proposal.place.timelineStartBeat + proposal.place.durationBeats
+    <= proposal.opening.endBeat - TAIL_MIN_BEATS + 1e-9);
+});
+
+test('the reported QA opening (49.8-51.43 s at 96.8 BPM) is a proposal', () => {
+  // The real defect, with the real numbers: the two QA vocals (Midnight Circuit
+  // and Paper Lanterns, 96.8 BPM) are measured silent together only at
+  // 49.8-51.43 s, which is beat 80.344 to beat 82.9737. The old reading rounded
+  // the end UP to cell 83, so cell 82 - where the answering singer comes in at
+  // 82.9737 - was read and the opening refused as `active`. The whole cells
+  // inside are cell 81 alone, and that one is free.
+  const fixture = reference({
+    skipA2: true,
+    aClipBeats: 96,
+    aWords: [W('hold', 46.0, 49.8)],
+    aPeaks: [[46.0, 49.8]],
+    bWords: [W('an', 51.43, 51.9)],
+    bPeaks: [[51.43, 51.9]],
+  });
+  fixture.state.transport.masterBpm = 96.8;
+  const result = run(fixture);
+  assert.equal(result.declined, null, result.declined?.reason);
+  const [proposal] = result.proposals;
+  assert.ok(Math.abs(proposal.opening.startBeat - 80.344) < 1e-6);
+  assert.ok(Math.abs(proposal.opening.endBeat - 82.973733) < 1e-5);
+  assert.equal(proposal.facts.fromBeat, 81);
+  assert.equal(proposal.facts.toBeat, 82);
+  assert.equal(proposal.facts.freeBeats, 1);
+  assert.equal(proposal.facts.measuredFree, true);
+  // The half-beat snap puts the answer at beat 81, the one checked cell.
+  assert.equal(proposal.place.timelineStartBeat, 81);
+  assert.ok(proposal.place.timelineStartBeat + proposal.place.durationBeats
+    <= proposal.opening.endBeat - TAIL_MIN_BEATS + 1e-9);
+});
+
+test('a truly active interior cell is still refused as active', () => {
+  // Same opening, but A's vowel rings on to 4.2 s = beat 8.4, so whole cells 7
+  // and 8 ([3.5,4.5) s) are genuinely sounding. They are INSIDE the opening, so
+  // excluding the edge cells must not hide them.
+  const result = declinedWith(reference({
+    skipA2: true,
+    aClipBeats: 16,
+    aWords: [W('call', 0.5, 3.47)],
+    aPeaks: [[0.5, 4.2]],
+    bWords: [W('an', 4.77, 5.35)],
+    bPeaks: [[4.77, 5.35]],
+  }));
+  assert.equal(result.declined.code, 'NO_CONVINCING_ANSWER');
+  assert.equal(result.declined.considered.openings, 1);
+  assert.equal(result.declined.considered.rejected.active, 1);
+  assert.match(result.declined.reason, /still sounding/);
+});
+
+test('no whole beat cell inside gives opening_too_short, never a reading of nothing', () => {
+  // A ends at beat 4.1, B starts at 5.95: the opening touches only the partial
+  // cell 4 and the partial cell 5, so there is no whole cell to read. It is
+  // also under the 2-beat rule; the whole-cell guard is what keeps an empty
+  // window from ever being measured (explainOpening refuses one outright).
+  const result = declinedWith(reference({
+    skipA2: true,
+    aClipBeats: 16,
+    aWords: [W('call', 0.5, 2.05)],
+    aPeaks: [[0.5, 2.05]],
+    bWords: [W('an', 2.975, 3.15), W('swer', 3.18, 3.25)],
+    bPeaks: [[2.975, 3.25]],
+  }));
+  assert.equal(result.declined.code, 'NO_CONVINCING_ANSWER');
+  assert.equal(result.declined.considered.rejected.opening_too_short, 1);
+  assert.equal(result.declined.considered.rejected.active, undefined);
+  assert.equal(result.declined.considered.candidates, 0);
+  assert.match(result.declined.reason, /shorter than 2 beats/);
+});
+
+test('the answer start is never in an unchecked cell (openings at x.1, x.5 and x.9)', () => {
+  for (const startBeat of [6.1, 6.5, 6.9]) {
+    const endBeat = startBeat + 2.6;
+    const fixture = reference({
+      skipA2: true,
+      aClipBeats: 16,
+      // A's word ends exactly at the opening start, loud right up to it.
+      aWords: [W('call', 0.5, startBeat / 2)],
+      aPeaks: [[0.5, startBeat / 2]],
+      // B's first word starts exactly at the opening end, loud from its onset.
+      bWords: [
+        W('an', endBeat / 2, endBeat / 2 + 0.09),
+        W('swer', endBeat / 2 + 0.1, endBeat / 2 + 0.2),
+      ],
+      bPeaks: [[endBeat / 2, endBeat / 2 + 0.2]],
+    });
+    const result = run(fixture);
+    assert.equal(result.declined, null, `opening from ${startBeat}: ${result.declined?.reason}`);
+    const [proposal] = result.proposals;
+    const from = Math.ceil(startBeat - 1e-9);
+    const to = Math.floor(endBeat + 1e-9);
+    assert.equal(proposal.facts.fromBeat, from, `opening from ${startBeat}`);
+    assert.equal(proposal.facts.toBeat, to, `opening from ${startBeat}`);
+    assert.equal(proposal.facts.measuredFree, true);
+
+    const answerStart = proposal.place.timelineStartBeat;
+    // A half-beat snap always lands inside a checked whole cell or on its edge.
+    assert.equal(Math.round(answerStart * 2), answerStart * 2, 'the start is on the half-beat grid');
+    assert.ok(answerStart >= from - 1e-9, `start ${answerStart} is before the first checked cell ${from}`);
+    assert.ok(answerStart <= to + 1e-9, `start ${answerStart} is past the last checked cell ${to}`);
+    if (Math.abs(answerStart - Math.round(answerStart)) > 1e-9) {
+      // Not on a boundary: the cell it actually sounds in must be checked.
+      const cell = Math.floor(answerStart + 1e-9);
+      assert.ok(cell >= from && cell < to,
+        `cell ${cell} under start ${answerStart} is not in the checked window ${from}..${to}`);
+    }
+    // The edge cells that hold the two phrases are outside that window.
+    assert.ok(from > Math.floor(startBeat), 'the call cell is not checked');
+    assert.ok(to < Math.ceil(endBeat), 'the next singer cell is not checked');
+  }
 });
 
 // ---------------------------------------------------------------------------
@@ -533,7 +746,7 @@ function declinedWith(fixture, over = {}) {
 }
 
 test('too_short: an answer phrase shorter than a quarter of the opening', () => {
-  // 1.96 beats in the 11-beat opening after A's phrase (ratio 0.18, under the
+  // 1.96 beats in the 8.5-beat opening after A's phrase (ratio 0.23, under the
   // 0.25 hard floor). One opening only, so the count is unambiguous.
   const result = declinedWith(reference({
     skipA2: true,
@@ -672,11 +885,65 @@ test('only 1-beat openings: declines with the counts in the reason', () => {
   assert.equal(result.proposals.length, 0);
   assert.equal(result.declined.code, 'NO_CONVINCING_ANSWER');
   assert.equal(result.declined.considered.openings, 5);
-  assert.equal(result.declined.considered.rejected.too_short, 5);
+  assert.equal(result.declined.considered.rejected.opening_too_short, 5);
   assert.match(result.declined.reason, /I found 5 openings after A's phrases/);
-  assert.match(result.declined.reason, /shorter than the space allowed \(5\)/);
+  assert.match(result.declined.reason, /5 of them were shorter than 2 beats/);
   assert.match(result.declined.reason, /I'd rather not force one in/);
   assert.ok(MIN_OPENING_BEATS > 1);
+});
+
+test('decline wording: a short opening and a short answer each say their own sentence', () => {
+  assert.ok(REJECTION_CODES.includes('opening_too_short'), 'the opening failure is its own code');
+  assert.ok(REJECTION_CODES.includes('too_short'), 'the answer failure keeps its code');
+
+  // Rule 3: the OPENINGS were too short. The sentence is about the openings,
+  // never about B's phrases.
+  const shortOpenings = run(reference({
+    skipA2: true,
+    aClipBeats: 8,
+    aWords: [W('half', 0.5, 3.25)],
+    aPeaks: [[0.5, 3.2]],
+    bWords: [W('take', 38.25, 38.6), W('it', 38.65, 39.0)],
+    bPeaks: [[38.25, 39.0]],
+  }));
+  assert.equal(shortOpenings.declined.code, 'NO_CONVINCING_ANSWER');
+  assert.equal(shortOpenings.declined.considered.rejected.opening_too_short, 1);
+  assert.match(shortOpenings.declined.reason, /^I found 1 opening after A's phrases, and it was shorter than 2 beats\./);
+  assert.doesNotMatch(shortOpenings.declined.reason, /space allowed/);
+  assert.doesNotMatch(shortOpenings.declined.reason, /B's phrases/);
+
+  // Rule 5: the ANSWER was too short. Its own sentence, with its own count.
+  const shortAnswer = run(reference({
+    skipA2: true,
+    aWords: [W('I', 0.25, 3.75)],
+    aPeaks: [[0, 3.7]],
+    bWords: [W('oh', 38.25, 38.6, 0.9), W('no', 38.65, 39.0, 0.9)],
+  }));
+  assert.equal(shortAnswer.declined.code, 'NO_CONVINCING_ANSWER');
+  assert.ok(shortAnswer.declined.considered.rejected.too_short >= 1);
+  assert.equal(shortAnswer.declined.considered.rejected.opening_too_short, undefined);
+  assert.match(shortAnswer.declined.reason, /B's phrases were shorter than the space allowed \(\d+\)/);
+  assert.doesNotMatch(shortAnswer.declined.reason, /shorter than 2 beats/);
+});
+
+test('decline wording: an opening failure and an answer failure read as two facts', () => {
+  // A's first phrase ends at beat 6.9 and its second starts at beat 15.54, so the
+  // first opening is 8.64 beats (long enough). The second opening has no room at
+  // all, and B's only phrase is far too long for the first one.
+  const fixture = reference({
+    skipA2: true,
+    aClipBeats: 16,
+    aWords: [W('one', 0.5, 3.45), W('two', 7.77, 8.5)],
+    aPeaks: [[0.5, 3.45], [7.77, 8.5]],
+    bWords: [W('far', 38.25, 43.25, 0.9)],
+    bPeaks: [[38.25, 43.25]],
+  });
+  const result = run(fixture);
+  assert.equal(result.proposals.length, 0);
+  assert.equal(result.declined.code, 'NO_CONVINCING_ANSWER');
+  assert.equal(result.declined.considered.openings, 2);
+  assert.match(result.declined.reason, /1 of them was shorter than 2 beats/);
+  assert.match(result.declined.reason, /B's phrases were longer than the space/);
 });
 
 test('nothing is applied by declining: the state is untouched', () => {
