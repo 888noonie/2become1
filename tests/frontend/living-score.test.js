@@ -256,21 +256,59 @@ function clip(id, assetId, trackIndex, o = {}) {
   return makeClip({ id, trackIndex, assetId, timelineStartBeat: 8, durationBeats: 16, sourceOffsetSec: 10, stretchMode: 'manual', customStretchRatio: 1, ...o });
 }
 // 120 BPM, 4/4: a source second t lands on beat 8 + (t - 10) * 2; the clip fills bars 3-6.
-function columnsRig({ sets = { S1: [W('hello', 10.5, 11), W('maybe', 14, 14.5, 0.3)] }, storage = null } = {}) {
+
+// A manual animation-frame host (the "host window"): nothing runs until flush().
+function fakeHost(o = {}) {
+  const queue = [];
+  let next = 1;
+  const host = {
+    devicePixelRatio: o.dpr ?? 2,
+    requested: 0,
+    getComputedStyle: (el) => window.getComputedStyle(el),
+    requestAnimationFrame(fn) { host.requested += 1; const id = next++; queue.push([id, fn]); return id; },
+    cancelAnimationFrame(id) { const i = queue.findIndex(([x]) => x === id); if (i >= 0) queue.splice(i, 1); },
+    pending: () => queue.length,
+    flush(n = 1) { for (let k = 0; k < n; k += 1) { const batch = queue.splice(0); for (const [, fn] of batch) fn(16 * k); } },
+  };
+  return host;
+}
+// A recording 2D context: what was filled, with which colour and opacity.
+function installCanvas() {
+  const proto = window.HTMLCanvasElement.prototype;
+  const old = proto.getContext;
+  const contexts = new WeakMap();
+  proto.getContext = function getContext() {
+    if (!contexts.has(this)) {
+      const calls = [];
+      const g = {
+        calls, fillStyle: '', strokeStyle: '', globalAlpha: 1, lineWidth: 1,
+        setTransform() {}, clearRect() { calls.length = 0; }, save() {}, restore() {}, beginPath() {}, rect() {}, clip() {}, moveTo() {}, lineTo() {},
+        stroke() { calls.push({ op: 'stroke', alpha: g.globalAlpha }); },
+        fillRect(x, y, w, hh) { calls.push({ op: 'fill', x, y, w, h: hh, color: g.fillStyle, alpha: g.globalAlpha }); },
+      };
+      contexts.set(this, g);
+    }
+    return contexts.get(this);
+  };
+  return { calls: (canvas) => contexts.get(canvas)?.calls ?? [], restore: () => { proto.getContext = old; } };
+}
+function columnsRig({ sets = { S1: [W('hello', 10.5, 11), W('maybe', 14, 14.5, 0.3)] }, storage = null, peaks = () => null, extra = {} } = {}) {
   const state = createProject({ masterBpm: 120 });
   const ids = Object.keys(sets);
   ids.forEach((id, i) => { state.assets[`a${i}`] = asset(`a${i}`, id, `Voice ${i + 1}`); state.clips.push(clip(`c${i}`, `a${i}`, i)); });
   const session = { state, apply() { throw new Error('the score must never edit'); } };
   const sessionListeners = new Set();
   const lyricListeners = new Set();
+  const host = fakeHost();
+  const canvas = installCanvas();
   const cols = mountScoreColumns({
-    session, vocalMap, wordsFor: (id) => sets[id] ?? [],
+    session, wordsFor: (id) => sets[id] ?? [], peaksFor: peaks,
     subscribeLyrics: (fn) => { lyricListeners.add(fn); return () => lyricListeners.delete(fn); },
     subscribeSession: (fn) => { sessionListeners.add(fn); return () => sessionListeners.delete(fn); },
-    storage, hostWindow: () => window,
+    storage, hostWindow: () => host, ...extra,
   });
   document.body.append(cols.root);
-  return { state, session, cols, sets, ids, sessionListeners, lyricListeners };
+  return { state, session, cols, sets, ids, sessionListeners, lyricListeners, host, canvas };
 }
 const cellsOf = (root, id) => [...root.querySelectorAll(`.score__cell[data-column="${id}"]`)];
 const sep = (root, id, side) => root.querySelector(`.score__handle[data-column="${id}"][data-side="${side}"]`);
@@ -280,8 +318,8 @@ test('columns: one shared bar axis, bar numbers in the gutter, empty bars kept, 
   const r = columnsRig({ sets: { S1: [W('hello', 10.5, 11), W('maybe', 14, 14.5, 0.3)], S2: [W('other', 11, 11.5)] } });
   const gutter = [...r.cols.root.querySelectorAll('.score__bar-no')];
   assert.deepEqual(gutter.map((g) => g.textContent), ['1', '2', '3', '4', '5', '6']);
-  const s1 = cellsOf(r.cols.root, 'S1');
-  const s2 = cellsOf(r.cols.root, 'S2');
+  const s1 = cellsOf(r.cols.root, 'L0');
+  const s2 = cellsOf(r.cols.root, 'L1');
   assert.equal(s1.length, 6);
   assert.equal(s2.length, 6, 'every column has a cell for every bar');
   assert.deepEqual(s1.map((c) => c.dataset.empty), ['true', 'true', 'false', 'true', 'false', 'true']);
@@ -296,8 +334,8 @@ test('columns: one shared bar axis, bar numbers in the gutter, empty bars kept, 
     assert.notEqual(s1[bar].style.gridColumn, s2[bar].style.gridColumn);
   }
   assert.equal(s1[0].textContent, '', 'silence is a row with no words, still present');
-  assert.match(r.cols.root.querySelector('.score__head[data-column="S1"]').textContent, /Vocals/);
-  assert.match(r.cols.root.querySelector('.score__head[data-column="S1"]').textContent, /Voice 1/);
+  assert.match(r.cols.root.querySelector('.score__head[data-column="L0"]').textContent, /Vocals/);
+  assert.match(r.cols.root.querySelector('.score__head[data-column="L0"]').textContent, /Voice 1/);
   assert.ok(r.cols.root.querySelector('.score__head .role-chip[data-role-token="vocals"] svg'), 'glyph beside the written role');
 });
 
@@ -308,11 +346,13 @@ test('columns re-render on session change and on new lyrics; an unchanged model 
   assert.equal(r.cols.root.querySelector('.score__grid').firstChild, before, 'same model, no rebuild');
   r.sets.S1.push(W('new', 12, 12.5));
   r.lyricListeners.forEach((fn) => fn('S1'));
-  assert.ok(cellsOf(r.cols.root, 'S1')[3].textContent.includes('new'));
+  r.host.flush();
+  assert.ok(cellsOf(r.cols.root, 'L0')[3].textContent.includes('new'));
   r.state.assets.a9 = asset('a9', 'S9', 'Late');
   r.state.clips.push(clip('c9', 'a9', 3));
   r.sessionListeners.forEach((fn) => fn('project'));
-  assert.equal(cellsOf(r.cols.root, 'S9').length, 6, 'a new vocal source gets a column');
+  r.host.flush();
+  assert.equal(cellsOf(r.cols.root, 'L3').length, 6, 'a new vocal source gets a column');
 });
 
 test('columns: no vocals placed shows a plain message, not an empty grid', () => {
@@ -323,8 +363,8 @@ test('columns: no vocals placed shows a plain message, not an empty grid', () =>
 
 test('both edges resize by keyboard in 16 px steps and aria-valuenow follows', () => {
   const r = columnsRig();
-  const start = sep(r.cols.root, 'S1', 'start');
-  const end = sep(r.cols.root, 'S1', 'end');
+  const start = sep(r.cols.root, 'L0', 'start');
+  const end = sep(r.cols.root, 'L0', 'end');
   for (const el of [start, end]) {
     assert.equal(el.getAttribute('role'), 'separator');
     assert.equal(el.getAttribute('aria-orientation'), 'vertical');
@@ -332,50 +372,50 @@ test('both edges resize by keyboard in 16 px steps and aria-valuenow follows', (
     assert.equal(el.tabIndex, 0);
   }
   arrow(end, 'ArrowRight');
-  assert.equal(r.cols.widthOf('S1'), DEFAULT_WIDTH + KEY_STEP);
+  assert.equal(r.cols.widthOf('L0'), DEFAULT_WIDTH + KEY_STEP);
   assert.equal(end.getAttribute('aria-valuenow'), String(DEFAULT_WIDTH + KEY_STEP));
   assert.equal(start.getAttribute('aria-valuenow'), String(DEFAULT_WIDTH + KEY_STEP), 'one width, both handles');
   arrow(end, 'ArrowLeft');
   arrow(end, 'ArrowLeft');
-  assert.equal(r.cols.widthOf('S1'), DEFAULT_WIDTH - KEY_STEP);
+  assert.equal(r.cols.widthOf('L0'), DEFAULT_WIDTH - KEY_STEP);
   // the left edge grows when it moves left
   arrow(start, 'ArrowLeft');
-  assert.equal(r.cols.widthOf('S1'), DEFAULT_WIDTH);
+  assert.equal(r.cols.widthOf('L0'), DEFAULT_WIDTH);
   arrow(start, 'ArrowRight');
-  assert.equal(r.cols.widthOf('S1'), DEFAULT_WIDTH - KEY_STEP);
+  assert.equal(r.cols.widthOf('L0'), DEFAULT_WIDTH - KEY_STEP);
   assert.match(r.cols.root.querySelector('.score__grid').style.gridTemplateColumns, new RegExp(`${DEFAULT_WIDTH - KEY_STEP}px`));
   for (let i = 0; i < 40; i += 1) arrow(end, 'ArrowLeft');
-  assert.equal(r.cols.widthOf('S1'), MIN_WIDTH, 'clamped');
+  assert.equal(r.cols.widthOf('L0'), MIN_WIDTH, 'clamped');
 });
 
 test('both edges resize by pointer drag; the bar rows are untouched', () => {
   const r = columnsRig({ sets: { S1: [W('a', 10.5, 11)], S2: [W('b', 11, 11.5)] } });
-  const rowsBefore = cellsOf(r.cols.root, 'S2').map((c) => c.style.gridRow);
+  const rowsBefore = cellsOf(r.cols.root, 'L1').map((c) => c.style.gridRow);
   const ptr = (el, type, x) => el.dispatchEvent(new window.MouseEvent(type, { clientX: x, button: 0, bubbles: true, cancelable: true }));
-  const end = sep(r.cols.root, 'S1', 'end');
+  const end = sep(r.cols.root, 'L0', 'end');
   ptr(end, 'pointerdown', 500); ptr(end, 'pointermove', 560); ptr(end, 'pointerup', 560);
-  assert.equal(r.cols.widthOf('S1'), DEFAULT_WIDTH + 60);
-  const start = sep(r.cols.root, 'S1', 'start');
+  assert.equal(r.cols.widthOf('L0'), DEFAULT_WIDTH + 60);
+  const start = sep(r.cols.root, 'L0', 'start');
   ptr(start, 'pointerdown', 100); ptr(start, 'pointermove', 70); ptr(start, 'pointerup', 70);
-  assert.equal(r.cols.widthOf('S1'), DEFAULT_WIDTH + 90, 'dragging the left edge left widens');
-  assert.equal(r.cols.widthOf('S2'), DEFAULT_WIDTH, 'other columns stay');
-  assert.deepEqual(cellsOf(r.cols.root, 'S2').map((c) => c.style.gridRow), rowsBefore);
+  assert.equal(r.cols.widthOf('L0'), DEFAULT_WIDTH + 90, 'dragging the left edge left widens');
+  assert.equal(r.cols.widthOf('L1'), DEFAULT_WIDTH, 'other columns stay');
+  assert.deepEqual(cellsOf(r.cols.root, 'L1').map((c) => c.style.gridRow), rowsBefore);
 });
 
 test('collapse and expand: a narrow strip, words kept in the model, state is view-only', () => {
   const r = columnsRig();
-  const toggle = () => r.cols.root.querySelector('.score__head[data-column="S1"] .score__toggle');
+  const toggle = () => r.cols.root.querySelector('.score__head[data-column="L0"] .score__toggle');
   assert.equal(toggle().getAttribute('aria-expanded'), 'true');
   press(toggle());
-  assert.equal(r.cols.isCollapsed('S1'), true);
-  assert.equal(r.cols.widthOf('S1'), COLLAPSED_WIDTH);
+  assert.equal(r.cols.isCollapsed('L0'), true);
+  assert.equal(r.cols.widthOf('L0'), COLLAPSED_WIDTH);
   assert.equal(toggle().getAttribute('aria-expanded'), 'false');
-  assert.equal(cellsOf(r.cols.root, 'S1').length, 6, 'the bar grid is unchanged');
-  assert.equal(cellsOf(r.cols.root, 'S1')[2].textContent, '');
-  assert.ok(cellsOf(r.cols.root, 'S1')[2].querySelector('.score__dot'), 'a mark shows where words are');
+  assert.equal(cellsOf(r.cols.root, 'L0').length, 6, 'the bar grid is unchanged');
+  assert.equal(cellsOf(r.cols.root, 'L0')[2].textContent, '');
+  assert.ok(cellsOf(r.cols.root, 'L0')[2].querySelector('.score__dot'), 'a mark shows where words are');
   press(toggle());
-  assert.equal(r.cols.widthOf('S1'), DEFAULT_WIDTH);
-  assert.equal(cellsOf(r.cols.root, 'S1')[2].textContent, 'hello');
+  assert.equal(r.cols.widthOf('L0'), DEFAULT_WIDTH);
+  assert.equal(cellsOf(r.cols.root, 'L0')[2].textContent, 'hello');
 });
 
 test('widths persist in localStorage under the living-score key and never enter ProjectState', () => {
@@ -383,14 +423,14 @@ test('widths persist in localStorage under the living-score key and never enter 
   const storage = { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, v) };
   const r = columnsRig({ storage });
   const stateBefore = JSON.stringify(r.state);
-  arrow(sep(r.cols.root, 'S1', 'end'), 'ArrowRight');
+  arrow(sep(r.cols.root, 'L0', 'end'), 'ArrowRight');
   assert.equal(JSON.stringify(r.state), stateBefore, 'ProjectState is untouched');
   assert.ok(!stateBefore.includes('living') && !stateBefore.includes('width'));
   assert.equal(STORAGE_KEY.includes('living-score'), true);
-  assert.equal(JSON.parse(store.get(STORAGE_KEY)).widths.S1, DEFAULT_WIDTH + KEY_STEP);
+  assert.equal(JSON.parse(store.get(STORAGE_KEY)).widths.L0, DEFAULT_WIDTH + KEY_STEP);
   r.cols.root.remove(); r.cols.dispose();
   const again = columnsRig({ storage });
-  assert.equal(again.cols.widthOf('S1'), DEFAULT_WIDTH + KEY_STEP, 'restored on the next open');
+  assert.equal(again.cols.widthOf('L0'), DEFAULT_WIDTH + KEY_STEP, 'restored on the next open');
 });
 
 test('dispose stops the re-render subscriptions; frame() asks the host window', () => {
@@ -400,8 +440,8 @@ test('dispose stops the re-render subscriptions; frame() asks the host window', 
   assert.equal(r.lyricListeners.size, 0);
   let asked = 0;
   const fake = mountScoreColumns({
-    session: { state: r.state }, vocalMap, wordsFor: () => [], subscribeLyrics: () => () => {},
-    hostWindow: () => ({ requestAnimationFrame: (fn) => { asked += 1; return 7; } }),
+    session: { state: r.state }, wordsFor: () => [], subscribeLyrics: () => () => {},
+    hostWindow: () => ({ requestAnimationFrame: (fn) => { asked += 1; return 7; }, cancelAnimationFrame() {} }),
   });
   assert.equal(fake.frame(() => {}), 7);
   assert.equal(asked, 1);
@@ -476,6 +516,23 @@ test('the panel docks the score with the blocked message when the browser refuse
 });
 
 // ---- QA round 2 -------------------------------------------------------------------------------
+test('the panel wires the canvas: all lanes drawn, a bar number sets the same cue the ruler sets, no edit', async () => {
+  window.open = () => null;
+  const { api, s, container } = await panelRig();
+  press([...container.querySelectorAll('.daw__lyric-controls button')].find((b) => b.textContent === 'Open Living Score'));
+  const heads = container.querySelectorAll('.score-dock .score__head');
+  assert.equal(heads.length, 4, 'vocals, drums, bass and other of the one imported bank');
+  assert.deepEqual([...heads].map((x) => x.dataset.bank), ['A', 'A', 'A', 'A']);
+  const before = JSON.stringify(s.state);
+  const revision = s.edit.revision;
+  press(container.querySelector('.score-dock .score__bar-no[data-bar="3"]'));
+  assert.equal(s.cueBeat, 8, 'bar 3 starts on beat 8: the ruler seeks the same way');
+  assert.equal(s.edit.revision, revision, 'a cue is not an edit');
+  assert.deepEqual(JSON.parse(JSON.stringify(s.state.clips)), JSON.parse(before).clips, 'the lanes are as they were');
+  assert.ok(s.livingScore.content().stats().builds >= 1);
+  api.dispose();
+});
+
 test('C1: reopening after a popup closed without pagehide leaves no interval or dead-window listener behind', () => {
   const popups = [fakePopup(), fakePopup(), fakePopup()];
   let n = 0;
@@ -529,14 +586,14 @@ test('C2: a width dragged but never released is persisted (debounced on move, an
   const storage = { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, v) };
   const r = columnsRig({ storage });
   const ptr = (el, type, x) => el.dispatchEvent(new window.MouseEvent(type, { clientX: x, button: 0, bubbles: true, cancelable: true }));
-  const end = sep(r.cols.root, 'S1', 'end');
+  const end = sep(r.cols.root, 'L0', 'end');
   ptr(end, 'pointerdown', 100); ptr(end, 'pointermove', 180); // no pointerup
-  assert.equal(r.cols.widthOf('S1'), DEFAULT_WIDTH + 80);
+  assert.equal(r.cols.widthOf('L0'), DEFAULT_WIDTH + 80);
   await new Promise((res) => setTimeout(res, 250));
-  assert.equal(JSON.parse(store.get(STORAGE_KEY)).widths.S1, DEFAULT_WIDTH + 80, 'saved without pointerup');
+  assert.equal(JSON.parse(store.get(STORAGE_KEY)).widths.L0, DEFAULT_WIDTH + 80, 'saved without pointerup');
   ptr(end, 'pointermove', 200);
   r.cols.dispose(); // the window closes mid-drag
-  assert.equal(JSON.parse(store.get(STORAGE_KEY)).widths.S1, DEFAULT_WIDTH + 100, 'dispose flushes the dragged width');
+  assert.equal(JSON.parse(store.get(STORAGE_KEY)).widths.L0, DEFAULT_WIDTH + 100, 'dispose flushes the dragged width');
 });
 
 test('C3: the popup name is per page load, so two Studio tabs never share a window', async () => {
@@ -550,7 +607,7 @@ test('C3: the popup name is per page load, so two Studio tabs never share a wind
 
 test('W1: an empty bar says "no words", never "silent"', () => {
   const r = columnsRig();
-  const labels = cellsOf(r.cols.root, 'S1').map((c) => c.getAttribute('aria-label'));
+  const labels = cellsOf(r.cols.root, 'L0').map((c) => c.getAttribute('aria-label'));
   assert.match(labels[0], /: no words$/);
   assert.ok(!labels.some((l) => /silent/i.test(l)));
 });
@@ -560,6 +617,7 @@ test('W2: a score capped at 512 bars says so in the head', () => {
   assert.ok(!/Showing the first/.test(r.cols.root.textContent), 'no note when nothing is cut');
   r.state.clips[0].durationBeats = 4 * 900; // 900 bars
   r.sessionListeners.forEach((fn) => fn('project'));
+  r.host.flush();
   assert.equal(r.cols.root.querySelectorAll('.score__bar-no').length, 512);
   assert.match(r.cols.root.querySelector('.score__head').textContent, /Showing the first 512 bars/);
 });

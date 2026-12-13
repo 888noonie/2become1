@@ -166,7 +166,8 @@ export function mountArrangementPanel(opts) {
   const onChange = (kind) => {
     if (ui.disposed) return;
     // A score fault must never stop the arrangement from rendering.
-    if (kind !== 'transport') for (const fn of [...scoreListeners]) { try { fn(kind); } catch (err) { console.error(err); } }
+    // The score hears every kind (it moves its playhead on 'transport' and rebuilds on the rest).
+    for (const fn of [...scoreListeners]) { try { fn(kind); } catch (err) { console.error(err); } }
     if (kind === 'transport') { renderTransport(); startPlayheadLoop(); tellFocus(kind); return; }
     tellFocus(kind);
     if (ui.envDrag) {
@@ -1856,7 +1857,8 @@ export function mountArrangementPanel(opts) {
   });
   on(timeline, 'pointerleave', () => { if (!ui.drag) hintLine.textContent = ui.drawLevels ? HINTS.levels : HINTS.idle; });
 
-  // Ruler: click cues, drag sets the loop.
+  // Ruler: click cues, drag sets the loop. The Living Score's bar numbers call this same function.
+  const setCue = (beat) => session.seek(beat);
   on(ruler, 'pointerdown', (ev) => {
     if (ev.button !== 0) return;
     ev.preventDefault();
@@ -1885,7 +1887,7 @@ export function mountArrangementPanel(opts) {
       const outcome = session.setLoop(d.range[0], d.range[1]);
       if (outcome.ok) onAnnounce(`Loop from ${musicalPosition(d.range[0], beatsPerBar())} to ${musicalPosition(d.range[1], beatsPerBar())}.`);
     } else {
-      session.seek(d.start);
+      setCue(d.start);
     }
     render();
     void ev;
@@ -2536,7 +2538,9 @@ export function mountArrangementPanel(opts) {
   const livingScore = createScoreWindow({
     doc, win, dockParent: root, onKey: scoreKey,
     build: ({ hostWindow }) => mountScoreColumns({
-      session, vocalMap, wordsFor, subscribeLyrics, hostWindow, storage: (() => { try { return win.localStorage; } catch { return null; } })(),
+      session, wordsFor, subscribeLyrics, hostWindow, peaksFor, setCue,
+      playheadBeat: () => session.playheadBeat(), isPlaying: () => session.isPlaying(),
+      storage: (() => { try { return win.localStorage; } catch { return null; } })(),
       labelFor: (id, asset) => stemLabelOf(asset),
       subscribeSession: (fn) => { scoreListeners.add(fn); return () => scoreListeners.delete(fn); },
     }),

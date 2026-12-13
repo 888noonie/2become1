@@ -1,7 +1,8 @@
 # The Living Score (OPERATION THE LIVING SCORE)
 
-Foundations merged 2026-12-13. The canvas (waveforms, ghosts, playhead) and the
-Producer's use of the score are the next milestone.
+Foundations merged 2026-12-13. The canvas (silhouettes, ghosts, playhead) is
+described under "The canvas" below; the Producer's use of the score is the next
+milestone.
 
 ## What exists
 
@@ -36,6 +37,34 @@ Producer's use of the score are the next milestone.
   localStorage, never ProjectState. The score shows at most 512 bars and says
   so.
 
+## The canvas (ticket 2D)
+
+- One column per lane that has clips (all 8 lanes, both banks), in lane order,
+  with bank letter, role glyph, written role and role colour. Inside a bar row
+  time runs left to right in quarter-beat cells. Everything drawn comes from
+  `buildScore` (`score-model.js` calls it; `score-draw.js` only paints bytes).
+  Nothing in the canvas computes timing, levels or peaks, and nothing calls
+  `session.apply`.
+- Mapping (also in the score's Legend): height = peak level digit (a hairline is
+  a clip that is inaudible), opacity = density digit, nothing = no clip, hatch =
+  a clip whose peaks have not loaded ("not loaded", never silence), dimmed =
+  muted or not heard because another lane is soloed. A not-heard lane is read
+  with one extra `buildScore` over an unmuted shallow copy of the project so
+  what is written there can still be shown; the real state is never touched.
+- Words (the matrix's words, over the silhouette), drum onset ticks (labelled
+  estimate), a Words | Waves | Combined control (default Combined), ghost
+  toggles (a lane drawn faintly, in its own colour, behind the other columns;
+  default none; Arrangement only) and an Arrangement | Source switch (Source is
+  each stem's own file from its start; no words, ghosts or cue there).
+- The playhead runs on the HOST window's animation frame only while playing.
+  It highlights the bar row and draws a line at the position within it, and
+  follows only if the musician has not scrolled for 3 s. A bar number moves the
+  play cue through the ruler's own `setCue`; it is not an edit.
+- Rebuilds are debounced to one per host animation frame (session and lyric
+  changes), never on scroll, pointer move, or during a column-edge drag. Only
+  rows in or near the viewport are canvases, sized with the host window's
+  devicePixelRatio.
+
 ## Evidence
 
 - Integration branch `integration/living-score-foundations`: frontend suite
@@ -60,6 +89,10 @@ score matrix is large because it carries its contract as comments; it is not
 loaded by any page yet.
 
 ## Known limits
+
+- Canvas, 2026-12-13: Words view rows grow to fit the words; Combined and Waves
+  rows are a fixed 72 px, so a bar with many words in a narrow column clips the
+  overflow (the cell's label still lists every word). Chromium only.
 
 - Space in the popup starts playback in the main window (proven with muted
   audio); whether it sounds right is the owner's listening check.

@@ -64,16 +64,37 @@ try {
   assert.ok(popup !== page);
   assert.equal(await page.locator('.score').count(), 0, 'the node left the Studio page');
   assert.equal(await popup.locator('.score').count(), 1);
-  await popup.waitForFunction(() => document.querySelectorAll('.score__head').length === 2);
+  await popup.waitForFunction(() => document.querySelectorAll('.score__head').length === 8);
   const heads = await popup.locator('.score__head').allInnerTexts();
-  assert.equal(heads.length, 2, 'one column per vocal source');
-  for (const h of heads) assert.match(h, /Vocals/);
-  await popup.waitForSelector('.score__cell:not(.is-empty)'); // words arrive from the real GET, then the score re-renders
+  assert.equal(heads.length, 8, 'one column per lane, both banks');
+  assert.deepEqual(await popup.locator('.score__head').evaluateAll((els) => els.map((e) => e.dataset.role)), ['vocals', 'drums', 'bass', 'other', 'vocals', 'drums', 'bass', 'other']);
+  assert.deepEqual(await popup.locator('.score__head').evaluateAll((els) => els.map((e) => e.dataset.bank)), ['A', 'A', 'A', 'A', 'B', 'B', 'B', 'B']);
+  for (const [i, role] of ['Vocals', 'Drums', 'Bass', 'Other'].entries()) assert.match(heads[i], new RegExp(role));
+  await popup.waitForSelector('.score__word'); // words arrive from the real GET, then the score re-renders
   const bars = await popup.locator('.score__bar-no').count();
   assert.ok(bars >= 8, 'bars on the shared axis: ' + bars);
-  assert.ok((await popup.locator('.score__cell:not(.is-empty)').count()) > 0, 'words are placed');
+  assert.ok((await popup.locator('.score__word').count()) > 0, 'words are placed');
   assert.ok((await popup.locator('.score__word.is-unsure').count()) > 0, 'unsure words are styled');
   assert.ok((await popup.locator('.score__cell.is-empty').count()) > 0, 'empty bars stay');
+
+  // ---- the canvas: a drawn silhouette in every column (pixel check), sized with the POPUP's ratio ----
+  const inked = (page_, col) => page_.evaluate((c) => {
+    let best = 0;
+    for (const cv of document.querySelectorAll(`canvas[data-column="${c}"]`)) {
+      const d = cv.getContext('2d').getImageData(0, 0, cv.width, cv.height).data;
+      let n = 0;
+      for (let i = 3; i < d.length; i += 4) if (d[i] > 16) n += 1;
+      best = Math.max(best, n);
+    }
+    return best;
+  }, col);
+  const ids = ['L0', 'L1', 'L2', 'L3', 'L4', 'L5', 'L6', 'L7'];
+  await popup.waitForFunction(() => document.querySelectorAll('canvas.score__canvas').length >= 8);
+  for (const id of ids) assert.ok((await inked(popup, id)) > 200, `column ${id} has a drawn silhouette`);
+  const dprs = await popup.evaluate(() => [window.devicePixelRatio, document.querySelector('canvas.score__canvas').height / 71]);
+  assert.equal(dprs[1], dprs[0], 'canvas pixels follow the host window ratio');
+  assert.ok((await popup.locator('canvas.score__canvas').count()) < 8 * 60, 'only the viewport rows are canvases');
+  await popup.screenshot({ path: out + '/popup-combined.png' });
   await popup.screenshot({ path: out + '/popup.png' });
   // every column: same number of rows, same top for the same bar
   const tops = await popup.evaluate(() => {
@@ -81,8 +102,8 @@ try {
     for (const c of document.querySelectorAll('.score__cell')) (byCol[c.dataset.column] ??= []).push(Math.round(c.getBoundingClientRect().top));
     return Object.values(byCol);
   });
-  assert.equal(tops.length, 2);
-  assert.deepEqual(tops[0], tops[1], 'both columns share one bar grid');
+  assert.equal(tops.length, 8);
+  for (const t of tops) assert.deepEqual(t, tops[0], 'every column shares one bar grid');
   const status = await page.locator('.daw__score-launch [role=status]').innerText();
   assert.equal(status, 'The Living Score is open in its own window.');
   // Opening again focuses; no third page.
@@ -90,6 +111,64 @@ try {
   assert.equal(context.pages().length, 2);
   await page.screenshot({ path: out + '/main-while-popped.png' });
   await popup.screenshot({ path: out + '/popup.png' });
+
+  // ---- ghost: drums drawn behind the vocal column (pixel check) ----
+  const drumsRgb = await popup.evaluate(() => {
+    const probe = document.createElement('span');
+    probe.style.color = getComputedStyle(document.documentElement).getPropertyValue('--color-role-drums').trim();
+    document.body.append(probe);
+    const m = /(\d+), (\d+), (\d+)/.exec(getComputedStyle(probe).color);
+    probe.remove();
+    return m.slice(1).map(Number);
+  });
+  const drumPixels = (page_, col) => page_.evaluate(([c, rgb]) => {
+    let n = 0;
+    for (const cv of document.querySelectorAll(`canvas[data-column="${c}"]`)) {
+      const d = cv.getContext('2d').getImageData(0, 0, cv.width, cv.height).data;
+      for (let i = 0; i < d.length; i += 4) {
+        if (d[i + 3] > 8 && Math.abs(d[i] - rgb[0]) < 12 && Math.abs(d[i + 1] - rgb[1]) < 12 && Math.abs(d[i + 2] - rgb[2]) < 12) n += 1;
+      }
+    }
+    return n;
+  }, [col, drumsRgb]);
+  assert.ok((await popup.locator('.score__ghost[aria-pressed="true"]').count()) === 0, 'ghosts default to none');
+  assert.equal(await drumPixels(popup, 'L0'), 0, 'no drums colour on the vocal column yet');
+  const ownBefore = await inked(popup, 'L0');
+  await popup.locator('.score__ghost[data-column="L1"]').click();
+  assert.equal(await popup.locator('.score__ghost[data-column="L1"]').getAttribute('aria-pressed'), 'true');
+  await popup.waitForFunction(() => document.querySelector('.score__ghost[data-column="L1"]').getAttribute('aria-pressed') === 'true');
+  assert.ok((await drumPixels(popup, 'L0')) > 100, 'the drums ghost shows on the vocal column');
+  assert.ok((await inked(popup, 'L0')) > ownBefore, 'in addition to the vocal silhouette');
+  // keyboard: a ghost toggles with Space/Enter on the focused button
+  await popup.locator('.score__ghost[data-column="L2"]').focus();
+  await popup.keyboard.press('Enter');
+  assert.equal(await popup.locator('.score__ghost[data-column="L2"]').getAttribute('aria-pressed'), 'true');
+  await popup.locator('.score__ghost[data-column="L2"]').click();
+  assert.equal(await popup.locator('.score__ghost[data-column="L2"]').getAttribute('aria-pressed'), 'false');
+
+  // ---- Words | Waves | Combined ----
+  await popup.getByRole('button', { name: 'Waves', exact: true }).click();
+  assert.equal(await popup.locator('.score__word').count(), 0, 'Waves hides words');
+  assert.ok((await popup.locator('canvas.score__canvas').count()) > 0);
+  await popup.waitForFunction(() => document.querySelectorAll('canvas.score__canvas').length >= 8);
+  assert.ok((await drumPixels(popup, 'L0')) > 100, 'the ghost survives a view switch');
+  await popup.screenshot({ path: out + '/popup-waves-ghost.png' });
+  await popup.getByRole('button', { name: 'Words', exact: true }).click();
+  assert.equal(await popup.locator('canvas.score__canvas').count(), 0, 'Words hides silhouettes');
+  assert.ok((await popup.locator('.score__word').count()) > 0);
+  await popup.getByRole('button', { name: 'Combined', exact: true }).click();
+  await popup.waitForFunction(() => document.querySelectorAll('canvas.score__canvas').length >= 8 && document.querySelectorAll('.score__word').length > 0);
+  await popup.locator('.score__ghost[data-column="L1"]').click();
+  assert.equal(await drumPixels(popup, 'L0'), 0, 'ghost off again');
+
+  // ---- Source | Arrangement ----
+  await popup.getByRole('button', { name: 'Source', exact: true }).click();
+  assert.match(await popup.locator('.score__basis').innerText(), /own file from its start/);
+  assert.match(await popup.locator('.score__basis').innerText(), /estimated from peaks and project state/);
+  await popup.waitForFunction(() => document.querySelector('canvas.score__canvas'));
+  assert.ok((await inked(popup, 'L1')) > 100, 'the drums file is drawn from its own start');
+  await popup.getByRole('button', { name: 'Arrangement', exact: true }).click();
+  assert.match(await popup.locator('.score__basis').innerText(), /arrangement timeline/);
 
   // Resize from either edge, bar rows unchanged.
   const width = id => popup.evaluate((c) => document.querySelector(`.score__head[data-column="${c}"]`).getBoundingClientRect().width, id);
@@ -114,7 +193,7 @@ try {
     for (const c of document.querySelectorAll('.score__cell')) (byCol[c.dataset.column] ??= []).push(Math.round(c.getBoundingClientRect().top));
     return Object.values(byCol);
   });
-  assert.deepEqual(tops2[0], tops2[1]);
+  for (const t of tops2) assert.deepEqual(t, tops2[0]);
 
   // Ctrl+Z in the popup undoes an edit made in the main window.
   assert.equal(await mutedA(), false);
@@ -136,17 +215,42 @@ try {
   // Space in the popup starts and stops playback in the MAIN window (one transport); the popup makes no audio.
   const playing = () => page.evaluate(() => window.__arrangement.session.isPlaying());
   assert.equal(await playing(), false);
+  const stateBeforePlay = await stateJson();
+  // A bar number sets the play cue only: no edit.
+  const cueRevision = () => page.evaluate(() => window.__arrangement.session.edit.revision);
+  const rev0 = await cueRevision();
+  await popup.locator('.score__bar-no[data-bar="3"]').click();
+  assert.equal(await page.evaluate(() => window.__arrangement.session.cueBeat), 8, 'bar 3 cues beat 8');
+  assert.equal(await cueRevision(), rev0, 'not an edit');
+  await popup.waitForFunction(() => document.querySelector('.score__grid').dataset.playRow === '3');
+  await popup.locator('.score__bar-no[data-bar="1"]').click();
+  await popup.waitForFunction(() => document.querySelector('.score__grid').dataset.playRow === '1');
+  assert.equal(await popup.locator('.score__bar-no.is-playing-row').count(), 1);
   await popup.locator('.score__body').click({ position: { x: 5, y: 5 } });
   await popup.keyboard.press('Space');
   await page.waitForFunction(() => window.__arrangement.session.isPlaying() === true);
+  await popup.waitForFunction(() => Number(document.querySelector('.score__grid').dataset.playRow) >= 2, null, { timeout: 15000 });
+  const rowA = await popup.evaluate(() => Number(document.querySelector('.score__grid').dataset.playRow));
+  const lineA = await popup.evaluate(() => parseFloat(document.querySelector('.score__playline').style.left));
+  await popup.waitForTimeout(700);
+  const lineB = await popup.evaluate(() => [Number(document.querySelector('.score__grid').dataset.playRow), parseFloat(document.querySelector('.score__playline').style.left)]);
+  assert.ok(lineB[0] > rowA || lineB[1] !== lineA, 'the playhead moves while playing');
+  assert.equal(await popup.locator('.score__bar-no.is-playing-row').count(), 1, 'one row highlighted');
+  await popup.screenshot({ path: out + '/popup-playing.png' });
   await popup.keyboard.press('Space');
   await page.waitForFunction(() => window.__arrangement.session.isPlaying() === false);
+  const stoppedRow = await popup.evaluate(() => document.querySelector('.score__grid').dataset.playRow);
+  await popup.waitForTimeout(400);
+  assert.equal(await popup.evaluate(() => document.querySelector('.score__grid').dataset.playRow), stoppedRow, 'the playhead holds when stopped');
+  assert.ok(!/living|width|playRow/i.test(await stateJson()), 'view state never enters ProjectState');
+  void stateBeforePlay;
 
   // Dock brings the same content back into the Studio page.
   await popup.getByRole('button', { name: 'Dock', exact: true }).click();
   await page.waitForSelector('.score-dock .score__grid');
-  assert.equal(await page.locator('.score__head').count(), 2);
-  await page.waitForFunction(() => window.__arrangement && true);
+  assert.equal(await page.locator('.score__head').count(), 8);
+  await page.waitForFunction(() => document.querySelectorAll('.score-dock canvas.score__canvas').length >= 8);
+  assert.ok((await inked(page, 'L1')) > 200, 'drawn again after Dock');
   await popup.waitForEvent('close').catch(() => {});
   assert.equal(popup.isClosed(), true, 'the empty popup is closed');
   assert.equal(await page.locator('.daw__score-launch [role=status]').innerText(), 'The Living Score is docked here.');
@@ -156,6 +260,8 @@ try {
   const [again] = await Promise.all([context.waitForEvent('page'), page.getByRole('button', { name: 'Pop out', exact: true }).click()]);
   await again.waitForSelector('.score__grid');
   assert.equal(await page.locator('.score-dock').count(), 0);
+  await again.waitForFunction(() => document.querySelectorAll('canvas.score__canvas').length >= 8);
+  assert.ok((await inked(again, 'L3')) > 200, 'drawn again after Pop out');
   await again.close();
   await page.waitForFunction(() => document.querySelector('.daw__score-launch [role=status]').textContent.startsWith('Opens in its own window'));
   assert.equal(await page.locator('.score').count(), 0, 'closing the popup closed the score');
@@ -165,7 +271,7 @@ try {
   await page.evaluate(() => { location.hash = '#/library'; });
   await page.waitForTimeout(300);
   assert.equal(popup3.isClosed(), false);
-  assert.equal(await popup3.locator('.score__head').count(), 2);
+  assert.equal(await popup3.locator('.score__head').count(), 8);
   await page.evaluate(() => { location.hash = '#/studio/arrangement'; });
   // Page unload closes the popup.
   await page.reload();
@@ -184,5 +290,73 @@ try {
   await blocked.page.locator('.score-dock').scrollIntoViewIfNeeded();
   await blocked.page.screenshot({ path: out + '/blocked-docked.png' });
   assert.deepEqual(blocked.errors, []);
+
+  // ---- performance: a 90-bar, 8-lane score built and scrolled in the real browser ----
+  const perfPage = await context.newPage();
+  await perfPage.goto(base + '/#/library');
+  const perf = await perfPage.evaluate(async () => {
+    const { mountScoreColumns } = await import('/assets/js/living-score/score-columns.js');
+    const { createProject, makeAsset, makeClip } = await import('/assets/js/arrangement/project-state.js');
+    const state = createProject({ masterBpm: 120 });
+    const roles = ['vocals', 'drums', 'bass', 'other'];
+    const n = 2000;
+    const mk = (amp, k) => ({ bucketFrames: 4800, sampleRate: 48000,
+      min: Float32Array.from({ length: n }, (_, i) => -amp * (0.2 + 0.8 * Math.abs(Math.sin(i * 0.07 * (k + 1))))),
+      max: Float32Array.from({ length: n }, (_, i) => amp * (0.2 + 0.8 * Math.abs(Math.sin(i * 0.07 * (k + 1))))) });
+    const store = new Map();
+    for (let i = 0; i < 8; i += 1) {
+      const role = roles[i % 4];
+      const ref = `/perf/S${i}/audio?name=${role}`;
+      store.set(ref, mk(0.8, i));
+      state.assets[`a${i}`] = { ...makeAsset({ id: `a${i}`, name: role, durationSec: 190, bufferReference: ref, nativeBpm: null }), source: { stemSetId: `S${i}`, role, trackId: 't', title: `Perf ${i}` } };
+      state.clips.push(makeClip({ id: `c${i}`, trackIndex: i, assetId: `a${i}`, timelineStartBeat: 0, durationBeats: 360, sourceOffsetSec: 0, stretchMode: 'manual', customStretchRatio: 1 }));
+    }
+    const host = document.createElement('div');
+    host.style.cssText = 'position:fixed;inset:0;display:flex;flex-direction:column;background:#111;z-index:99999';
+    document.body.append(host);
+    const t0 = performance.now();
+    const cols = mountScoreColumns({
+      session: { state, playheadBeat: () => 0, isPlaying: () => false }, wordsFor: () => [], subscribeLyrics: () => () => {}, subscribeSession: () => () => {},
+      peaksFor: (ref) => store.get(ref) ?? null, hostWindow: () => window, setCue: () => {},
+    });
+    host.append(cols.root);
+    cols.root.style.cssText = 'flex:1;min-height:0;display:flex;flex-direction:column';
+    const mountMs = performance.now() - t0;
+    const frame = () => new Promise((r) => requestAnimationFrame(() => r(performance.now())));
+    await frame();
+    const first = cols.stats();
+    let last = await frame();
+    const gaps = [];
+    const draws = [];
+    const body = cols.body;
+    const max = body.scrollHeight - body.clientHeight;
+    for (let k = 0; k <= 60; k += 1) {
+      body.scrollTop = (max * k) / 60;
+      const t = performance.now();
+      const now = await frame();
+      draws.push(cols.stats().lastDrawMs);
+      gaps.push(now - last);
+      last = now;
+      void t;
+    }
+    gaps.sort((a, b) => a - b);
+    const result = {
+      bars: cols.model().bars, lanes: cols.model().cols.length,
+      mountMs: Math.round(mountMs * 10) / 10, buildScoreAndModelMs: Math.round(first.lastBuildMs * 10) / 10,
+      firstDrawMs: Math.round(first.lastDrawMs * 10) / 10, canvasesAtOnce: cols.stats().canvases,
+      scrollFrameMedianMs: Math.round(gaps[Math.floor(gaps.length / 2)] * 10) / 10, scrollFrameP95Ms: Math.round(gaps[Math.floor(gaps.length * 0.95)] * 10) / 10,
+      worstDrawMs: Math.round(Math.max(...draws) * 10) / 10, drawMsMedian: Math.round(draws.sort((a, b) => a - b)[30] * 10) / 10,
+    };
+    cols.dispose();
+    host.remove();
+    return result;
+  });
+  console.log('PERF ' + JSON.stringify(perf));
+  assert.equal(perf.bars, 90);
+  assert.equal(perf.lanes, 8);
+  assert.ok(perf.buildScoreAndModelMs < 300, 'buildScore for 90 bars x 8 lanes at quarter resolution: ' + perf.buildScoreAndModelMs);
+  assert.ok(perf.worstDrawMs < 60, 'one scroll step draws in well under a frame budget of several: ' + perf.worstDrawMs);
+  assert.ok(perf.canvasesAtOnce < 8 * 40);
+  await perfPage.close();
   console.log('Living Score window passed');
 } finally { await browser.close(); }

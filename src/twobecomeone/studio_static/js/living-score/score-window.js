@@ -59,7 +59,8 @@ export function createScoreWindow({ doc, win = doc.defaultView, dockParent = doc
   const subs = new Set();
 
   const info = () => ({ mode, blocked, text: SAY[mode === 'docked' && blocked ? 'blocked' : mode] });
-  const tell = () => { paintChrome(); const now = info(); for (const fn of [...subs]) fn(now); };
+  // Every transition may change the host window (new devicePixelRatio, new animation frames).
+  const tell = () => { paintChrome(); try { content?.hostChanged?.(); } catch (err) { console.error(err); } const now = info(); for (const fn of [...subs]) fn(now); };
   const hostWindow = () => (mode === 'popped' && popup && !popup.closed ? popup : win);
 
   // ---- shell: toolbar + content, built once per open --------------------
@@ -162,6 +163,8 @@ export function createScoreWindow({ doc, win = doc.defaultView, dockParent = doc
     info,
     mode: () => mode,
     node: () => shell,
+    /** The mounted score content (stats, view state) while the score is open. */
+    content: () => content,
     popup: () => popup,
     hostWindow,
     subscribe(fn) { subs.add(fn); return () => subs.delete(fn); },
