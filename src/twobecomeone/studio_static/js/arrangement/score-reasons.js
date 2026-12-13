@@ -9,10 +9,16 @@
 //   explainOpening(matrix, window)   why an opening is an opening, as FACTS and a
 //                                    sentence built from those facts only (never
 //                                    from model text). Call & Response builds on it.
+//                                    Two readings, never mixed:
+//                                      bar matrix  + {fromBar, toBar}   whole bars
+//                                      beat matrix + {fromBeat, toBeat} beat cells
 //
 // Everything here is an estimate from peaks and project state, as the matrix
 // says. A missing reading (NO_PEAKS) or a lane that is not heard (MUTED) is never
-// called space.
+// called space. At bar resolution a "." cell is unmeasured (the bar reading
+// cannot tell "no clip" from "no peaks"). At beat resolution a "." cell means
+// unmeasured only while a clip covers that beat; a beat with no clip over it is
+// simply not sounding, and is never called unmeasured.
 import { buildScore, toProducerScore, NO_CELL, SCORE_VERSION } from './score-matrix.js';
 
 const EPS = 1e-6;
@@ -159,20 +165,144 @@ function describeOther(o, label) {
   return `${label} ${o.meanDensity >= 6 ? 'busy' : 'sparse'} (level ${lv}, density ${dn})`;
 }
 
+const num = (v) => typeof v === 'number' && Number.isFinite(v);
+const r6 = (v) => Math.round(v * 1e6) / 1e6;
+/** A vocal lane is a lane that carries the vocals role or transcript phrases. */
+const isVocalLane = (lane) => lane.role === 'vocals' || (lane.phrases?.length ?? 0) > 0;
+
+// The Studio's own words for a position ("bar 5", "bar 5, beat 2½"), copied
+// here from arrangement-panel.js because this module must stay pure: importing
+// the panel would pull the DOM into every Node test and Producer call.
+const BEAT_FRACTIONS = Object.freeze([
+  [1 / 8, '⅛'], [1 / 4, '¼'], [1 / 3, '⅓'], [3 / 8, '⅜'], [1 / 2, '½'],
+  [5 / 8, '⅝'], [2 / 3, '⅔'], [3 / 4, '¾'], [7 / 8, '⅞'],
+]);
+
+function musicalPosition(beat, beatsPerBar) {
+  const ticks = Math.round(Math.max(0, beat) * 960);
+  const perBar = Math.round(beatsPerBar * 960);
+  const bar = Math.floor(ticks / perBar) + 1;
+  const inBar = ticks - (bar - 1) * perBar;
+  const b = Math.floor(inBar / 960) + 1;
+  const rest = (inBar % 960) / 960;
+  if (rest === 0) return b === 1 ? `bar ${bar}` : `bar ${bar}, beat ${b}`;
+  const glyph = BEAT_FRACTIONS.find(([v]) => Math.abs(v - rest) <= 0.5 / 960)?.[1];
+  if (glyph) return `bar ${bar}, beat ${b}${glyph}`;
+  return `bar ${bar}, beat ${String(Number((b + rest).toFixed(3)))}`;
+}
+
+const capitalise = (text) => text.charAt(0).toUpperCase() + text.slice(1);
+const barOf = (beat, beatsPerBar) => Math.floor(beat / beatsPerBar + 1e-9);
+const beatInBar = (beat, beatsPerBar) => beat - barOf(beat, beatsPerBar) * beatsPerBar + 1;
+
+/**
+ * Beat cells as a musician's positions: consecutive cells are one run, so
+ * [8, 9, 10, 11] in 4/4 reads "bar 3, beats 1–4". A run that crosses a bar line
+ * is spelled as a start and end position. Cells are integer beat indices.
+ */
+function beatCellsText(cells, beatsPerBar) {
+  if (!cells.length) return '';
+  const runs = [];
+  for (const cell of cells) {
+    const last = runs[runs.length - 1];
+    if (last && cell === last.to + 1) last.to = cell;
+    else runs.push({ from: cell, to: cell });
+  }
+  const label = (run) => {
+    if (barOf(run.from, beatsPerBar) === barOf(run.to, beatsPerBar)) {
+      const bar = barOf(run.from, beatsPerBar) + 1;
+      const a = beatInBar(run.from, beatsPerBar);
+      if (run.to === run.from) return `bar ${bar}, beat ${a}`;
+      return `bar ${bar}, beats ${a}–${beatInBar(run.to, beatsPerBar)}`;
+    }
+    return `${musicalPosition(run.from, beatsPerBar)} to ${musicalPosition(run.to + 1, beatsPerBar)}`;
+  };
+  const list = runs.map(label);
+  return list.length === 1 ? list[0] : `${list.slice(0, -1).join(', ')} and ${list[list.length - 1]}`;
+}
+
+/** Does a clip on this lane cover the beat cell `cell` (the beat [cell, cell+1))? */
+function coversBeatCell(lane, cell) {
+  const spans = (lane.clips ?? []).filter((c) => num(c?.startBeat) && num(c?.endBeat));
+  if (!spans.length) return (lane.clips?.length ?? 0) > 0;
+  return spans.some((c) => c.startBeat < cell + 1 - EPS && c.endBeat > cell + EPS);
+}
+
+/**
+ * Beat-window stats. A cell with no clip over it is UNCOVERED: nothing is
+ * placed, so nothing sounds there, and it is never "unmeasured". A covered cell
+ * that is NO_CELL (no decoded peaks, or a muted lane) is UNMEASURED and never
+ * space.
+ */
+function beatWindowStats(lane, from, to) {
+  const level = lane.cells.level;
+  const density = lane.cells.density;
+  let measured = 0;
+  let uncovered = 0;
+  let sumL = 0;
+  let sumD = 0;
+  let peakBeat = null;
+  let peakLevel = -1;
+  const unmeasured = [];
+  const active = [];
+  for (let cell = from; cell < to; cell += 1) {
+    if (cell < 0 || cell >= level.length || !coversBeatCell(lane, cell)) {
+      uncovered += 1;
+      continue;
+    }
+    if (level[cell] === NO_CELL || density[cell] === NO_CELL) {
+      unmeasured.push(cell);
+      continue;
+    }
+    measured += 1;
+    sumL += level[cell];
+    sumD += density[cell];
+    if (level[cell] > peakLevel) { peakLevel = level[cell]; peakBeat = cell; }
+    if (level[cell] !== 0 || density[cell] !== 0) active.push(cell);
+  }
+  const denom = measured + uncovered;
+  return {
+    sumLevel: sumL,
+    sumDensity: sumD,
+    peakBeat,
+    unmeasured,
+    active,
+    measuredBeats: measured,
+    uncoveredBeats: uncovered,
+    meanLevel: measured ? roundTo(sumL / denom) : (unmeasured.length ? null : 0),
+    meanDensity: measured ? roundTo(sumD / denom) : (unmeasured.length ? null : 0),
+  };
+}
+
 /**
  * Why a window on one lane is an opening, from real phrase boundaries,
  * instrument activity and space.
  *
- * @param {object} matrix a buildScore matrix at bar resolution
- * @param {{lane: number, fromBar: number, toBar: number}} win 0-based bars, toBar exclusive
- *   (clamped to the song's length)
+ * Two readings, chosen by `matrix.resolution` and never mixed:
+ *   * a BAR matrix with `{fromBar, toBar}`: whole bars, 0-based, toBar
+ *     exclusive (clamped to the song's length). Facts carry `fromBar`, `toBar`
+ *     and `freeBars`. A "." cell is unmeasured (the current bar rule).
+ *   * a BEAT matrix with `{fromBeat, toBeat}`: the opening's exact beats.
+ *     Facts carry `fromBeat`, `toBeat` and `freeBeats`, and the sentence names
+ *     positions as the Studio does ("Bar 9, beat 3 to bar 10, beat 2"). A "."
+ *     cell is unmeasured only while a clip covers that beat; a beat with no
+ *     clip over it is simply uncovered and never called unmeasured.
+ *
+ * @param {object} matrix a buildScore matrix at bar or beat resolution
+ * @param {{lane: number, fromBar?: number, toBar?: number, fromBeat?: number, toBeat?: number}} win
  * @returns {{facts: object, sentence: string}}
  */
-export function explainOpening(matrix, { lane, fromBar, toBar } = {}) {
+export function explainOpening(matrix, win = {}) {
   if (!matrix || matrix.version !== SCORE_VERSION) throw new RangeError('explainOpening needs a score-matrix/v1 matrix');
-  if (matrix.resolution !== 'bar') throw new RangeError('explainOpening needs a bar-resolution matrix');
-  const target = matrix.lanes.find((l) => l.index === lane);
-  if (!target) throw new RangeError(`lane ${lane} is not in the matrix`);
+  const target = matrix.lanes.find((l) => l.index === win.lane);
+  if (!target) throw new RangeError(`lane ${win.lane} is not in the matrix`);
+  if (matrix.resolution === 'bar') return barOpening(matrix, target, win);
+  if (matrix.resolution === 'beat') return beatOpening(matrix, target, win);
+  throw new RangeError(`explainOpening needs a bar- or beat-resolution matrix, not ${matrix.resolution}`);
+}
+
+/** The bar-resolution reading (unchanged behaviour). */
+function barOpening(matrix, target, { fromBar, toBar } = {}) {
   if (!Number.isInteger(fromBar) || !Number.isInteger(toBar) || fromBar < 0 || toBar <= fromBar) {
     throw new RangeError('fromBar and toBar must be whole bars with fromBar < toBar');
   }
@@ -295,6 +425,166 @@ export function explainOpening(matrix, { lane, fromBar, toBar } = {}) {
     parts.push(`Not measured free: no waveform is loaded for ${listBars(mine.unmeasured)} on ${name}.`);
   } else if (activeBars.length) {
     parts.push(`Not measured free: ${listBars(activeBars)} on ${name} ${activeBars.length === 1 ? 'has' : 'have'} activity.`);
+  } else {
+    parts.push(`${name} measures free here (level 0, density 0); ${boundary}.`);
+  }
+  const elsewhere = others.map((o) => describeOther(o, labels.get(o.lane)));
+  if (elsewhere.length) parts.push(`Elsewhere: ${elsewhere.join('; ')}.`);
+  if (drums !== null) parts.push(`Drum onsets estimated in the window: ${drums}.`);
+  return { facts, sentence: parts.join(' ') };
+}
+
+/**
+ * The beat-resolution reading: the opening's exact beats, cell by cell. The
+ * window may start or end inside a beat (a phrase ends where it ends); the
+ * reading covers every beat cell that STARTS inside the window, so a partially
+ * covered first cell is never claimed and a cell is never missed.
+ */
+function beatOpening(matrix, target, { fromBeat, toBeat } = {}) {
+  if (!num(fromBeat) || !num(toBeat) || fromBeat < 0 || !(toBeat > fromBeat)) {
+    throw new RangeError('beat-mode explainOpening needs fromBeat and toBeat with 0 <= fromBeat < toBeat');
+  }
+  const bpb = matrix.beatsPerBar;
+  const songBeats = target.cells.level.length;
+  const to = Math.min(toBeat, songBeats);
+  if (fromBeat >= to) throw new RangeError('the window lies outside the song');
+  const cellFrom = Math.ceil(fromBeat - EPS);
+  const cellTo = Math.min(Math.ceil(to - EPS), songBeats);
+  if (cellTo <= cellFrom) throw new RangeError('the window is shorter than one whole beat cell');
+
+  const labels = labelsOf(matrix.lanes);
+  const name = labels.get(target.index);
+
+  // Phrase boundaries. Facts keep the 0-based bar and beat, plus the Studio's
+  // own words for the position (`at`), so nothing here is re-derived later.
+  const phrases = target.phrases ?? [];
+  let before = null;
+  for (const p of phrases) if (p.endBeat <= fromBeat + EPS && (!before || p.endBeat > before.endBeat)) before = p;
+  let after = null;
+  for (const p of phrases) if (p.startBeat >= to - EPS && (!after || p.startBeat < after.startBeat)) after = p;
+  const shape = (p, beat) => ({
+    endBeat: p.endBeat,
+    startBeat: p.startBeat,
+    bar: barOf(beat, bpb),
+    beat: Math.floor(beatInBar(beat, bpb) - 1 + 1e-9),
+    at: musicalPosition(beat, bpb),
+    ...(typeof p.text === 'string' && p.text ? { text: p.text } : {}),
+  });
+  const phraseBefore = before ? shape(before, before.endBeat) : null;
+  const phraseAfter = after ? shape(after, after.startBeat) : null;
+
+  const mine = beatWindowStats(target, cellFrom, cellTo);
+  const mutedTarget = target.track?.audible === false && (target.clips?.length ?? 0) > 0;
+  const measuredFree = !mutedTarget && mine.unmeasured.length === 0 && mine.active.length === 0;
+
+  const notes = [];
+  if (mutedTarget) notes.push({ code: 'MUTED', lane: target.index });
+  else if (mine.unmeasured.length) notes.push({ code: 'NO_PEAKS', lane: target.index, beats: mine.unmeasured });
+
+  const noTranscriptNote = (idx) => (matrix.notes ?? []).some((n) => n.code === 'NO_TRANSCRIPT' && n.lane === idx);
+  const untranscribed = (l) => (l.role === 'vocals' || (l.phrases?.length ?? 0) > 0 || noTranscriptNote(l.index))
+    && ((l.phrases?.length ?? 0) === 0 || noTranscriptNote(l.index));
+  const transcript = { lane: target.index, available: !untranscribed(target) };
+  if (!transcript.available) notes.push({ code: 'NO_TRANSCRIPT', lane: target.index });
+
+  const others = [];
+  const onsetLanes = [];
+  let othersUnmeasured = false;
+  let mutedAny = false;
+  let vocalActive = false;
+  let instrumentActive = false;
+  for (const other of matrix.lanes) {
+    if (other.index === target.index || (other.clips?.length ?? 0) === 0) continue;
+    const st = beatWindowStats(other, cellFrom, cellTo);
+    const muted = other.track?.audible === false;
+    const free = !muted && st.unmeasured.length === 0 && st.active.length === 0;
+    others.push({
+      lane: other.index,
+      role: other.role ?? null,
+      vocal: isVocalLane(other),
+      meanLevel: st.meanLevel,
+      meanDensity: st.meanDensity,
+      peakBeat: st.peakBeat,
+      muted,
+      free,
+      unmeasured: st.unmeasured.length > 0,
+    });
+    if (muted) notes.push({ code: 'MUTED', lane: other.index });
+    else if (st.unmeasured.length) { notes.push({ code: 'NO_PEAKS', lane: other.index, beats: st.unmeasured }); othersUnmeasured = true; }
+    else if (!free) { if (isVocalLane(other)) vocalActive = true; else instrumentActive = true; }
+    if (muted) mutedAny = true;
+    if (untranscribed(other)) notes.push({ code: 'NO_TRANSCRIPT', lane: other.index });
+    if (Array.isArray(other.onsets)) onsetLanes.push(other);
+  }
+  let drums = null;
+  if (onsetLanes.length) {
+    drums = 0;
+    for (const l of onsetLanes) for (const o of l.onsets) if (o.beat >= fromBeat - EPS && o.beat < to - EPS) drums += 1;
+  }
+
+  const targetVocal = target.role === 'vocals';
+  // A muted lane is not heard, so no kind can be confirmed: at beat resolution a
+  // muted lane makes the space unknown rather than a full break.
+  let kind;
+  if (!measuredFree || othersUnmeasured || vocalActive || mutedAny) kind = 'unknown';
+  else if (!instrumentActive) kind = 'full-break';
+  else kind = targetVocal ? 'vocal-opening' : 'instrumental-opening';
+
+  // Every OTHER vocal lane, as one decision a caller can trust: a muted lane is
+  // not measured, and a sounded beat is not an opening.
+  const vocalOthers = others.filter((o) => o.vocal);
+  const vocalLanesUnmeasured = vocalOthers.some((o) => o.muted || o.unmeasured);
+  const vocalLanesFree = vocalOthers.every((o) => o.free);
+
+  const facts = {
+    kind,
+    lane: target.index,
+    fromBeat: r6(fromBeat),
+    toBeat: r6(to),
+    freeBeats: r6(to - fromBeat),
+    // Whole beat cells actually read inside the window. `fromBeat`/`toBeat` may
+    // sit inside a beat (a phrase ends where it ends); freeBeats is the window
+    // length, while these two count the cells the reading covers.
+    measuredBeats: mine.measuredBeats,
+    uncoveredBeats: mine.uncoveredBeats,
+    phraseBefore,
+    phraseAfter,
+    measuredFree,
+    vocalLanesFree,
+    vocalLanesUnmeasured,
+    others,
+    drums,
+    transcript,
+    notes,
+  };
+
+  // ---- the sentence: facts only, in the Studio's own positions.
+  const range = `${capitalise(musicalPosition(fromBeat, bpb))} to ${musicalPosition(to, bpb)}`;
+  const LEAD = {
+    'vocal-opening': 'room for another singer',
+    'instrumental-opening': 'room for a solo or an instrumental answer',
+    'full-break': 'the whole arrangement drops out',
+    unknown: "can't confirm this space",
+  };
+  const parts = [`${range}: ${LEAD[kind]}.`];
+  const limits = [];
+  if (!transcript.available) {
+    limits.push('there is no transcription for this lane, so phrase edges are not known');
+  } else {
+    limits.push(phraseBefore
+      ? `the phrase before ends at ${phraseBefore.at}`
+      : (fromBeat < bpb ? 'it is the start of the song' : 'the transcription shows no earlier phrase'));
+    limits.push(phraseAfter
+      ? `the next starts at ${phraseAfter.at}`
+      : (to >= songBeats ? 'it runs to the end of the song' : 'the transcription shows no later phrase'));
+  }
+  const boundary = limits.join(' and ');
+  if (mutedTarget) {
+    parts.push(`Not measured free: ${name} is muted, so its beats are not heard; that is not the same as empty.`);
+  } else if (mine.unmeasured.length) {
+    parts.push(`Not measured free: no waveform is loaded for ${beatCellsText(mine.unmeasured, bpb)} on ${name}.`);
+  } else if (mine.active.length) {
+    parts.push(`Not measured free: ${beatCellsText(mine.active, bpb)} on ${name} ${mine.active.length === 1 ? 'has' : 'have'} activity.`);
   } else {
     parts.push(`${name} measures free here (level 0, density 0); ${boundary}.`);
   }
