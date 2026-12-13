@@ -368,11 +368,22 @@ Evidence, model choice, limits and the demo: `docs/listening-room.md`.
   downloads). Labels are estimates with evidence and confidence. Cached by
   content hash; the musician's section names are stored per recording and
   replace the estimates.
-- Heard words are never sent to an external (`*cloud`) model, and by default
-  not to the local one either (they confuse a 3B model):
-  `TWOBECOMEONE_PRODUCER_HEARD_WORDS=1` opts a local model in. A quoted lyric
-  comes back as the intent's `lyric` and the Studio searches its own
-  transcript; an uncertain match (score < 0.8) is asked about, not placed.
+- Lyric text (heard words, Lens words, score phrase text) reaches a model ONLY
+  through the owner's saved setting (`producer_privacy`, decided 2026-12-13;
+  this replaces the old "never to a cloud model" rule). The setting is
+  `GET/PUT /api/producer/privacy`, stored in the data dir and never read from
+  a request body:
+  - `off` is the default: timing only.
+  - `local`: lyrics go only to a model whose name does not end in `cloud`.
+  - `local-cloud`: lyrics go to the chosen model, local or cloud.
+  - `words_allowed(setting, cfg)` is the one decision, checked against the
+    model actually resolved. The deny list still applies.
+  - With no saved file, `TWOBECOMEONE_PRODUCER_HEARD_WORDS=1` means `local`.
+  - Responses report `privacy: {lyrics, wordsSent, reason}`. The disclosure
+    under a reply is built only from that and `scoreUsed.wordsReason`.
+  - A quoted lyric comes back as the intent's `lyric`, and the Studio searches
+    its own transcript. An uncertain match (score < 0.8) is asked about, not
+    placed.
 - No audio is ever sent to a model. Talking to the Producer never opens an
   AudioContext.
 
@@ -464,7 +475,7 @@ Contract, review record and known limits: `docs/selector-phase-1-5-contract.md`.
 - The chat keeps the history: the last 8 messages, at most 6000 characters, each at most 600. Its model drop-down comes from the daemon (`GET /api/producer/models`, built from `/api/tags` and `/api/show`). A thinking selector appears only for a model that takes thinking: low, medium and high for gpt-oss, otherwise On.
 - The deny list applies to the model actually used, default included. `mistral-large-3:675b-cloud` is never allowed, and the mistral-large family is off unless the owner sets `TWOBECOMEONE_PRODUCER_ALLOW_MISTRAL=1`.
 - `js/arrangement/actions.json` is the one list of Producer controls. Tiers: free (one undo step), idea (propose, then Hear it / Keep), confirm (a two-button card), owner (the musician's own button, never pressed by the Producer). Every control runs the same `DawSession.apply` path as the musician's button.
-- The tool-using agent turn never sees heard words, and Producer replies are never sent to a cloud model.
+- The tool-using agent turn gets lyric text only under `local-cloud`: a tool can copy a lyric into a lane name that a later cloud turn reads, so `local` keeps it timing only. Producer replies are never sent to a cloud model.
 
 ### The Producer measures its take (OPERATION FIRST HEARING)
 

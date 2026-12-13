@@ -78,8 +78,8 @@ milestone.
   - `sanitize` rebuilds the score from an allow-list. Header fields are closed
     sets, and cell strings are digits and `.` only.
   - Phrase text survives only when `allow_words` is the resolved model's
-    `heardWords`, so a cloud model gets timing only. The tool route never gets
-    words.
+    `heardWords`. Since 2E-2 that follows the owner's saved lyrics setting
+    (see "Lyrics privacy (ticket 2E-2)" below).
   - A malformed score is dropped and the turn goes on.
   - A lane with no stem role is kept as `unknown`.
 - **The model sees** `render()`: a SCORE block of at most 1500 characters,
@@ -107,6 +107,41 @@ milestone.
   - A payload built by the real `toProducerScore` survives `sanitize`, and
     words survive only when allowed.
   - Not yet seen: the disclosure line in a browser with a model answering.
+
+## Lyrics privacy (ticket 2E-2)
+
+- **The setting.** The owner chooses Timing only (`off`, the default), Local
+  models only (`local`) or Local and cloud (`local-cloud`) under "Lyrics to the
+  model" in the Producer chat.
+  - It is saved by `PUT /api/producer/privacy` as `producer_privacy.json` in
+    the data dir.
+  - A corrupt file reads as `off`.
+- **One decision.** `producer_privacy.words_allowed` runs against the model
+  actually resolved. Converse, the SESSION heard words, score phrase text,
+  `read_score` and `track_sections` all use it.
+- **The tool route.** It gets words only under `local-cloud`. This
+  restriction is temporary and conservative. A tool can copy a lyric into a
+  lane name, and a later cloud turn reads lane names. The follow-up ticket is
+  to stop lyric text reaching lane names, or to scrub them before a cloud
+  turn, so that `local` gives a local model the full tool route. Until then,
+  `local` keeps the tool route timing only.
+- **Disclosure.**
+  - Responses carry `privacy: {lyrics, wordsSent, reason}`, computed from the
+    finished messages, and `scoreUsed.wordsReason`.
+  - The line under a reply names the reason, and the model when lyrics were
+    sent.
+  - Until the saved setting has loaded, the control shows no choice and says
+    timing only.
+- **Never audio.** A test inspects the real outgoing model payload.
+- **Evidence.**
+  - Python: 174 passed and 7 skipped across the six producer files.
+  - Frontend: 987/987.
+  - `tests/browser/producer_privacy.js`: 71/71. It covers every setting with a
+    local and a cloud model, using a fake daemon that records what it received
+    (port 8814, throwaway data). Lyric text reached the daemon exactly when
+    `wordsSent` was true, and never audio, URLs or paths.
+  - Not yet run: a real model, end to end. That is for the owner's listening
+    session.
 
 ## Evidence
 
