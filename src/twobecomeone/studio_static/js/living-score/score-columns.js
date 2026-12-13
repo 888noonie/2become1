@@ -519,9 +519,16 @@ export function mountScoreColumns({
   }
   function scrollToHighlight() {
     if (!hl || prefs.basis !== 'arrangement' || !model.bars) return;
+    const rowOf = (beat) => Math.min(model.bars - 1, Math.max(0, Math.floor(beat / model.bpb + 1e-9)));
+    const openingRow = rowOf(hl.fromBeat);
     const start = finite(hl.callFromBeat) ? Math.min(hl.callFromBeat, hl.fromBeat) : hl.fromBeat;
-    const row = Math.min(model.bars - 1, Math.max(0, Math.floor(start / model.bpb + 1e-9)));
-    body.scrollTop = Math.max(0, rowTop(row) - headHeight() - ROW_H);
+    // Show the call phrase too, one row of context above it, but only while the
+    // opening (the thing that is lit) still fits: a small window keeps the opening.
+    const visible = (body.clientHeight || 640) - headHeight();
+    const fromCall = rowTop(rowOf(start)) - headHeight() - ROW_H;
+    const openingBottom = rowTop(openingRow) - headHeight() + ROW_H;
+    const target = openingBottom - fromCall <= visible ? fromCall : rowTop(openingRow) - headHeight() - ROW_H;
+    body.scrollTop = Math.max(0, target);
     autoTop = body.scrollTop;
     lastUserScroll = now(); // the playhead does not pull the view away from what was just shown
     schedule('range');
@@ -715,6 +722,14 @@ export function mountScoreColumns({
       colorCache = null;
       invalidateDrawn();
       watchSize();
+      // Moving the node to another window resets its scroll: a lit opening is
+      // scrolled to again, in the window it now lives in.
+      // Wait one frame of that window, so its layout exists before the scroll.
+      if (hl) {
+        scrollToHighlight();
+        const view = body.ownerDocument?.defaultView;
+        view?.requestAnimationFrame?.(() => { if (!disposed && hl) scrollToHighlight(); });
+      }
       syncCanvases();
       updatePlayhead();
       ensureLoop();

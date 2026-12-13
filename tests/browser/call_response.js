@@ -216,9 +216,9 @@ try {
     const cell = document.querySelector(`.score__cell[data-bar="${bar}"]`);
     const body = document.querySelector('.score__body');
     const c = cell.getBoundingClientRect(); const b = body.getBoundingClientRect();
-    return { inView: c.bottom > b.top && c.top < b.bottom, bar };
+    return { inView: c.bottom > b.top && c.top < b.bottom, bar, c: [c.top, c.bottom], b: [b.top, b.bottom], st: body.scrollTop, sh: body.scrollHeight, ch: body.clientHeight, cells: document.querySelectorAll('.score__cell').length };
   }, lit.fromBeat);
-  assert.ok(row.inView, `the score scrolled to bar ${row.bar}`);
+  assert.ok(row.inView, `the score scrolled to bar ${row.bar}: ${JSON.stringify(row)}`);
   await popup.bringToFront();
   await popup.screenshot({ path: join(SHOTS, '2-highlight-popped.png') });
   await popup.keyboard.press('Escape');
