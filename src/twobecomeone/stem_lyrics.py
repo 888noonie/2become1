@@ -206,6 +206,36 @@ def get_lyrics(service, stem_set_id: str, role: str = ROLE) -> dict:
     return {"words": [], "note": "Choose Transcribe locally for this vocal."}
 
 
+def stored_words(service, stem_set_id: str, role: str = ROLE, *, env: dict | None = None) -> tuple[list[dict], str] | None:
+    """Words the Lens already has for this vocal, and who supplied them.
+
+    READ-ONLY: it never transcribes, never takes ``_TRANSCRIBE`` and writes
+    nothing. ``owner`` is the owner's override, which always wins and needs no
+    local model; ``computed`` is the cached transcription of this exact vocal
+    file and local model. ``None`` means the Lens holds no words for this
+    vocal, including when no local model is configured and the owner has not
+    saved any.
+    """
+    try:
+        path = _vocals(service, stem_set_id, role)
+    except UserError:
+        return None
+    mine = _override(service, stem_set_id)
+    if mine is not None:
+        return mine["words"], "owner"
+    model = listening.whisper_model_path(env)
+    if model is None:
+        return None
+    try:
+        key = _cache_key(_content_hash(path), stem_set_id, model)
+    except OSError:
+        return None
+    cached = _cached_result(_dir(service) / f"{stem_set_id}.{ROLE}.json", key)
+    if cached is not None and cached["words"]:
+        return cached["words"], "computed"
+    return None
+
+
 def compute_lyrics(service, stem_set_id: str, role: str = ROLE) -> dict:
     """Transcribe this stem with the local model, cache it and return it."""
     path = _vocals(service, stem_set_id, role)
