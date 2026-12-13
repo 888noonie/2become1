@@ -56,6 +56,43 @@ try {
   assert.equal(JSON.parse(await state()).tracks.filter(t => t.gainPoints?.length).length, 2);
   await press('Hear mine');
   assert.equal(await state(), before);
+  // A Save made during a slow transcription lands, and the late transcription does not replace it.
+  await page.unroute('**/api/stem-sets/*/lyrics');
+  let saved = null, release, held = false;
+  const gate = new Promise(r => { release = r; });
+  const seen = [];
+  await page.route('**/api/stem-sets/*/lyrics', async route => {
+    const method = route.request().method();
+    seen.push(method);
+    if (method === 'POST') { held = true; await gate; return route.fulfill({ json: { words: [{ w: 'Computed', start: 5, end: 6, p: 1 }], note: 'Computed words' } }); }
+    if (method === 'PUT') { saved = route.request().postDataJSON().words; return route.fulfill({ json: { words: saved, note: 'Owner words' } }); }
+    return route.fulfill({ json: { words: saved ?? [], note: saved ? 'Owner words' : '' } });
+  });
+  const lens = page.locator('.daw__lyric-controls');
+  const transcribeBtn = lens.getByRole('button', { name: 'Transcribe locally', exact: true });
+  const saveBtn = lens.getByRole('button', { name: 'Save timed words', exact: true });
+  const editor = lens.getByLabel('Timed words');
+  await transcribeBtn.click();
+  await page.waitForFunction(() => document.querySelector('.daw__lyric-controls').textContent.includes('Transcribing locally'));
+  await page.waitForFunction(() => true);
+  assert.equal(held, true, 'the transcription request is held open');
+  assert.equal(await transcribeBtn.isDisabled(), true);
+  if (!(await editor.isVisible())) await lens.getByText('Edit timed words', { exact: true }).click();
+  assert.equal(await editor.isDisabled(), false, 'editor usable during transcription');
+  assert.equal(await saveBtn.isDisabled(), false, 'Save usable during transcription');
+  await editor.fill('1 2 Saved');
+  await saveBtn.click();
+  await page.waitForFunction(() => document.querySelector('.daw__lyric-controls textarea').value === '1 2 Saved');
+  assert.deepEqual(saved, [{ start: 1, end: 2, w: 'Saved', p: 1 }]);
+  assert.match(await lens.innerText(), /Transcribing locally/);
+  await page.screenshot({ path: process.argv[3] + '/save-during-transcription.png' });
+  release();
+  await page.waitForFunction(() => !document.querySelector('.daw__lyric-controls').textContent.includes('Transcribing locally'));
+  assert.equal(await editor.inputValue(), '1 2 Saved', 'the late transcription did not replace saved words');
+  assert.equal(await transcribeBtn.isDisabled(), false);
+  assert.match(await lens.innerText(), /Owner words/);
+  assert.deepEqual(seen.filter(m => m !== 'GET'), ['POST', 'PUT']);
+  await page.screenshot({ path: process.argv[3] + '/after-late-transcription.png' });
   assert.deepEqual(errors, []);
   console.log('Lyric Lens and reversible backing passed');
 } finally { await browser.close(); }

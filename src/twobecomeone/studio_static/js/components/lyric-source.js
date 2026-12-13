@@ -4,8 +4,21 @@ import { vocalPlan } from '../arrangement/vocal-map.js';
 
 const records = new Map();
 const listeners = new Set();
+// Transcribe and read requests in flight per vocal (id -> 'POST' | 'GET'). A Save is never in here:
+// it stays available while a transcription runs. Shared by every Lyric Lens in this page.
+const busy = new Map();
+// Save generation per vocal: bumped when a Save starts, so a slower POST/GET never replaces saved words.
+const saveGen = new Map();
+const savesInFlight = new Map();
+const savesApplied = new Map();
+const savesRunning = new Map(); // id -> Set of save generations in flight
+// A read or transcription that finished while a Save was in flight waits here until that Save settles.
+const heldResults = new Map();
+// A read is older than saved words when a Save that began before it ended, or was running when it began, has landed.
+const staleRead = (id, from) => (savesApplied.get(id) ?? 0) >= from;
+const BUSY_NOTE = { POST: 'Transcribing locally…', GET: 'Loading words…' };
 export const wordsFor = id => records.get(id)?.words ?? [];
-export const lyricNote = id => records.get(id)?.note || 'Open Lyric Lens in Producer to add words.';
+export const lyricNote = id => BUSY_NOTE[busy.get(id)] || records.get(id)?.note || 'Open Lyric Lens in Producer to add words.';
 export function subscribeLyrics(fn) {
   listeners.add(fn);
   return () => listeners.delete(fn);
@@ -27,40 +40,74 @@ export function lyricControls(session, json, offerPlan) {
   const editor = h('textarea', { rows: 6, 'aria-label': 'Timed words', placeholder: '0.25 0.80 Hello', style: { width: '100%' } });
   const sets = new Map();
   const selected = () => sets.get(select.value);
-  const pending = new Set();
   const drafts = new Map();
   editor.oninput = () => drafts.set(selected(), editor.value);
   const update = () => {
     const id = selected();
     note.textContent = id ? lyricNote(id) : 'Place a vocal stem to begin.';
-    editor.value = drafts.get(id) ?? wordsFor(id).map(t => `${t.start} ${t.end} ${t.w}`).join('\n');
-    editor.disabled = save.disabled = transcribe.disabled = !id || pending.has(id);
-
+    // Assign only a change: a response must not move the caret while the musician types.
+    const text = drafts.get(id) ?? wordsFor(id).map(t => `${t.start} ${t.end} ${t.w}`).join('\n');
+    if (editor.value !== text) editor.value = text;
+    editor.disabled = save.disabled = !id;
+    transcribe.disabled = !id || busy.has(id);
   };
-  async function request(id, method, words) {
-    if (!id || pending.has(id)) return;
-    pending.add(id);
-    const prior = records.get(id);
-    records.set(id, { ...prior, note: method === 'POST' ? 'Transcribing locally…' : 'Loading words…' });
-    if (selected() === id) {
-      note.textContent = lyricNote(id);
-      editor.disabled = save.disabled = transcribe.disabled = true;
-    }
+  // Only the controls and note move on a response. The editor text is rewritten only by update(),
+  // which prefers the unsaved draft, and only while this vocal is the selected one.
+  const refreshControls = id => {
+    if (selected() !== id) return;
+    note.textContent = lyricNote(id);
+    transcribe.disabled = busy.has(id);
+  };
+  async function request(id, method, words, savedText) {
+    if (!id) return;
+    const isSave = method === 'PUT';
+    if (!isSave && busy.has(id)) return;
+    const startGen = saveGen.get(id) ?? 0;
+    const running = savesRunning.get(id) ?? new Set();
+    savesRunning.set(id, running);
+    const readFrom = running.size ? Math.min(...running) : startGen + 1;
+    let myGen = 0, failure = null;
+    if (isSave) {
+      myGen = startGen + 1;
+      saveGen.set(id, myGen);
+      running.add(myGen);
+      savesInFlight.set(id, (savesInFlight.get(id) ?? 0) + 1);
+    } else busy.set(id, method);
+    refreshControls(id);
     try {
       const options = words ? { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ words }) } : { method };
       const data = await json('/api/stem-sets/' + encodeURIComponent(id) + '/lyrics', options);
       if (!Array.isArray(data?.words)) throw Error('Lyrics unavailable. Check the Studio server.');
-      if (words) drafts.delete(id);
-      records.set(id, data);
+      if (isSave) {
+        // A Save always applies, unless a newer Save already landed.
+        if (myGen > (savesApplied.get(id) ?? 0)) {
+          savesApplied.set(id, myGen);
+          records.set(id, data);
+        }
+        // Clear only what was actually saved: text typed meanwhile stays as the draft.
+        if (drafts.get(id) === savedText) drafts.delete(id);
+      } else if (savesInFlight.get(id)) {
+        heldResults.set(id, { data, readFrom }); // decided when the running Save settles
+      } else if (!staleRead(id, readFrom)) {
+        records.set(id, data);
+      }
       if (selected() === id) update();
     } catch (err) {
-      records.set(id, { ...prior, note: err.message });
+      failure = err;
+      records.set(id, { ...records.get(id), note: err.message });
     } finally {
-      pending.delete(id);
-      if (selected() === id) {
-        note.textContent = lyricNote(id);
-        editor.disabled = save.disabled = transcribe.disabled = false;
-      }
+      if (isSave) {
+        savesInFlight.set(id, savesInFlight.get(id) - 1);
+        running.delete(myGen);
+        const held = heldResults.get(id);
+        if (held && !savesInFlight.get(id)) {
+          heldResults.delete(id);
+          // The Save failed or an older one finished: keep the words that were read, unless saved words landed.
+          if (!staleRead(id, held.readFrom)) records.set(id, failure ? { ...held.data, note: failure.message } : held.data);
+          if (selected() === id) update();
+        }
+      } else busy.delete(id);
+      refreshControls(id);
       for (const fn of listeners) fn(id);
     }
   }
@@ -69,7 +116,8 @@ export function lyricControls(session, json, offerPlan) {
     void request(selected(), 'POST');
   });
   const save = button('Save timed words', () => {
-    try { void request(selected(), 'PUT', timedWords(editor.value)); }
+    try { const text = editor.value;
+      void request(selected(), 'PUT', timedWords(text), text); }
     catch (err) { note.textContent = err.message; }
   });
   select.onchange = () => { result.textContent = ''; update(); };

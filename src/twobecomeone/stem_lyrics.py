@@ -11,6 +11,11 @@ Two stores live under ``<data>/lyrics/stems``:
   the local model's identity, so a changed file or model recomputes;
 * an owner override (PUT), which always wins and is never overwritten by a
   computed result.
+
+Two separate locks keep an owner Save off the transcription path. ``_TRANSCRIBE``
+serialises the decode and the local model (one song at a time, for the CPU);
+``_LOCK`` guards the short file writes only. A Save therefore never waits behind
+a running transcription, and a decode never holds the write lock.
 """
 
 from __future__ import annotations
@@ -31,6 +36,13 @@ MAX_WORDS = 5000
 MAX_WORD_CHARS = 40
 MAX_FILE_BYTES = 1_048_576
 _LOCK = threading.Lock()
+# One transcription at a time: it protects the machine's CPU, not the files.
+_TRANSCRIBE = threading.Lock()
+# Content hashes, keyed like ``stem_waveform``'s stamp: resolved path, device,
+# inode, size, mtime_ns and ctime_ns. Only the hash of an unchanged file is
+# reused; the cache-key format itself is untouched.
+_HASH_LOCK = threading.Lock()
+_HASHES: dict[tuple[str, int, int, int, int, int], str] = {}
 
 
 def _dir(service) -> Path:
@@ -50,6 +62,33 @@ def _file_hash(path: Path) -> str:
         for block in iter(lambda: handle.read(1 << 20), b""):
             digest.update(block)
     return digest.hexdigest()
+
+
+def _content_hash(path: Path) -> str:
+    """``_file_hash``, but a read of the same unchanged file is reused.
+
+    The memo is keyed by the resolved path, the device, inode, size, mtime in
+    nanoseconds and ctime in nanoseconds, matching ``stem_waveform``'s stamp.
+    A rewritten file gets a new ctime even when its size and mtime are
+    restored, so a same-length in-place repair is hashed again and a stale
+    entry for that path is dropped.
+    """
+    try:
+        resolved = str(path.resolve())
+        info = path.stat()
+        key = (resolved, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    except OSError:
+        return _file_hash(path)
+    with _HASH_LOCK:
+        known = _HASHES.get(key)
+    if known is not None:
+        return known
+    digest = _file_hash(path)
+    with _HASH_LOCK:
+        for stale in [k for k in _HASHES if k[0] == resolved and k != key]:
+            del _HASHES[stale]
+        _HASHES[key] = digest
+    return digest
 
 
 def _model_identity(model: Path) -> str:
@@ -140,6 +179,17 @@ def _override(service, stem_set_id: str) -> dict | None:
         return None
 
 
+def _cached_result(target: Path, key: str) -> dict | None:
+    """The stored words for this exact content and model, when they still apply."""
+    cached = _read(target)
+    if cached and cached.get("key") == key:
+        try:
+            return {"words": clean_words(cached.get("words")) if cached.get("words") != [] else [], "note": str(cached.get("note", ""))}
+        except UserError:
+            return None
+    return None
+
+
 def get_lyrics(service, stem_set_id: str, role: str = ROLE) -> dict:
     """Owner words, else a cached transcription for this exact file and model."""
     path = _vocals(service, stem_set_id, role)
@@ -149,13 +199,10 @@ def get_lyrics(service, stem_set_id: str, role: str = ROLE) -> dict:
     model = listening.whisper_model_path()
     if model is None:
         return {"words": [], "note": f"no local transcription model configured ({listening.WHISPER_ENV})"}
-    key = _cache_key(_file_hash(path), stem_set_id, model)
-    cached = _read(_dir(service) / f"{stem_set_id}.{ROLE}.json")
-    if cached and cached.get("key") == key:
-        try:
-            return {"words": clean_words(cached.get("words")) if cached.get("words") != [] else [], "note": str(cached.get("note", ""))}
-        except UserError:
-            pass
+    key = _cache_key(_content_hash(path), stem_set_id, model)
+    cached = _cached_result(_dir(service) / f"{stem_set_id}.{ROLE}.json", key)
+    if cached is not None:
+        return cached
     return {"words": [], "note": "Choose Transcribe locally for this vocal."}
 
 
@@ -168,15 +215,21 @@ def compute_lyrics(service, stem_set_id: str, role: str = ROLE) -> dict:
     model = listening.whisper_model_path()
     if model is None:
         return {"words": [], "note": f"no local transcription model configured ({listening.WHISPER_ENV})"}
-    key = _cache_key(_file_hash(path), stem_set_id, model)
+    key = _cache_key(_content_hash(path), stem_set_id, model)
     target = _dir(service) / f"{stem_set_id}.{ROLE}.json"
-    with _LOCK:
-        cached = _read(target)
-        if cached and cached.get("key") == key:
-            try:
-                return {"words": clean_words(cached.get("words")) if cached.get("words") != [] else [], "note": str(cached.get("note", ""))}
-            except UserError:
-                pass
+    cached = _cached_result(target, key)
+    if cached is not None:
+        return cached
+    # A second request for the same set waits here, then reads the first
+    # result instead of transcribing the vocal again. Neither this lock nor
+    # the wait holds the write lock, so an owner Save is never delayed.
+    with _TRANSCRIBE:
+        mine = _override(service, stem_set_id)
+        if mine is not None:
+            return mine
+        cached = _cached_result(target, key)
+        if cached is not None:
+            return cached
         try:
             audio = listening.decode_mono(path, sr=16000)
             seconds = len(audio) / 16000.0
@@ -196,7 +249,13 @@ def compute_lyrics(service, stem_set_id: str, role: str = ROLE) -> dict:
             f"heard by local {model.name} (rough; words can be wrong)" if words
             else f"no clear words heard by local {model.name}: instrumental or unclear voice"
         )
-        _write(target, {"key": key, "stem_set_id": stem_set_id, "role": ROLE, "words": words or [], "note": note})
+        with _LOCK:
+            _write(target, {"key": key, "stem_set_id": stem_set_id, "role": ROLE, "words": words or [], "note": note})
+        # The cache is written even so, but words the owner saved while this
+        # ran win the answer.
+        mine = _override(service, stem_set_id)
+        if mine is not None:
+            return mine
         return {"words": words, "note": note}
 
 
@@ -208,6 +267,7 @@ def put_lyrics(service, stem_set_id: str, words, role: str = ROLE) -> dict:
     except (UserError, OSError, KeyError, ValueError) as exc:
         raise UserError("Could not check the vocal duration") from exc
     cleaned = clean_words(words, duration=duration)
+    # Only the file write, never the transcription: an owner Save lands at once.
     with _LOCK:
         _write(
             _dir(service) / f"{stem_set_id}.{ROLE}.override.json",

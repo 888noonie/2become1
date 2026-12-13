@@ -18,7 +18,7 @@ Choose the lead clip and Jam together. Use **Lead & backing** or **Duet**, then 
 
 Install optional `faster-whisper` in the web environment (tested with 1.2.1). Set `TWOBECOMEONE_WHISPER_MODEL` to a local CTranslate2 model folder containing model.bin and tokenizer.json before launching Studio. Tested with Systran faster-whisper-base.en on CPU. This also enables the existing Listening Room analysis. No runtime model download is needed.
 
-GET, POST and PUT on `/api/stem-sets/{id}/lyrics` read, transcribe and override. Timed words live in the data directory under lyrics/stems. The browser maps section origin plus slip and playback rate onto project beats. No transcript enters ProjectState. The normal Producer idea path dry-runs the commands and handles comparison and undo.
+GET, POST and PUT on `/api/stem-sets/{id}/lyrics` read, transcribe and override. Timed words live in the data directory under lyrics/stems. The browser maps section origin plus slip and playback rate onto project beats. No transcript enters ProjectState. The normal Producer idea path dry-runs the commands and handles comparison and undo. A transcription that finishes at the same moment as a Save may answer that one POST with its computed words; the saved words remain stored and win every later read.
 
 Run `tests/test_stem_lyrics.py`, the frontend suite and `node tests/browser/lyric_lens.js <scratch-url> <output-dir>` against the disposable Full House fixture. Browser tests use synthetic words. An imported synthetic English speech WAV returned 18 timed words from the local model and the cached read matched. Song accuracy and musical acceptance still need a musician's review.
 
