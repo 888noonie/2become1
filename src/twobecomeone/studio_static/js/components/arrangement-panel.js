@@ -16,6 +16,8 @@ import { snapshotControls } from './arrangement-snapshots.js';
 import { createElement as h, replaceChildren } from '../dom.js';
 import { mountLyricLens } from './lyric-lens.js';
 import { wordsFor, lyricNote, subscribeLyrics } from './lyric-source.js';
+import { createScoreWindow } from '../living-score/score-window.js';
+import { mountScoreColumns } from '../living-score/score-columns.js';
 import { vocalMap } from '../arrangement/vocal-map.js';
 import {
   DawSession, GROUP_BASE, ROLES, ROLE_LABEL, SAMPLE_RATE, peaksFor,
@@ -160,8 +162,11 @@ export function mountArrangementPanel(opts) {
   let lens = null; // the lyric lens, mounted beside the lane handlers
   const focusListeners = new Set(); // OPERATION STUDIO SURGEON: an open clip Focus panel
   const tellFocus = (kind) => { for (const fn of [...focusListeners]) { try { fn(kind); } catch (err) { console.error(err); } } };
+  const scoreListeners = new Set(); // the Living Score re-reads state when the project changes
   const onChange = (kind) => {
     if (ui.disposed) return;
+    // A score fault must never stop the arrangement from rendering.
+    if (kind !== 'transport') for (const fn of [...scoreListeners]) { try { fn(kind); } catch (err) { console.error(err); } }
     if (kind === 'transport') { renderTransport(); startPlayheadLoop(); tellFocus(kind); return; }
     tellFocus(kind);
     if (ui.envDrag) {
@@ -1942,6 +1947,7 @@ export function mountArrangementPanel(opts) {
   playBtn.addEventListener('click', () => { void play(); });
   pauseBtn.addEventListener('click', () => session.pause());
   stopBtn.addEventListener('click', () => session.stop());
+  const togglePlay = () => { if (session.isPlaying()) session.stop(); else void play(); };
   function stepHistory(forward) {
     const label = forward ? session.edit.nextRedo : session.edit.nextUndo;
     if (forward ? session.redo() : session.undo()) {
@@ -2464,7 +2470,7 @@ export function mountArrangementPanel(opts) {
       if (ev.target.closest?.('.daw__clip')) return; // Space selects a focused clip
       ev.preventDefault();
       if (ev.repeat) return;
-      if (session.isPlaying()) session.stop(); else void play();
+      togglePlay();
     } else if (mod && (ev.key === 'z' || ev.key === 'Z')) {
       ev.preventDefault();
       stepHistory(ev.shiftKey);
@@ -2516,6 +2522,27 @@ export function mountArrangementPanel(opts) {
     }
   });
   on(win, 'pagehide', () => { void session.closeAudio(); });
+
+  // THE LIVING SCORE: a pop-out (or docked) window of synchronized word columns. It reads the
+  // session and never applies an edit. The popup has no key handler of its own: only Space and
+  // undo/redo are forwarded here, to the same functions the document handler above calls.
+  const scoreKey = (ev) => {
+    if (ui.disposed) return;
+    const mod = ev.ctrlKey || ev.metaKey;
+    if (ev.key === ' ' && !mod) { ev.preventDefault(); if (!ev.repeat) togglePlay(); }
+    else if (mod && (ev.key === 'z' || ev.key === 'Z')) { ev.preventDefault(); stepHistory(ev.shiftKey); }
+    else if (mod && (ev.key === 'y' || ev.key === 'Y')) { ev.preventDefault(); stepHistory(true); }
+  };
+  const livingScore = createScoreWindow({
+    doc, win, dockParent: root, onKey: scoreKey,
+    build: ({ hostWindow }) => mountScoreColumns({
+      session, vocalMap, wordsFor, subscribeLyrics, hostWindow, storage: (() => { try { return win.localStorage; } catch { return null; } })(),
+      labelFor: (id, asset) => stemLabelOf(asset),
+      subscribeSession: (fn) => { scoreListeners.add(fn); return () => scoreListeners.delete(fn); },
+    }),
+  });
+  session.livingScore = livingScore;
+  listeners.push(onStemCard(() => { for (const fn of [...scoreListeners]) fn('label'); }));
 
   // THE SELECTOR, Phase 1.5: what the Producer may put in front of the
   // musician for an owner-only press. Each runs the SAME function the existing
@@ -2574,6 +2601,8 @@ export function mountArrangementPanel(opts) {
       if (ui.disposed) return;
       ui.disposed = true;
       lens?.dispose();
+      livingScore.dispose();
+      session.livingScore = null;
       if (ui.rafId !== null) win.cancelAnimationFrame(ui.rafId);
       for (const off of listeners) off();
       producerDispose?.();
