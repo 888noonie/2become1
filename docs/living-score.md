@@ -65,6 +65,49 @@ milestone.
   rows in or near the viewport are canvases, sized with the host window's
   devicePixelRatio.
 
+## The Producer reads the score (ticket 2E-1)
+
+- **Browser.** `producerScoreFor` (`js/arrangement/score-reasons.js`) builds
+  `toProducerScore(buildScore(state, {mode: 'arrangement', resolution: 'bar'}), {includeWords: false})`
+  at send time, with the canvas's own `peaksFor` and `wordsFor`. It sends it as
+  `score` on `/api/producer/agent`, `/converse` and `/creative`. No clips or a
+  builder error means no field, and the message is still sent.
+- **Server.** `producer_score.py` enforces the payload, and the browser is not
+  trusted:
+  - A score over 8192 bytes is refused (`SCORE_TOO_LARGE`, 413).
+  - `sanitize` rebuilds the score from an allow-list. Header fields are closed
+    sets, and cell strings are digits and `.` only.
+  - Phrase text survives only when `allow_words` is the resolved model's
+    `heardWords`, so a cloud model gets timing only. The tool route never gets
+    words.
+  - A malformed score is dropped and the turn goes on.
+  - A lane with no stem role is kept as `unknown`.
+- **The model sees** `render()`: a SCORE block of at most 1500 characters,
+  with 1-based bars, the lane ids the tools use, phrases, free vocal space and
+  notes. The agent gets `read_score(from_bar, to_bar)`, at most 32 bars, from
+  the sanitized score only.
+- **The response** carries `context`, the exact SESSION text, and
+  `scoreUsed: {bars, cellBars, reduced, words}` or null.
+- **Disclosure.** `scoreUsedLine` builds the line under the reply only from
+  `scoreUsed`: "Read the Living Score: N bars, timing only", "Living Score not
+  used", or "No Living Score yet (no clips)". It names any reduction and any
+  unmeasured stems.
+- **`explainOpening(matrix, {lane, fromBar, toBar})`** returns `{facts, sentence}`.
+  - `kind` is one of `vocal-opening`, `instrumental-opening`, `full-break` or
+    `unknown`.
+  - Other lanes are described only as busy (mean density 6 or more), sparse,
+    silent (measured), not measured, or muted.
+  - A missing transcript is never called silence.
+  - The sentence is built from facts only, never from model text. Call &
+    Response will use it.
+- **Evidence.**
+  - Python: 142 passed. The 4 `test_creative_move.py` failures predate this
+    change.
+  - Frontend: 976/976.
+  - A payload built by the real `toProducerScore` survives `sanitize`, and
+    words survive only when allowed.
+  - Not yet seen: the disclosure line in a browser with a model answering.
+
 ## Evidence
 
 - Integration branch `integration/living-score-foundations`: frontend suite

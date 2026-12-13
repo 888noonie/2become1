@@ -507,6 +507,12 @@ Contract, evidence and limits: `docs/living-score.md`.
   reading pass as silence, and never call the estimate measured loudness.
 - The pop-out moves one node into a same-origin popup or docks it. One
   project, one transport, one undo history; the popup never creates audio.
+- Producer requests carry `score` (sm1, from `producerScoreFor`). The server
+  (`producer_score.sanitize`) is the privacy gate. It rebuilds the score from
+  an allow-list and keeps phrase text only when the resolved model's
+  `heardWords` allows it. `scoreUsed` is the only source for the disclosure
+  line. An explanation shown to the musician (`explainOpening`) is built from
+  measured facts, never from model text.
 
 ## Static assets
 
