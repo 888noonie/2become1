@@ -59,13 +59,17 @@ function stubRegistry(plan) {
   };
 }
 
-async function mounted({ onAgent = () => ({ status: 200, body: { reply: '', steps: [], actions: [] } }), models = { status: 200, body: MODELS }, registry = null, groups = ['A', 'B'], scoreDeps = {}, onConverse = null, modelInfo = {} } = {}) {
+async function mounted({ onAgent = () => ({ status: 200, body: { reply: '', steps: [], actions: [] } }), models = { status: 200, body: MODELS }, registry = null, groups = ['A', 'B'], scoreDeps = {}, onConverse = null, modelInfo = {}, privacy = null } = {}) {
   const calls = [];
   const reply = (status, body) => ({ ok: status < 400, status, json: async () => body, arrayBuffer: async () => new ArrayBuffer(8) });
   let s = null;
   const fetchImpl = async (url, init = {}) => {
     calls.push({ url, method: init.method ?? 'GET', body: init.body ? JSON.parse(init.body) : null, signal: init.signal });
     if (url === '/api/producer/model') return reply(200, { provider: 'ollama', model: 'deep:cloud', local: false, available: true, agent: true, note: 'ok', ...modelInfo });
+    if (url === '/api/producer/privacy' && privacy) {
+      const out = await privacy(init.method ?? 'GET', init.body ? JSON.parse(init.body) : null);
+      return reply(out.status, out.body);
+    }
     if (url === '/api/producer/models') { if (models.throws) throw new Error(models.throws); return reply(models.status, models.body); }
     if (url === '/api/producer/agent') {
       const out = await onAgent(JSON.parse(init.body), calls, init.signal);
@@ -559,4 +563,132 @@ test('NO_PEAKS in the sent score adds "some stems not measured"', async () => {
   const body = agentCalls(m.calls)[0].body;
   assert.ok(body.score.notes.some((x) => String(x).startsWith('NO_PEAKS')));
   assert.equal(scoreLine(m.prod), 'Read the Living Score: 8 bars, timing only; some stems not measured.');
+});
+
+// ---------------------------------------------------------------- 2E-2: the lyrics privacy control
+
+/** A privacy route that stores what it is given; `failPut` makes a PUT answer 500. */
+function privacyStore(initial = 'off', { failPut = false } = {}) {
+  const st = { lyrics: initial, puts: [], gets: 0 };
+  st.handler = (method, body) => {
+    if (method === 'PUT') {
+      st.puts.push(body);
+      if (failPut) return { status: 500, body: { error: { message: 'disk full' } } };
+      st.lyrics = body.lyrics;
+    } else st.gets += 1;
+    return { status: 200, body: { lyrics: st.lyrics, source: 'saved', choices: ['off', 'local', 'local-cloud'] } };
+  };
+  return st;
+}
+const segs = (prod) => [...prod.querySelectorAll('.daw__chat-seg')];
+const pressed = (prod) => segs(prod).filter((b) => b.getAttribute('aria-pressed') === 'true').map((b) => b.textContent);
+const WORDS = [{ w: 'zebrafish', start: 31, end: 32, p: 0.9 }, { w: 'quiltwork', start: 32.2, end: 33, p: 0.9 }];
+
+test('privacy control: labelled, three choices, Timing only by default, one plain line', async () => {
+  const store = privacyStore('off');
+  const m = await mounted({ privacy: store.handler });
+  await wait(20);
+  const box = m.prod.querySelector('.daw__chat-privacy');
+  assert.match(box.textContent, /Lyrics to the model/);
+  assert.deepEqual(segs(m.prod).map((b) => b.textContent), ['Timing only', 'Local models only', 'Local and cloud']);
+  assert.deepEqual(pressed(m.prod), ['Timing only']);
+  assert.equal(store.gets, 1, 'read once when the chat first opens');
+  assert.equal(box.querySelector('[role=group]').getAttribute('aria-labelledby') !== null, true);
+  assert.match(box.querySelector('.daw__chat-privacy-explain').textContent, /No lyrics\. Audio never leaves this computer\./);
+});
+
+test('privacy control: the saved setting loads, and a change PUTs and explains itself', async () => {
+  const store = privacyStore('local');
+  const m = await mounted({ privacy: store.handler });
+  await wait(20);
+  assert.deepEqual(pressed(m.prod), ['Local models only']);
+  segs(m.prod)[2].click();
+  await wait(20);
+  assert.deepEqual(store.puts, [{ lyrics: 'local-cloud' }]);
+  assert.deepEqual(pressed(m.prod), ['Local and cloud']);
+  assert.equal(m.prod.querySelector('.daw__chat-privacy-explain').textContent,
+    'Lyrics and timing may go to the model you choose, including cloud models. Audio never leaves this computer.');
+});
+
+test('privacy control: a failed PUT reverts the control and says so', async () => {
+  const store = privacyStore('off', { failPut: true });
+  const m = await mounted({ privacy: store.handler });
+  await wait(20);
+  segs(m.prod)[1].click();
+  await wait(20);
+  assert.equal(store.puts.length, 1);
+  assert.deepEqual(pressed(m.prod), ['Timing only']);
+  assert.match(m.prod.querySelector('.daw__chat-privacy-status').textContent, /Could not save that choice \(disk full\)\. It is still Timing only\./);
+  assert.match(m.prod.querySelector('.daw__chat-privacy-explain').textContent, /No lyrics/);
+});
+
+test('privacy control: it is keyboard operable buttons with aria-pressed', async () => {
+  const m = await mounted({ privacy: privacyStore('off').handler });
+  await wait(20);
+  assert.equal(segs(m.prod).length, 3);
+  assert.ok(segs(m.prod).every((b) => b.tagName === 'BUTTON' && b.type === 'button' && b.hasAttribute('aria-pressed')));
+});
+
+test('privacy control: the setting is never in a Producer request body', async () => {
+  const m = await mounted({
+    privacy: privacyStore('local-cloud').handler, onAgent: () => answer([]), scoreDeps: { wordsFor: () => WORDS },
+  });
+  await wait(20);
+  assert.deepEqual(pressed(m.prod), ['Local and cloud'], 'the control holds the setting');
+  await m.tell('hello');
+  assert.equal(agentCalls(m.calls).length, 1);
+  for (const c of agentCalls(m.calls)) {
+    assert.doesNotMatch(JSON.stringify(c.body), /privacy|local-cloud|"lyrics"/, 'the server decides; the body carries no setting');
+  }
+});
+
+test('privacy control: an unreadable setting falls back to timing only and says so', async () => {
+  const m = await mounted({ privacy: () => ({ status: 500, body: { error: { message: 'nope' } } }) });
+  await wait(20);
+  assert.deepEqual(pressed(m.prod), ['Timing only']);
+  assert.match(m.prod.querySelector('.daw__chat-privacy-status').textContent, /could not be read/);
+});
+
+test('includeWords follows the loaded setting: off sends no lyrics, local and local-cloud send them', async () => {
+  for (const [setting, expectText] of [['off', false], ['local', true], ['local-cloud', true]]) {
+    const m = await mounted({ privacy: privacyStore(setting).handler, onAgent: () => answer([]), scoreDeps: { wordsFor: () => WORDS } });
+    await wait(20);
+    await m.tell('hello');
+    const body = agentCalls(m.calls)[0].body;
+    const raw = JSON.stringify(body.score);
+    assert.equal(/zebrafish|quiltwork/.test(raw) || body.score.phrases.some((p) => 't' in p), expectText, `setting ${setting}`);
+  }
+});
+
+test('the disclosure line follows the server wordsReason, and says where lyrics went', async () => {
+  const cases = [
+    ['allowed', 'Read the Living Score: 8 bars, with lyrics.'],
+    ['setting-off', 'Read the Living Score: 8 bars, timing only.'],
+    ['cloud-not-allowed', 'Read the Living Score: 8 bars, timing only: lyrics stay with local models.'],
+    ['tool-route', 'Read the Living Score: 8 bars, timing only: the tool-using Producer never gets lyrics unless you allow cloud.'],
+    ['no-words', 'Read the Living Score: 8 bars, timing only (no lyrics in the score yet).'],
+  ];
+  for (const [wordsReason, line] of cases) {
+    const m = await mounted({ onAgent: () => answer([], { scoreUsed: { bars: 8, cellBars: 1, reduced: [], words: wordsReason === 'allowed', wordsReason }, privacy: { lyrics: 'local', wordsSent: false, reason: wordsReason } }) });
+    await m.tell('hello');
+    assert.equal(scoreLine(m.prod), line, wordsReason);
+  }
+  const sent = await mounted({ onAgent: () => answer([], { model: 'plain:7b', scoreUsed: { bars: 8, reduced: [], words: true, wordsReason: 'allowed' }, privacy: { lyrics: 'local', wordsSent: true, reason: 'allowed' } }) });
+  await sent.tell('hello');
+  assert.equal(scoreLine(sent.prod), 'Read the Living Score: 8 bars, with lyrics. Lyrics were sent to the model plain:7b.');
+});
+
+test('privacy control: no choice is shown as chosen until the server has answered', async () => {
+  // Opus review: showing "Timing only" pressed while the saved setting is "Local and cloud" is a false claim.
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const store = privacyStore('local-cloud');
+  const handler = async (method, body) => { if (method !== 'PUT') await gate; return store.handler(method, body); };
+  const m = await mounted({ privacy: handler });
+  await wait(20);
+  assert.deepEqual(pressed(m.prod), [], 'nothing pressed while the setting is unknown');
+  assert.match(m.prod.querySelector('.daw__chat-privacy-explain').textContent, /Reading your lyrics setting/);
+  release();
+  await wait(20);
+  assert.deepEqual(pressed(m.prod), ['Local and cloud']);
 });

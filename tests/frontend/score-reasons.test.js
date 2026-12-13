@@ -177,3 +177,22 @@ test('scoreUsedLine: only from scoreUsed; words, reductions, unmeasured, not use
   assert.equal(scoreUsedLine(undefined, { score: null, noClips: true }), 'No Living Score yet (no clips).');
   assert.equal(scoreUsedLine(undefined, { score: null, noClips: false }), '');
 });
+
+// ---- 2E-2: includeWords and the wordsReason wordings
+test('scoreUsedLine: every wordsReason, from the server answer only', () => {
+  const line = (wordsReason, extra = {}) => scoreUsedLine({ bars: 8, reduced: [], words: wordsReason === 'allowed', wordsReason, ...extra });
+  assert.equal(line('allowed'), 'Read the Living Score: 8 bars, with lyrics.');
+  assert.equal(line('setting-off'), 'Read the Living Score: 8 bars, timing only.');
+  assert.equal(line('cloud-not-allowed'), 'Read the Living Score: 8 bars, timing only: lyrics stay with local models.');
+  assert.equal(line('tool-route'), 'Read the Living Score: 8 bars, timing only: the tool-using Producer never gets lyrics unless you allow cloud.');
+  assert.equal(line('no-words'), 'Read the Living Score: 8 bars, timing only (no lyrics in the score yet).');
+  assert.equal(scoreUsedLine({ bars: 8, reduced: [], words: false, wordsReason: 'allowed' }), 'Read the Living Score: 8 bars, with lyrics.', 'the reason wins over the bare flag');
+  assert.match(scoreUsedLine({ bars: 8, reduced: ['cells-2-bar'], wordsReason: 'allowed' }), /with lyrics, at 2-bar detail\.$/);
+});
+
+test('scoreUsedLine: wordsSent says lyrics went, and to which model; not sent says nothing more', () => {
+  const used = { bars: 8, reduced: [], words: true, wordsReason: 'allowed' };
+  assert.equal(scoreUsedLine(used, undefined, { privacy: { wordsSent: true }, model: 'gpt:cloud' }), 'Read the Living Score: 8 bars, with lyrics. Lyrics were sent to the model gpt:cloud.');
+  assert.equal(scoreUsedLine(used, undefined, { privacy: { wordsSent: false }, model: 'gpt:cloud' }), 'Read the Living Score: 8 bars, with lyrics.');
+  assert.equal(scoreUsedLine(used, undefined, { privacy: { wordsSent: true } }), 'Read the Living Score: 8 bars, with lyrics. Lyrics were sent to the model.');
+});

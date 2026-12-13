@@ -21,18 +21,19 @@ const EPS = 1e-6;
  * The compact score for a Producer request, or null when there is nothing honest
  * to send. Built at send time from the live project, never cached. It never
  * throws: a failure is logged and the message goes without a score. Words stay
- * out (`includeWords: false`); the owner's privacy setting is a later ticket.
+ * out unless the owner's lyrics setting is not `off` (`includeWords: true`); the server still
+ * strips them per model, this only avoids a needless reduction.
  *
  * @param {{state: object}} session
- * @param {{peaksFor?: Function, wordsFor?: Function, log?: Function}} deps
+ * @param {{peaksFor?: Function, wordsFor?: Function, includeWords?: boolean, log?: Function}} deps
  *   the SAME peaksFor / wordsFor the canvas uses.
  */
-export function producerScoreFor(session, { peaksFor, wordsFor, log = (...a) => console.warn(...a) } = {}) {
+export function producerScoreFor(session, { peaksFor, wordsFor, includeWords = false, log = (...a) => console.warn(...a) } = {}) {
   try {
     const state = session?.state;
     if (!state || !Array.isArray(state.clips) || state.clips.length === 0) return null;
     const matrix = buildScore(state, { mode: 'arrangement', resolution: 'bar', peaksFor, wordsFor });
-    const payload = toProducerScore(matrix, { includeWords: false });
+    const payload = toProducerScore(matrix, { includeWords: includeWords === true });
     if (!payload || payload.error) return null;
     return payload;
   } catch (err) {
@@ -55,29 +56,41 @@ const REDUCTION_WORDS = {
  * @param {object|null} scoreUsed the response's `scoreUsed`
  * @param {{score?: object|null, noClips?: boolean}|null} sent what was attached to the request
  *   (omit it to describe `scoreUsed` alone)
+ * @param {{privacy?: object|null, model?: string}} [meta] the response's `privacy` and the model that answered
  */
-export function scoreUsedLine(scoreUsed, sent = undefined) {
+export function scoreUsedLine(scoreUsed, sent = undefined, meta = undefined) {
   const used = scoreUsed && typeof scoreUsed === 'object' ? scoreUsed : null;
   if (sent !== undefined) {
     if (!sent || !sent.score) {
-      return !used && sent?.noClips ? 'No Living Score yet (no clips).' : (used ? baseLine(used, null) : '');
+      return !used && sent?.noClips ? 'No Living Score yet (no clips).' : (used ? baseLine(used, null, meta) : '');
     }
     if (!used) return 'Living Score not used.';
   }
-  return used ? baseLine(used, sent?.score ?? null) : '';
+  return used ? baseLine(used, sent?.score ?? null, meta) : '';
 }
 
-function baseLine(used, sentScore) {
+const WORDS_PHRASE = {
+  allowed: 'with lyrics',
+  'setting-off': 'timing only',
+  'cloud-not-allowed': 'timing only: lyrics stay with local models',
+  'tool-route': 'timing only: the tool-using Producer never gets lyrics unless you allow cloud',
+  'no-words': 'timing only (no lyrics in the score yet)',
+};
+
+function baseLine(used, sentScore, meta) {
   const bars = Number(used.bars);
   const count = Number.isFinite(bars) ? `${bars} bar${bars === 1 ? '' : 's'}, ` : '';
-  const words = used.words === true ? 'with words' : 'timing only';
+  const words = WORDS_PHRASE[used.wordsReason] ?? (used.words === true ? 'with words' : 'timing only');
   const reduced = Array.isArray(used.reduced) && used.reduced.length
     ? `, ${used.reduced.map((r) => REDUCTION_WORDS[r] ?? r).join(', ')}`
     : '';
   const unmeasured = Array.isArray(sentScore?.notes) && sentScore.notes.some((n) => String(n).startsWith('NO_PEAKS'))
     ? '; some stems not measured'
     : '';
-  return `Read the Living Score: ${count}${words}${reduced}${unmeasured}.`;
+  const sentTo = meta?.privacy?.wordsSent === true
+    ? ` Lyrics were sent to ${meta.model ? `the model ${meta.model}` : 'the model'}.`
+    : '';
+  return `Read the Living Score: ${count}${words}${reduced}${unmeasured}.${sentTo}`;
 }
 
 const roundTo = (n, places = 1) => Math.round(n * 10 ** places) / 10 ** places;

@@ -475,7 +475,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
   /** idea: { fields, before: Map, last: Map, touched: Set, hearing: 'idea'|'mine'|'kept', spec? } */
   let idea = null;
   const fetcher = fetchImpl ?? session.deps?.fetchImpl ?? ((...a) => fetch(...a));
-  const conv = { spec: null, analyses: {}, sources: null, wait: null, busy: false, model: null, absorbed: null, pending: null, mode: 'jam', harmony: null, decks: null, epoch: 0, turn: 0, loadAbort: null, confirm: null, cards: new Set(), statusOwner: null, turnAbort: null, turnMeta: null, scoreUsed: null, scoreSent: null, thinkingModel: '', writeError: null };
+  const conv = { spec: null, analyses: {}, sources: null, wait: null, busy: false, model: null, absorbed: null, pending: null, mode: 'jam', harmony: null, decks: null, epoch: 0, turn: 0, loadAbort: null, confirm: null, cards: new Set(), statusOwner: null, turnAbort: null, turnMeta: null, scoreUsed: null, scoreMeta: null, scoreSent: null, thinkingModel: '', writeError: null };
 
   function captureAuthority() {
     const { turn, epoch, mode } = conv;
@@ -538,7 +538,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
   // onSubmit / onUrgent: the chat owns the form and the urgent phrases (stop,
   // cancel, stop everything); these two are what it calls. Both are declared below.
   const chat = mountChat({
-    fetchJson: (url) => json(url), onStop: () => stopTurn(), onAnnounce,
+    fetchJson: (url, init) => json(url, init), onStop: () => stopTurn(), onAnnounce,
     onSubmit: (text) => submitText(text), onUrgent: (kind) => onUrgent(kind),
   });
   const { input, send, form: talk, log } = chat;
@@ -611,7 +611,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
   /** `owner` (an operation's guard) is remembered so only it may clear its own words. */
   /** The Living Score for a request body, built at send time (never cached); {} when there is none. */
   function scoreField() {
-    const score = producerScoreFor(session, { peaksFor, wordsFor, ...scoreDeps });
+    const score = producerScoreFor(session, { peaksFor, wordsFor, includeWords: (chat.privacy?.() ?? 'off') !== 'off', ...scoreDeps });
     conv.scoreSent = { score, noClips: session.state.clips.length === 0 };
     return score ? { score } : {};
   }
@@ -2759,6 +2759,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     conv.asking = false;
     if (guard.status() === 'retired') return true;
     conv.scoreUsed = answer?.scoreUsed ?? null;
+    conv.scoreMeta = { privacy: answer?.privacy ?? null, model: typeof answer?.model === 'string' ? answer.model : (answer?.model?.name ?? '') };
     adoptSources(answer); // the server may have minted or retired handles
     // Which model answered, how it thought and how long it took: shown small under the turn.
     const answeredBy = typeof answer?.model === 'string' ? answer.model : (answer?.model?.name ?? pick.model);
@@ -3834,6 +3835,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     conv.turnAbort = auth.abort;
     conv.turnMeta = null;
     conv.scoreUsed = null;
+    conv.scoreMeta = null;
     conv.scoreSent = null;
     sync();
     line('you', wait.message, 'is-continued');
@@ -3853,7 +3855,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
         conv.asking = false;
         sync();
         chat.finishTurn(conv.turnMeta);
-        chat.noteScore(scoreUsedLine(conv.scoreUsed, conv.scoreSent ?? undefined));
+        chat.noteScore(scoreUsedLine(conv.scoreUsed, conv.scoreSent ?? undefined, conv.scoreMeta ?? undefined));
       }
     }
   }
@@ -4030,6 +4032,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     const compose = captureCompose(conv.turnAbort);
     conv.turnMeta = null;
     conv.scoreUsed = null;
+    conv.scoreMeta = null;
     conv.scoreSent = null;
     conv.asking = true;
     conv.thinkingModel = chat.selection().model || conv.model?.model || '';
@@ -4134,6 +4137,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
             method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ message, project, ...scoreField() }),
           });
           conv.scoreUsed = classified?.scoreUsed ?? null;
+          conv.scoreMeta = { privacy: classified?.privacy ?? null, model: typeof classified?.model === 'string' ? classified.model : (classified?.model?.name ?? '') };
           if (!authority.current()) {
             answer('The decks are yours, so I have not placed it.');
             return;
@@ -4167,6 +4171,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
         signal: conv.turnAbort?.signal,
       });
       conv.scoreUsed = modelAnswer?.scoreUsed ?? null;
+      conv.scoreMeta = { privacy: modelAnswer?.privacy ?? null, model: typeof modelAnswer?.model === 'string' ? modelAnswer.model : (modelAnswer?.model?.name ?? '') };
       if (!sameProject()) return;
       await analysesFor(groups);
       if (!sameProject()) return;
@@ -4186,7 +4191,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
         conv.asking = false;
         sync();
         chat.finishTurn(conv.turnMeta);
-        chat.noteScore(scoreUsedLine(conv.scoreUsed, conv.scoreSent ?? undefined));
+        chat.noteScore(scoreUsedLine(conv.scoreUsed, conv.scoreSent ?? undefined, conv.scoreMeta ?? undefined));
         if (conv.askedModel) { conv.askedModel = false; void refreshModel(); }
       }
     }

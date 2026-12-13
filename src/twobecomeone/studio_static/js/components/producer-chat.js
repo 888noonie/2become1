@@ -39,6 +39,22 @@ export function classifyUrgent(text) {
   return URGENT.get(t) ?? null;
 }
 
+/** The three lyrics settings, in the order shown. Values are what the server takes. */
+export const PRIVACY_CHOICES = [
+  { value: 'off', label: 'Timing only' },
+  { value: 'local', label: 'Local models only' },
+  { value: 'local-cloud', label: 'Local and cloud' },
+];
+
+const PRIVACY_EXPLAIN = {
+  off: 'Only timing and levels go to the model. No lyrics. Audio never leaves this computer.',
+  local: 'Lyrics and timing may go to a model running on this computer. Cloud models get timing only. Audio never leaves this computer.',
+  'local-cloud': 'Lyrics and timing may go to the model you choose, including cloud models. Audio never leaves this computer.',
+};
+
+/** The one plain line under the control for a setting. */
+export function privacyExplain(value) { return PRIVACY_EXPLAIN[value] ?? PRIVACY_EXPLAIN.off; }
+
 const MODEL_KEY = 'twobecomeone.producer.model';
 const THINK_KEY = 'twobecomeone.producer.think';
 
@@ -119,7 +135,7 @@ function recall(key) {
 
 /**
  * @param {object} o
- * @param {(url: string) => Promise<any>} o.fetchJson  GET a JSON route (the model list)
+ * @param {(url: string, init?: object) => Promise<any>} o.fetchJson  a JSON route (the model list; GET/PUT of the lyrics setting)
  * @param {() => void} [o.onStop]  the Stop button
  * @param {(text: string) => void} [o.onAnnounce]
  * @param {(text: string) => void} [o.onSubmit]  a non-urgent message sent while NOT busy. When given, the chat owns the form's submit.
@@ -131,6 +147,8 @@ export function mountProducerChat({ fetchJson, onStop = () => {}, onAnnounce = (
     models: null, // the server's list, or null while unknown
     defaultName: null, failure: '', requested: false, loaded: false,
     model: recall(MODEL_KEY) || '', think: recall(THINK_KEY) || 'off',
+    // null until the server has answered: the control shows no choice rather than a guess.
+    privacy: null, privacyRequested: false, privacySaving: false,
     tried: new Set(), busy: false, startedAt: 0, thinkingModel: '', timer: null,
   };
 
@@ -141,6 +159,21 @@ export function mountProducerChat({ fetchJson, onStop = () => {}, onAnnounce = (
   thinkLabel.hidden = true;
   const modelNote = h('p', { class: 'daw__hint daw__chat-note', role: 'status' });
   const options = h('div', { class: 'daw__chat-options' }, [modelLabel, thinkLabel]);
+
+  // Lyrics to the model. The owner's setting lives on the server (GET/PUT
+  // /api/producer/privacy) and is never part of a Producer request body: the
+  // server decides, per request, against the model actually used.
+  const privacyId = `daw-chat-privacy-${Math.random().toString(36).slice(2, 8)}`;
+  const privacyButtons = PRIVACY_CHOICES.map((c) => h('button', {
+    type: 'button', class: 'daw__chat-seg', text: c.label, 'aria-pressed': 'false', dataset: { value: c.value },
+  }));
+  const privacyGroup = h('div', { class: 'daw__chat-segs', role: 'group', 'aria-labelledby': `${privacyId}-label`, 'aria-describedby': `${privacyId}-note` }, privacyButtons);
+  const privacyExplainEl = h('p', { class: 'daw__hint daw__chat-privacy-explain', id: `${privacyId}-note`, text: 'Reading your lyrics setting… Until then, timing only.' });
+  const privacyStatus = h('p', { class: 'daw__hint daw__chat-note daw__chat-privacy-status', role: 'status' });
+  const privacyBox = h('div', { class: 'daw__chat-privacy' }, [
+    h('span', { class: 'daw__chat-label', id: `${privacyId}-label`, text: 'Lyrics to the model' }),
+    privacyGroup, privacyExplainEl, privacyStatus,
+  ]);
 
   const log = h('ol', { class: 'daw__talk-log', role: 'log', 'aria-live': 'polite', 'aria-relevant': 'additions text', 'aria-label': 'Conversation with the Producer' });
   const thinkingText = h('span', { class: 'daw__chat-thinking-text' });
@@ -158,7 +191,7 @@ export function mountProducerChat({ fetchJson, onStop = () => {}, onAnnounce = (
   const urgentStop = h('button', { type: 'button', class: 'button daw__chat-urgent-stop', text: 'Stop', 'aria-label': 'Stop playback', title: 'Stop playback. The Producer keeps working on its idea.' });
   const form = h('form', { class: 'daw__talk', 'aria-label': 'Talk to the Producer', 'aria-busy': 'false' }, [input, send, urgentStop]);
 
-  const root = h('div', { class: 'daw__chat' }, [log, options, modelNote, thinking, form]);
+  const root = h('div', { class: 'daw__chat' }, [log, options, modelNote, privacyBox, thinking, form]);
 
   // Enter sends, Shift+Enter is a new line. The Arrangement's own shortcuts
   // ignore a focused text field (arrangement-panel `typing`), so Space and
@@ -239,6 +272,34 @@ export function mountProducerChat({ fetchJson, onStop = () => {}, onAnnounce = (
 
   drawModels();
 
+  function drawPrivacy() {
+    for (const b of privacyButtons) b.setAttribute('aria-pressed', b.dataset.value === state.privacy ? 'true' : 'false');
+    privacyExplainEl.textContent = state.privacy === null ? 'Reading your lyrics setting… Until then, timing only.' : privacyExplain(state.privacy);
+    privacyBox.dataset.loaded = state.privacy === null ? 'false' : 'true';
+  }
+  const knownPrivacy = (v) => PRIVACY_CHOICES.some((c) => c.value === v);
+  async function choosePrivacy(value) {
+    if (state.privacySaving || value === state.privacy || !knownPrivacy(value)) return;
+    const before = state.privacy;
+    state.privacy = value;
+    state.privacySaving = true;
+    privacyStatus.textContent = '';
+    drawPrivacy();
+    try {
+      const body = await fetchJson('/api/producer/privacy', { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ lyrics: value }) });
+      if (body && knownPrivacy(body.lyrics)) state.privacy = body.lyrics;
+      privacyStatus.textContent = `Saved: ${PRIVACY_CHOICES.find((c) => c.value === state.privacy).label}.`;
+    } catch (err) {
+      state.privacy = before;
+      privacyStatus.textContent = `Could not save that choice (${clip(err?.message || 'no answer', 160)}). It is still ${before === null ? 'Timing only until your setting is read' : PRIVACY_CHOICES.find((c) => c.value === before).label}.`;
+    } finally {
+      state.privacySaving = false;
+      drawPrivacy();
+      for (const b of privacyButtons) b.disabled = state.busy;
+    }
+  }
+  for (const b of privacyButtons) b.addEventListener('click', () => { void choosePrivacy(b.dataset.value); });
+
   function tick() {
     const seconds = Math.max(0, Math.floor((Date.now() - state.startedAt) / 1000));
     thinkingText.textContent = `Thinking… ${state.thinkingModel ? `${state.thinkingModel} · ` : ''}${seconds} s`;
@@ -250,6 +311,7 @@ export function mountProducerChat({ fetchJson, onStop = () => {}, onAnnounce = (
     selection() { return { model: state.model, think: thinkChoices(chosenModel()).some((c) => c.value === state.think) ? state.think : 'off' }; },
     /** The model list, fetched once the panel is first shown. A failure keeps the default usable. */
     async ensureModels() {
+      void api.ensurePrivacy();
       if (state.requested) return;
       state.requested = true;
       try {
@@ -265,6 +327,22 @@ export function mountProducerChat({ fetchJson, onStop = () => {}, onAnnounce = (
         modelNote.textContent = `The model list is not available (${clip(err?.message || 'no answer', 160)}). The default model is still used.`;
       }
       drawModels();
+    },
+    /** The loaded lyrics setting: 'off', 'local' or 'local-cloud'. 'off' until the server has said otherwise. */
+    privacy: () => state.privacy ?? 'off',
+    /** Read the saved setting once, when the panel is first shown. A failure keeps the safe default. */
+    async ensurePrivacy() {
+      if (state.privacyRequested) return;
+      state.privacyRequested = true;
+      try {
+        const body = await fetchJson('/api/producer/privacy');
+        if (body && knownPrivacy(body.lyrics) && !state.privacySaving) state.privacy = body.lyrics;
+        else if (!body || !knownPrivacy(body.lyrics)) state.privacy = 'off';
+      } catch (err) {
+        state.privacy = 'off';
+        privacyStatus.textContent = `The lyrics setting could not be read (${clip(err?.message || 'no answer', 160)}). Timing only is used.`;
+      }
+      drawPrivacy();
     },
     /** A turn on `name` worked: it is "tested" from now on in this session. */
     markTried(name) {
@@ -283,6 +361,7 @@ export function mountProducerChat({ fetchJson, onStop = () => {}, onAnnounce = (
       form.setAttribute('aria-busy', busy ? 'true' : 'false');
       modelSelect.disabled = busy;
       thinkSelect.disabled = busy;
+      for (const b of privacyButtons) b.disabled = busy || state.privacySaving;
       thinking.hidden = !busy;
       if (busy) {
         if (!was) state.startedAt = Date.now();
