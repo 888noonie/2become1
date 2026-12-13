@@ -32,7 +32,9 @@ export function timedWords(text) {
   });
 }
 
-export function lyricControls(session, json, offerPlan) {
+// `score` is the Living Score controller (open(), subscribe(fn), info()); the Arrangement panel
+// puts it on the session as `session.livingScore`, so the Producer mount needs no new parameter.
+export function lyricControls(session, json, offerPlan, score = null) {
   const button = (text, onclick) => h('button', { type: 'button', class: 'button', text, onclick });
   const select = h('select', { 'aria-label': 'Lead vocal clip', style: { width: '100%' } });
   const note = h('p', { class: 'daw__ins-sub', role: 'status' });
@@ -128,6 +130,12 @@ export function lyricControls(session, json, offerPlan) {
       result.textContent = plan.commands.length ? offerPlan(plan) : plan.lines.join(' ');
     } catch (err) { result.textContent = err.message; }
   }
+  const living = () => score ?? session.livingScore ?? null;
+  const scoreNote = h('p', { class: 'daw__ins-sub', role: 'status' });
+  const scoreButton = button('Open Living Score', () => { living()?.open(); });
+  const showScore = info => { scoreNote.textContent = info.text; };
+  const hostScore = living();
+  if (hostScore) { showScore(hostScore.info()); hostScore.subscribe(showScore); } else { scoreButton.disabled = true; scoreNote.textContent = 'The Living Score is not available here: it opens from the Arrangement.'; }
   const actions = (...nodes) => h('div', { class: 'daw__ins-actions' }, nodes);
   const root = h('details', { class: 'daw__lyric-controls' }, [
     h('summary', { text: 'Lyric Lens' }),
@@ -137,6 +145,7 @@ export function lyricControls(session, json, offerPlan) {
       h('p', { text: 'One word per line with start and end in original file seconds. Saving replaces the transcript for this vocal across projects.' }),
       editor, save]),
     actions(button('Lead & backing', () => propose('lead')), button('Duet', () => propose('duet'))), result,
+    h('div', { class: 'daw__score-launch' }, [scoreButton, scoreNote]),
   ]);
   let signature;
   function sync() {
