@@ -328,6 +328,20 @@ def _lyric_summary(words: list[dict]) -> dict | None:
     }
 
 
+def _reslice_lyrics(sections: list[dict], words: list[dict]) -> list[list[dict]]:
+    """Set every section's ``lyrics`` summary from ``words``; the one slicer.
+
+    Returns the words that fell inside each section, in section order, so a
+    caller that also needs tokens (the labelling pass) does not slice twice.
+    The analysis and a Lens transcript both use this, so a section summary is
+    derived the same way whichever word list wins.
+    """
+    slices = [_words_between(words, s["startSec"], s["endSec"]) for s in sections]
+    for section, mine in zip(sections, slices):
+        section["lyrics"] = _lyric_summary(mine)
+    return slices
+
+
 def _jaccard(a: list[str], b: list[str]) -> float:
     sa, sb = set(a), set(b)
     return len(sa & sb) / len(sa | sb) if sa and sb else 0.0
@@ -566,10 +580,8 @@ def analyse(
             lyric_note = f"transcription unavailable: {type(exc).__name__}"
         finally:
             vocals_16k = None
-    for g in segs:
-        mine = _words_between(words, g["startSec"], g["endSec"])
+    for g, mine in zip(segs, _reslice_lyrics(segs, words)):
         g["_tokens"] = [t for w in mine for t in _tokens(w["w"])]
-        g["lyrics"] = _lyric_summary(mine)
     _label_sections(segs, len(words) >= 6)
     for g in segs:
         del g["_tokens"], g["_recur"], g["_rep"]
@@ -787,6 +799,49 @@ def _stem_rate(service, stem_set_id: str | None) -> int | None:
         return None
 
 
+def _with_lens_words(service, analysis: dict, env: dict | None = None) -> dict:
+    """The Lyric Lens transcript for this vocal, when the Lens has one.
+
+    ``stem_lyrics.stored_words`` is read-only, so this never transcribes. The
+    words are the owner's override or the cached transcription of this exact
+    vocal file and model, and every section's summary is re-derived from them
+    with the analysis's own slicer. Only the copy returned to the caller
+    carries them: the listening cache file keeps the words it heard.
+    """
+    out = dict(analysis)
+    out["wordsSource"] = "listening"
+    stem_set_id = analysis.get("stemSetId")
+    if not isinstance(stem_set_id, str) or not stem_set_id:
+        return out
+    from . import stem_lyrics  # stem_lyrics imports this module
+
+    try:
+        found = stem_lyrics.stored_words(service, stem_set_id, env=env)
+    except Exception:  # noqa: BLE001 - Lens words are optional evidence
+        found = None
+    if not found or not found[0]:
+        return out
+    words, who = found
+    # A machine Lens transcript under the six-word floor never replaces a
+    # listening transcript that has words: the Producer must not lose a line
+    # it could find a moment ago. The owner's words always win.
+    if who == "computed" and len(words) < 6 and len(words) < len(analysis.get("words") or []):
+        return out
+    out["words"] = words
+    out["sections"] = [dict(section) for section in analysis.get("sections") or []]
+    _reslice_lyrics(out["sections"], words)
+    # The Producer reads ``lyrics.available`` before it offers heard words or
+    # a lyric search, so it follows the words that won, not the listening run.
+    # Six words is a confidence floor for a machine transcript. Words the owner
+    # typed are certain however short: "I love you" is a lyric.
+    out["lyrics"] = {**(analysis.get("lyrics") or {}),
+                     "available": who == "owner" or len(words) >= 6
+                     or bool((analysis.get("lyrics") or {}).get("available")),
+                     "note": "words from the Lyric Lens"}
+    out["wordsSource"] = f"lens-{who}"
+    return out
+
+
 def for_track(service, track_id: str, *, compute: bool, env: dict | None = None) -> dict | None:
     """The cached analysis (with the musician's corrections), computing it if asked."""
     store = ListeningStore(Path(service.data_dir) / "listening")
@@ -809,6 +864,9 @@ def for_track(service, track_id: str, *, compute: bool, env: dict | None = None)
     analysis["trackId"] = track_id
     analysis["title"] = track.get("name")
     corrected = apply_corrections(analysis, store.corrections(sha))
+    # The Lens's own words, never the listening cache's, so a correction saved
+    # after the analysis was computed is seen on this read without recomputing.
+    corrected = _with_lens_words(service, corrected, env)
     # The effective key is already on the track. Attach it when the document
     # is read so a cached analysis can be compared without being recomputed.
     key = effective_key_name(track)
