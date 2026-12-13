@@ -43,11 +43,38 @@ mkdirSync(SHOTS, { recursive: true });
 if (!existsSync(SRC)) throw new Error(`No QA data at ${SRC}`);
 if (PORT === 8765) throw new Error('Never port 8765.');
 
-// ---- phrases with real gaps, in ABSOLUTE stem seconds (the bring-in below uses a 30 s start) ----
-// The call voice sings 2.4 s phrases every 12 s; the answer voice sits in the gaps.
-const phrase = (start, text) => text.split(' ').map((w, i) => ({ w, start: +(start + i * 0.6).toFixed(2), end: +(start + i * 0.6 + 0.5).toFixed(2), p: 0.92 }));
-const CALL_WORDS = [30, 42, 54, 66, 78].flatMap((t, i) => phrase(t, ['I remember how', 'the light came in', 'we were never lost', 'hold the line now', 'until the end'][i]));
-const ANSWER_WORDS = [34, 46, 58, 70].flatMap((t, i) => phrase(t, ['carry me home', 'I will follow', 'where you go', 'one more time'][i]));
+// ---- phrases in ABSOLUTE stem seconds, matched to where the QA vocals REALLY sound ----
+// Measured with ffmpeg silencedetect (-48 dB, 0.5 s) over 30-90 s of each vocal stem:
+//   Midnight Circuit sings 35.0-39.8, 45.0-49.8 and 55.0-90 continuously.
+//   Paper Lanterns sings 30.0-34.56, 40.0-46.0 and 51.43-90 continuously.
+// Midnight Circuit has more phrases, so it is the call voice by the engine's default.
+// The two voices interlock, so the only stretch where both are measured silent is 49.8-51.43 s,
+// right after the call's "we were never lost" phrase. The engine must find that opening, and
+// the one answer short enough to fit it is a two-word phrase sung by Paper Lanterns at 75 s, far
+// from the opening (so it is not a repeat). A transcript that disagreed with the audio would
+// make the engine decline honestly ("another voice was still sounding"), as it did before.
+const span = (start, end, text) => {
+  const ws = text.split(' ');
+  const step = (end - start) / ws.length;
+  return ws.map((w, i) => ({ w, start: +(start + i * step).toFixed(2), end: +(start + (i + 1) * step - 0.04).toFixed(2), p: 0.92 }));
+};
+const CALL_WORDS = [
+  ...span(35.0, 39.8, 'I remember how the light came in'),
+  ...span(45.0, 49.8, 'we were never lost in the dark'),
+  ...span(55.0, 60.0, 'hold the line now until the end'),
+  ...span(60.7, 66.0, 'of every road we know'),
+  ...span(66.7, 72.0, 'and the city lights keep turning'),
+  ...span(72.7, 78.0, 'over and over in the rain'),
+  ...span(78.7, 84.0, 'so we drive until the morning'),
+  ...span(84.7, 90.0, 'comes to find us here'),
+];
+const ANSWER_WORDS = [
+  ...span(30.0, 34.56, 'paper lanterns in the sky'),
+  ...span(40.0, 46.0, 'we were young and we were free'),
+  ...span(51.43, 74.0, 'every night we lit a light and let it go above the water where the river bends'),
+  ...span(75.0, 75.7, 'hold on'),
+  ...span(76.8, 90.0, 'we will follow where the lanterns go tonight'),
+];
 
 let server = null;
 let serverLog = '';
