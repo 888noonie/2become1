@@ -523,9 +523,9 @@ def test_the_models_route_reports_the_daemons_reason(client, monkeypatch):
 
 
 def _recorder(seen: dict):
-    def fake_run(message, project, history, *, service, model=None, think="off"):
+    def fake_run(message, project, history, *, service, model=None, think="off", score=None):
         seen.update(message=message, project=project, history=history,
-                    service=service, model=model, think=think)
+                    service=service, model=model, think=think, score=score)
         return {"reply": "ok", "steps": [], "actions": [], "notes": [], "refused": [],
                 "model": {"name": model}}
     return fake_run
@@ -534,12 +534,14 @@ def _recorder(seen: dict):
 def test_the_agent_route_passes_the_model_thinking_and_history(client, monkeypatch):
     seen: dict = {}
     monkeypatch.setattr(producer_agent, "run", _recorder(seen))
+    score = {"v": "sm1", "bars": 4, "cellBars": 1, "lanes": []}
     body = {
         "message": "mute B drums",
         "project": {"lanes": []},
         "history": [{"role": "musician", "text": "an earlier request"}],
         "model": "gpt-oss:20b-cloud",
         "think": "high",
+        "score": score,
     }
     res = client.post("/api/producer/agent", json=body)
     assert res.status_code == 200, res.text
@@ -547,6 +549,7 @@ def test_the_agent_route_passes_the_model_thinking_and_history(client, monkeypat
     assert seen["history"] == [{"role": "musician", "text": "an earlier request"}]
     assert seen["model"] == "gpt-oss:20b-cloud"
     assert seen["think"] == "high"
+    assert seen["score"] == score, "the optional Living Score reaches the Selector"
     assert seen["service"] is not None
 
 
@@ -601,7 +604,8 @@ def test_history_is_validated_on_the_agent_route(client, monkeypatch):
 def test_the_listening_room_route_still_accepts_its_history(client, monkeypatch):
     seen: dict = {}
 
-    def fake_converse(message, project, analyses, history=None, *, model=None, think="off"):
+    def fake_converse(message, project, analyses, history=None, *, model=None, think="off",
+                       score=None):
         seen.update(message=message, history=history, model=model, think=think)
         return {"intent": {"action": "answer", "reply": "OK."}}
 
@@ -618,7 +622,8 @@ def test_the_listening_room_route_still_accepts_its_history(client, monkeypatch)
 def test_the_converse_route_passes_the_chosen_model_and_think(client, monkeypatch):
     seen: dict = {}
 
-    def fake_converse(message, project, analyses, history=None, *, model=None, think="off"):
+    def fake_converse(message, project, analyses, history=None, *, model=None, think="off",
+                       score=None):
         seen.update(message=message, model=model, think=think)
         return {"intent": {"action": "answer", "reply": "OK."}}
 

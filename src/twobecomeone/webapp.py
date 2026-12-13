@@ -27,7 +27,7 @@ from .common import NotFoundError, UserError
 from .contracts import TERMINAL_JOB_STATES
 from .http_safety import RequestSafetyMiddleware
 from .arrangements import ArrangementStore
-from . import listening, producer_agent, producer_brain, stem_lyrics
+from . import listening, producer_agent, producer_brain, producer_score, stem_lyrics
 from .chorus_fit import rank_fit
 from .studio import RenderOptions, StudioService
 
@@ -296,6 +296,9 @@ class ConverseBody(BaseModel):
     history: list[ProducerHistoryItem] = Field(default_factory=list, max_length=16)
     model: str | None = Field(default=None, max_length=200)
     think: Literal["off", "on", "low", "medium", "high"] = "off"
+    # The browser's compact Living Score ("sm1"). Optional, size-checked and
+    # sanitized by the Producer itself; creative accepts and ignores it.
+    score: dict[str, Any] | None = None
 
 
 class ChorusFitSection(BaseModel):
@@ -816,6 +819,8 @@ def create_app(data_dir: str | Path | None = None, *, bind_host: str | None = No
         (``classify_creative`` reads ``config()``): it is the arrangement's
         fixed move router, not the conversation, so it does not honour
         ``body.model``/``body.think``. Those controls belong to the chat.
+        It accepts ``body.score`` and ignores it: this route already refuses a
+        cloud model and reads one sentence, so no score is ever sent onward.
         """
         try:
             return producer_brain.classify_creative(body.message)
@@ -826,6 +831,9 @@ def create_app(data_dir: str | Path | None = None, *, bind_host: str | None = No
 
     @app.post("/api/producer/converse")
     def producer_converse(body: ConverseBody):
+        # The request budget first: an oversized score is refused before any
+        # analysis work or model call, with 413 / SCORE_TOO_LARGE.
+        producer_score.enforce_size(body.score)
         analyses = {}
         for key, group in (body.project.get("groups") or {}).items():
             if key in ("A", "B") and isinstance(group, dict) and isinstance(group.get("trackId"), str):
@@ -834,7 +842,7 @@ def create_app(data_dir: str | Path | None = None, *, bind_host: str | None = No
             return producer_brain.converse(
                 body.message, body.project, analyses,
                 [item.model_dump() for item in body.history],
-                model=body.model, think=body.think,
+                model=body.model, think=body.think, score=body.score,
             )
         except producer_brain.ProducerUnavailable as exc:
             err = UserError(str(exc), code=exc.code)
@@ -851,10 +859,11 @@ def create_app(data_dir: str | Path | None = None, *, bind_host: str | None = No
         The server never edits a project. Actions are validated here and the
         browser carries them out through the musician's own paths.
         """
+        producer_score.enforce_size(body.score)
         try:
             return producer_agent.run(
                 body.message, body.project, [item.model_dump() for item in body.history],
-                service=service, model=body.model, think=body.think,
+                service=service, model=body.model, think=body.think, score=body.score,
             )
         except producer_brain.ProducerUnavailable as exc:
             err = UserError(str(exc), code=exc.code)

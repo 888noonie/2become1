@@ -102,7 +102,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Callable
 
-from . import listening, matching, producer_brain
+from . import listening, matching, producer_brain, producer_score
 from .common import UserError
 
 QUAD = ("vocals", "drums", "bass", "other")
@@ -248,6 +248,21 @@ def _limit(value: Any, default: int = MAX_RESULTS) -> int:
     if number is None:
         return default
     return max(1, min(MAX_RESULTS, int(number)))
+
+
+def _whole_int(value: Any) -> int | None:
+    """A whole number from a tool argument, or None. Strings like "9" are read."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, str):
+        try:
+            value = float(value.strip())
+        except ValueError:
+            return None
+    if not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    return int(number) if math.isfinite(number) and number.is_integer() else None
 
 
 def _slug(name: Any) -> str:
@@ -580,10 +595,12 @@ def _schema_problem(schema: Any, value: Any, path: str = "") -> str | None:
 
 
 def _lane_id(index: int) -> str:
-    """The control name of a lane position: 0-3 are A1-A4, 4-7 are B1-B4."""
-    if 0 <= index < 8:
-        return f"{'A' if index < GROUP_BASE['B'] else 'B'}{index % 4 + 1}"
-    return f"L{index + 1}"
+    """The control name of a lane position: 0-3 are A1-A4, 4-7 are B1-B4.
+
+    The Living Score names lanes through this same function, so the model sees
+    one set of ids in the SESSION and in its tool results.
+    """
+    return producer_score.lane_id(index)
 
 
 def _clip_span(clip: dict, beats_per_bar: float) -> tuple[float | None, float | None]:
@@ -629,7 +646,7 @@ _PROPOSE_PROPERTIES: dict[str, Any] = {
 }
 
 
-def tool_schemas(sources: list[str] | None = None) -> list[dict]:
+def tool_schemas(sources: list[str] | None = None, *, score: bool = False) -> list[dict]:
     """The tools exactly as they are sent to the model (OpenAI-style functions).
 
     ``search_library``, ``match_tracks``, ``compatibility``, ``track_sections``,
@@ -643,6 +660,8 @@ def tool_schemas(sources: list[str] | None = None) -> list[dict]:
     ``sources`` is this session's live handle list (``S1``, ``S2`` ...). The
     ``source`` and ``section`` enums name the real handles plus the bank
     aliases ``A``/``B``, exactly as section, clip and lane ids are enumerated.
+    ``score`` offers ``read_score`` only when this turn has a Living Score to
+    read; with none, the tool list is exactly the documented one.
     """
     handles = [handle for handle in (sources or []) if isinstance(handle, str)]
     source_choices = [*handles, *GROUPS]
@@ -707,6 +726,24 @@ def tool_schemas(sources: list[str] | None = None) -> list[dict]:
                 "track_id": {"type": "string"},
             }, "required": ["track_id"]}},
         },
+        *([{
+            "type": "function", "function": {
+                "name": "read_score",
+                "description": (
+                    "Read the session's Living Score for a bar range. Read-only. It is an "
+                    "estimate from the arrangement's own peaks and project state, never a "
+                    "listening judgement: one level digit and one activity digit per bar "
+                    "for every lane (0-9; '.' means no clip), plus the phrases and the free "
+                    "space that touch those bars. Use it for what is where, what is sparse "
+                    "or busy, and where a lane has room. At most 32 bars per call."
+                ),
+                "parameters": {"type": "object", "properties": {
+                    "from_bar": {"type": "integer",
+                                 "description": "First bar (1-based; default 1)."},
+                    "to_bar": {"type": "integer",
+                               "description": "Last bar (1-based; default the end of the song)."},
+                }, "additionalProperties": False}},
+        }] if score else []),
         {"type": "function", "function": {
             "name": "bring_in",
             "description": (
@@ -867,6 +904,11 @@ class _Loop:
         self.env = env
         self.opener = opener
         self.started = time.monotonic()
+        # The Living Score this turn may read, already sanitized with the rule
+        # above (so the tool route never carries phrase text). ``session`` is
+        # the exact SESSION text the model was given, reported back verbatim.
+        self.score: dict | None = None
+        self.session = ""
         self.steps: list[dict] = []
         self.brought: list[dict] = []
         self.proposed: dict | None = None
@@ -1034,6 +1076,7 @@ class _Loop:
             session, _vocab = producer_brain.describe(
                 listed, self.analyses_for(self.project),
                 include_words=bool(self.cfg.get("heardWords")),
+                score=self.score,
             )
         except (KeyError, TypeError, ValueError):
             session = "PROJECT: the session could not be described."
@@ -1060,6 +1103,8 @@ class _Loop:
             note = f"\n({omitted} more {noun} not listed here.)"
             if len(session) + len(note) <= MAX_SESSION_CHARS:
                 session += note
+        # Exactly what the model was told: the response reports this verbatim.
+        self.session = session
         return session
 
     # ------------------------------------------------------------ sources
@@ -1775,6 +1820,7 @@ class _Loop:
             "match_tracks": self._match_tracks,
             "compatibility": self._compatibility,
             "track_sections": self._track_sections,
+            "read_score": self._read_score,
             "stem_passages": self._passages,
             "bring_in": self._bring_in,
             "propose": self._propose,
@@ -1867,6 +1913,23 @@ class _Loop:
         self.steps.append(step)
 
     # ------------------------------------------------------------ read tools
+
+    def _read_score(self, args: dict) -> tuple[dict, str]:
+        """The Living Score for one bar window. Read-only, sanitized input only.
+
+        The answer is the browser's own reading: no timing or activity is
+        computed here, and the bars named are 1-based as a person counts them.
+        """
+        if not self.score:
+            raise _ToolError(
+                "there is no score in this session: the browser did not send one, "
+                "so nothing is known about lane levels or activity"
+            )
+        from_bar = _whole_int(args.get("from_bar"))
+        to_bar = _whole_int(args.get("to_bar"))
+        payload = producer_score.window(self.score, from_bar, to_bar)
+        summary = (f"Read the estimated score for bars {payload['fromBar']}-{payload['toBar']}")
+        return payload, summary
 
     @staticmethod
     def _match_stems(item: dict) -> list[dict]:
@@ -2521,6 +2584,10 @@ class _Loop:
             "refused": standing,
             "think": think_label,
             "seconds": seconds,
+            # Exactly the SESSION text the model was given, and the short
+            # summary of the Living Score block inside it (None without one).
+            "context": self.session,
+            "scoreUsed": producer_score.used(self.score),
             "model": {
                 "provider": self.cfg["provider"],
                 "name": self.cfg["model"],
@@ -2701,13 +2768,19 @@ def run(
     opener: Callable[..., Any] | None = None,
     env: Mapping[str, str] | None = None,
     timeout_s: float | None = None,
+    score: dict | None = None,
 ) -> dict:
     """Answer one request with at most six model rounds and validated actions.
 
     ``service`` is the Studio service, so the read tools call the same code as
     the HTTP routes and nothing is fetched over the network except the model
     daemon on loopback.
+
+    ``score`` is the browser's Living Score (``sm1``). It is size-checked
+    before any model is chosen, then sanitized with this route's own rule,
+    which never carries phrase text: the tool route never sends heard words.
     """
+    producer_score.enforce_size(score)
     cfg = _resolve_cfg(model, think, env, opener)
     # The deny check on the EFFECTIVE name, before any /api/chat request, on
     # this route as on converse and creative. The exact 675b ban is absolute.
@@ -2750,6 +2823,10 @@ def run(
         service=service, project=project, cfg=cfg, env=env,
         opener=opener or urllib.request.urlopen,
     )
+    # The tool route refuses heard words whatever the transcript opt-in says,
+    # so the score is sanitized with the loop's own rule: timing only.
+    loop.score = (producer_score.sanitize(score, allow_words=bool(loop.cfg.get("heardWords")))
+                  if score is not None else None)
     if dropped_producer_history:
         loop.early_notes.append(CLOUD_HISTORY_NOTE)
     trio = _named_trio(loop, text)
@@ -2772,7 +2849,8 @@ def run(
         # The source enum is this session's real handles (plus A/B), exactly
         # as section, clip and lane ids are enumerated. A handle minted by an
         # earlier round is offered in the next one.
-        tools = [_TRIO_TOOL] if trio is not None else tool_schemas(loop.source_handles())
+        tools = ([_TRIO_TOOL] if trio is not None
+                 else tool_schemas(loop.source_handles(), score=loop.score is not None))
         eclipse_ready = (trio is None and loop.project.get("eclipseReady") is True
                          and not loop._action_count() and loop.await_analysis is None)
         if eclipse_ready:
