@@ -155,6 +155,136 @@ test('bad input is refused', () => {
   assert.throws(() => explainOpening({ ...m, resolution: 'beat' }, { lane: 0, fromBar: 0, toBar: 1 }), RangeError);
 });
 
+// ---- beat resolution: the opening's exact beats
+const beatLane = (index, role, group, level, density, extra = {}) => ({
+  index,
+  role,
+  track: { name: `L${index}`, group, audible: extra.audible ?? true },
+  clips: extra.clips ?? [{ clipId: `c${index}`, startBeat: 0, endBeat: level.length }],
+  cells: { stepBeats: 1, level: U(level), density: U(density) },
+  phrases: extra.phrases ?? [],
+  onsets: extra.onsets ?? null,
+});
+const beatMatrixOf = (lanes, notes = []) => ({
+  version: SCORE_VERSION,
+  mode: 'arrangement',
+  resolution: 'beat',
+  beatsPerBar: 4,
+  beats: lanes[0].cells.level.length,
+  bars: lanes[0].cells.level.length / 4,
+  lanes,
+  notes,
+});
+const freeA = (over = {}) => beatLane(0, 'vocals', 'A', '8888000088888888', '8888000088888888', {
+  phrases: [{ startBeat: 0, endBeat: 4, text: 'hello world' }],
+  ...over,
+});
+
+test('beat mode: free window, freeBeats, and positions in bar and beat', () => {
+  const m = beatMatrixOf([
+    freeA(),
+    beatLane(1, 'drums', 'A', '7777777777777777', '8888888888888888'),
+    beatLane(3, 'vocals', 'B', '0000000000000000', '0000000000000000', { phrases: [{ startBeat: 0, endBeat: 1, text: 'x' }] }),
+  ]);
+  const { facts, sentence } = explainOpening(m, { lane: 0, fromBeat: 4, toBeat: 8 });
+  assert.equal(facts.kind, 'vocal-opening');
+  assert.equal(facts.fromBeat, 4);
+  assert.equal(facts.toBeat, 8);
+  assert.equal(facts.freeBeats, 4);
+  assert.equal(facts.freeBars, undefined, 'beat facts speak beats, not bars');
+  assert.equal(facts.measuredBeats, 4);
+  assert.equal(facts.uncoveredBeats, 0);
+  assert.equal(facts.measuredFree, true);
+  assert.equal(facts.vocalLanesFree, true);
+  assert.equal(facts.vocalLanesUnmeasured, false);
+  assert.equal(facts.phraseBefore.bar, 1);
+  assert.equal(facts.phraseBefore.beat, 0);
+  assert.equal(facts.phraseBefore.at, 'bar 2');
+  assert.match(sentence, /^Bar 2 to bar 3: room for another singer\./);
+  assert.match(sentence, /the phrase before ends at bar 2/);
+  assert.match(sentence, /B vocals silent \(measured\)/);
+  assert.match(sentence, /drums busy \(level 7, density 8\)/);
+  assert.doesNotMatch(sentence, /sustain|groove/i);
+});
+
+test('beat mode: activity is named at the exact beats', () => {
+  const m = beatMatrixOf([beatLane(0, 'vocals', 'A', '8888088000000000', '8888099000000000'), beatLane(1, 'drums', 'A', '7777777777777777', '8888888888888888')]);
+  const { facts, sentence } = explainOpening(m, { lane: 0, fromBeat: 4, toBeat: 8 });
+  assert.equal(facts.measuredFree, false);
+  assert.equal(facts.kind, 'unknown');
+  assert.match(sentence, /^Bar 2 to bar 3: can't confirm this space\./);
+  assert.match(sentence, /Not measured free: bar 2, beats 2–3 on A vocals have activity\./);
+});
+
+test('beat mode: a half-beat start keeps the Studio wording, and a cross-bar run reads as two positions', () => {
+  const m = beatMatrixOf([beatLane(0, 'vocals', 'A', '8888000000000000', '8888000000000000'), beatLane(1, 'drums', 'A', '7777777777777777', '8888888888888888')]);
+  const free = explainOpening(m, { lane: 0, fromBeat: 7.5, toBeat: 12 });
+  assert.equal(free.facts.freeBeats, 4.5);
+  assert.match(free.sentence, /^Bar 2, beat 4½ to bar 4: room for another singer\./);
+  const busy = explainOpening(beatMatrixOf([beatLane(0, 'vocals', 'A', '0008880000000000', '0008880000000000')]), { lane: 0, fromBeat: 0, toBeat: 8 });
+  assert.match(busy.sentence, /Not measured free: bar 1, beat 4 to bar 2, beat 3 on A vocals have activity\./);
+});
+
+test('beat mode: "." under a clip is unmeasured; with no clip it is uncovered, not unmeasured', () => {
+  const a = beatLane(0, 'vocals', 'A', '888800.0........', '888800.0........', {
+    clips: [{ clipId: 'c0', startBeat: 0, endBeat: 8 }],
+    phrases: [{ startBeat: 0, endBeat: 4, text: 'held' }],
+  });
+  const drums = beatLane(1, 'drums', 'A', '............7777', '............8888', {
+    clips: [{ clipId: 'c1', startBeat: 12, endBeat: 16 }],
+  });
+  const m = beatMatrixOf([a, drums]);
+
+  // Beat 6 is covered by A's clip and has no peaks: unmeasured, never space.
+  const covered = explainOpening(m, { lane: 0, fromBeat: 4, toBeat: 8 });
+  assert.equal(covered.facts.measuredFree, false);
+  assert.ok(covered.facts.notes.some((n) => n.code === 'NO_PEAKS' && n.lane === 0 && n.beats.includes(6)));
+  assert.match(covered.sentence, /no waveform is loaded for bar 2, beat 3 on A vocals/);
+
+  // Beats 8-11 have no clip at all: nothing is placed, so nothing sounds, and
+  // they are NOT called unmeasured. The drums have no clip there either: that is
+  // not a measurement of silence, so it is never called "silent (measured)".
+  const open = explainOpening(m, { lane: 0, fromBeat: 8, toBeat: 12 });
+  assert.equal(open.facts.measuredFree, true);
+  assert.equal(open.facts.kind, 'full-break');
+  assert.equal(open.facts.measuredBeats, 0);
+  assert.equal(open.facts.uncoveredBeats, 4);
+  assert.ok(!open.facts.notes.some((n) => n.code === 'NO_PEAKS' && n.lane === 0));
+  assert.match(open.sentence, /A vocals measures free here \(level 0, density 0\)/);
+  const drumFacts = open.facts.others.find((o) => o.lane === 1);
+  assert.equal(drumFacts.meanLevel, 0);
+  assert.equal(drumFacts.unmeasured, false);
+  assert.equal(drumFacts.measuredBeats, 0);
+  assert.match(open.sentence, /drums has no clip here/);
+  assert.doesNotMatch(open.sentence, /drums silent \(measured\)/);
+  assert.doesNotMatch(open.sentence, /drums not measured/);
+  // Where the drums DO have a measured silent cell, the measured wording stays.
+  const later = explainOpening(beatMatrixOf([a, beatLane(1, 'drums', 'A', '................', '................', {
+    clips: [{ clipId: 'c1', startBeat: 0, endBeat: 16 }],
+  })].map((l, i) => (i === 1 ? { ...l, cells: { ...l.cells, level: U('0000000000000000'), density: U('0000000000000000') } } : l))), { lane: 0, fromBeat: 8, toBeat: 12 });
+  assert.match(later.sentence, /drums silent \(measured\)/);
+});
+
+test('beat mode: a muted lane is unmeasured, never space', () => {
+  const m = beatMatrixOf([
+    freeA(),
+    beatLane(1, 'drums', 'A', '................', '................', { audible: false }),
+  ], [{ code: 'MUTED', lane: 1 }]);
+  const { facts, sentence } = explainOpening(m, { lane: 0, fromBeat: 4, toBeat: 8 });
+  assert.equal(facts.others[0].muted, true);
+  assert.equal(facts.others[0].free, false);
+  assert.equal(facts.kind, 'unknown');
+  assert.match(sentence, /drums muted/);
+});
+
+test('beat mode refuses a bar window, an empty window and another resolution', () => {
+  const m = beatMatrixOf([beatLane(0, 'vocals', 'A', '0000000000000000', '0000000000000000')]);
+  assert.throws(() => explainOpening(m, { lane: 0, fromBar: 0, toBar: 1 }), RangeError);
+  assert.throws(() => explainOpening(m, { lane: 0, fromBeat: 4, toBeat: 4 }), RangeError);
+  assert.throws(() => explainOpening(m, { lane: 0, fromBeat: 20, toBeat: 24 }), RangeError);
+  assert.throws(() => explainOpening({ ...m, resolution: 'quarter' }, { lane: 0, fromBeat: 0, toBeat: 1 }), RangeError);
+});
+
 // ---- producerScoreFor
 test('producerScoreFor: no clips -> null; builder error -> null and logged; never throws', () => {
   assert.equal(producerScoreFor({ state: { clips: [] } }), null);

@@ -82,6 +82,9 @@
      "description": "Set the project tempo in BPM. The turn claims the tempo.",
      "args": {"type": "object", "properties": {"bpm": {"type": "number", "exclusiveMinimum": 0}}, "required": ["bpm"], "additionalProperties": false}},
 
+    {"name": "call_response", "group": "producer", "tier": "idea", "runs": "producer.callResponse",
+     "description": "Find a place where one vocal answers another and offer it as ONE idea (Hear it, then Keep or Hear mine). It needs two vocals from different songs with timed words, and it places a whole phrase of one voice in the space after a phrase of the other. It may find no convincing answer and say so; it never forces one. Optional: call is the lane whose phrases are answered, answer is the lane that answers, next true asks for the next answer after the one on offer.",
+     "args": {"type": "object", "properties": {"call": {"$ref": "#/lanes"}, "answer": {"$ref": "#/lanes"}, "next": {"type": "boolean"}}, "additionalProperties": false}},
     {"name": "clip_delete", "group": "clip", "tier": "confirm", "runs": "deleteClip",
      "description": "Delete a clip. The musician confirms with a button first.",
      "args": {"type": "object", "properties": {"clip": {"type": "string"}}, "required": ["clip"], "additionalProperties": false}},

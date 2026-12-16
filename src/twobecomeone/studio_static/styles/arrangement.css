@@ -348,6 +348,18 @@
 .daw__exact summary { cursor: pointer; font-size: var(--text-sm); color: var(--color-muted); min-height: 32px; display: flex; align-items: center; }
 .daw__producer-list { margin: 0; padding-left: 18px; font-size: var(--text-sm); }
 .daw__producer-list .is-yours { color: var(--color-action); }
+/* CALL & RESPONSE: the sentence for the answer on offer is a button that lights its opening in the Living Score. */
+.daw__cr-card { display: grid; gap: var(--space-2); margin: var(--space-2) 0; }
+.daw__cr-card[hidden] { display: none; }
+.daw__cr-sentence {
+  display: block; width: 100%; text-align: start; padding: var(--space-2) var(--space-3);
+  font: inherit; font-size: var(--text-sm); line-height: 1.4; color: var(--color-text);
+  background: var(--color-surface-raised); border: 1px solid var(--color-control-border);
+  border-inline-start: 4px solid var(--color-action); border-radius: var(--radius-sm); cursor: pointer;
+}
+.daw__cr-sentence:hover { background: var(--color-surface-hover); }
+.daw__cr-sentence:focus-visible { outline: 2px solid var(--color-focus); outline-offset: 2px; }
+.daw__cr-hint { margin: 0; }
 .daw__producer-status { margin: 0; font-size: var(--text-sm); min-height: 1.4em; }
 /* What the Producer is doing now. One line, read at a glance mid-take. */
 .daw__producer-now { margin: 0; padding: var(--space-2) var(--space-3); border-left: 3px solid var(--color-ghost); font-size: var(--text-sm); line-height: 1.4; }
