@@ -514,6 +514,26 @@ test('You play, one song, no clips and a missing engine each refuse with a sente
   empty.api.dispose();
 });
 
+test('a second Call & Response while an answer is heard refuses, and Hear mine still restores exactly', async () => {
+  const m = await mounted();
+  const before = snap(m.s);
+  press(m.btn('Call & Response'));
+  await wait(20);
+  press(m.btn('Hear it'));
+  await wait(5);
+  assert.equal(m.clipsOf().length, 1);
+  const asked = m.engine.calls.length;
+  press(m.btn('Call & Response'));
+  await wait(20);
+  assert.equal(m.engine.calls.length, asked, 'the engine is not asked again');
+  assert.match(m.lines().at(-1), /An idea is on the lanes right now/);
+  assert.equal(m.clipsOf().length, 1, 'the heard answer stays the one on offer');
+  press(m.btn('Hear mine'));
+  await wait(5);
+  assert.equal(snap(m.s), before, 'nothing is left behind');
+  m.api.dispose();
+});
+
 test('a heard idea that is not a call and response blocks a new ask with a sentence', async () => {
   const m = await mounted();
   press(m.btn('Ask for an idea'));

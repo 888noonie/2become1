@@ -1236,13 +1236,18 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     if (conv.crBusy) return refuse('I am already looking for an answer.');
     noteHumanMoves();
     const current = idea?.callResponse && idea.hearing !== 'kept' ? idea : null;
-    if (idea && idea.hearing === 'idea' && !current) return refuse('An idea is on the lanes right now. Keep it or press Hear mine, then ask again.');
+    // A fresh ask never replaces an idea that is on the lanes, a call and
+    // response answer included: its clip would stay behind with nothing to take
+    // it back. Only Try another (`next`) swaps a heard answer, as one undo step.
+    if (idea && idea.hearing === 'idea' && !next) return refuse('An idea is on the lanes right now. Keep it or press Hear mine, then ask again.');
     if (next && !current) return refuse('There is no answer on offer to replace. Ask for a call and response first.');
     if (next && current.hearing === 'idea' && current.touched.size) {
       return refuse('You changed the answer you are hearing, so it is yours now. Keep it, or press Hear mine, then ask again.');
     }
     const args = { call: call ?? (next ? current.callResponse.args.call : null), answer: answer ?? (next ? current.callResponse.args.answer : null) };
     const authority = captureAuthority();
+    const ideaAtAsk = idea;
+    const hearingAtAsk = idea?.hearing ?? null;
     conv.crBusy = true;
     syncCallResponseCard();
     try {
@@ -1250,6 +1255,8 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
         crEngine = await loadCrEngine();
         if (!crEngine) return refuse('The call and response engine is not available here, so I have not looked for an answer.');
         if (!authority.current()) return refuse('Something else was asked while I got ready, so I have not placed an answer.');
+        // An idea offered, heard or set aside while the engine loaded is the musician's now.
+        if (idea !== ideaAtAsk || (idea?.hearing ?? null) !== hearingAtAsk) return refuse('Another idea changed while I got ready, so I have not placed an answer. Ask again.');
       }
       for (let attempt = 0; attempt < 2; attempt += 1) {
         const revision = session.edit.revision;

@@ -792,6 +792,20 @@ test('unmeasured: NO_PEAKS is never space', () => {
   assert.match(result.declined.reason, /not measured/);
 });
 
+test('unmeasured: an instrument lane with no peaks, or muted, is never space and never offered', () => {
+  const fixture = reference();
+  assert.ok(run(fixture).proposals.length >= 1, 'the reference fixture answers');
+  const drumRef = fixture.state.assets['a-drum'].bufferReference;
+  const noDrums = (ref) => (ref === drumRef ? null : fixture.peaksFor(ref));
+  const missing = declinedWith(fixture, { peaksFor: noDrums });
+  assert.ok(missing.declined.considered.rejected.unmeasured >= 1);
+  const muted = reference();
+  muted.state.tracks[1].mute = true;
+  const result = declinedWith(muted);
+  assert.ok(result.declined.considered.rejected.unmeasured >= 1);
+  for (const r of [missing, result]) assert.doesNotMatch(JSON.stringify(r), /can't confirm this space/);
+});
+
 test('kept_clip: a Producer clip the musician kept is never landed on', () => {
   const fixture = reference();
   const result = declinedWith(fixture, { keptClipIds: ['b-bed'] });

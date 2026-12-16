@@ -104,3 +104,36 @@ Owner's acceptance criteria (Richard and Astra, 2026-12-13):
 - **Unchanged from round 1.** A vocal lane that sounds where no phrase marks it
   is refused (`active`). Uncovered cells are not "unmeasured". `place.stretch`
   is descriptive, and the fades are a separate `setClipFades` in the same batch.
+
+## Amendments (Opus, after the Junior 3 audit, 2026-12-16)
+- **C. Edge cells (rule 3 as built).** An opening runs from the call phrase's
+  end to the next singer's start, and those two partial beat cells hold the
+  bounding phrases' own audio. The measured-free reading therefore covers the
+  whole beat cells inside the opening, `ceil(start)` to `floor(end)`. With no
+  whole cell, the opening is refused (`opening_too_short`). Known limit: sound
+  inside an edge cell from a THIRD voice that no phrase marks is not read.
+- **D. Unmeasured instrument lanes.** A muted instrument lane, or one with no
+  peaks in the window, makes the opening `unmeasured`, exactly as a vocal lane
+  does. An opening the sentence would call "can't confirm this space" is never
+  offered.
+- **E. Wording.** A lane with no clip in the window "has no clip here". "Silent
+  (measured)" is said only for a lane with a measured cell there.
+- **F. One idea on the lanes.** A fresh Call & Response while any idea is heard
+  is refused with a sentence. Only Try another swaps a heard answer, as one
+  undo step. An idea that changes while the engine loads for the first time
+  also ends the ask.
+- **G. Privacy of the sentence (rule 9, enforced on the server).** The sentence
+  quotes sung words and becomes a Producer chat line. The agent route
+  (`producer_agent.run`) sends earlier Producer turns to a model only where it
+  may send lyric text: a local model under `local-cloud`. It never sends them
+  to a cloud model. Otherwise it drops them and says so
+  (`LYRICS_HISTORY_NOTE`). The converse route never sends Producer turns.
+
+## Known limits (Junior 3 audit, recorded, not fixed)
+- An explicit `call` lane is honoured as a SOURCE. When that source sits on two
+  lanes, the lane with the most phrases is answered (CR-4).
+- A hand-placed clip from the answer source's own stem set, intersecting the
+  answer span, is treated as part of its bed rather than `occupied` (CR-6). The
+  answer lane must still measure silent there.
+- The first-load idea check (F) is a guard on a first-use await. No test drives
+  the real lazy import.

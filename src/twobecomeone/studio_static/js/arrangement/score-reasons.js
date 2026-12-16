@@ -159,6 +159,9 @@ function windowStats(cells, from, to) {
 function describeOther(o, label) {
   if (o.muted) return `${label} muted`;
   if (o.meanLevel === null) return `${label} not measured`;
+  // Beat mode counts the cells it read: with none, the lane has no clip in the
+  // window. That is not a measurement of silence, so it is never called one.
+  if (o.measuredBeats === 0) return `${label} has no clip here`;
   if (o.meanLevel === 0 && o.meanDensity === 0) return `${label} silent (measured)`;
   const lv = Math.round(o.meanLevel);
   const dn = Math.round(o.meanDensity);
@@ -505,6 +508,7 @@ function beatOpening(matrix, target, { fromBeat, toBeat } = {}) {
       meanLevel: st.meanLevel,
       meanDensity: st.meanDensity,
       peakBeat: st.peakBeat,
+      measuredBeats: st.measuredBeats,
       muted,
       free,
       unmeasured: st.unmeasured.length > 0,

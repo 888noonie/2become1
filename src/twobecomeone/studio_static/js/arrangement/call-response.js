@@ -552,9 +552,9 @@ export function findCallResponse(state, opts = {}) {
 
   /**
    * Why an opening fails rule 3, from explainOpening's facts only. A muted or
-   * unmeasured lane is never space (`unmeasured`); a sounding vocal lane is
-   * `active`. Instrument lanes are allowed to sound — that is a ranking penalty,
-   * not a refusal.
+   * unmeasured lane, instrument lanes included, is never space (`unmeasured`);
+   * a sounding vocal lane is `active`. Instrument lanes are allowed to sound —
+   * that is a ranking penalty, not a refusal.
    */
   const notMeasuredNote = (facts, code) => (facts.notes ?? []).some((n) => n.code === code && n.lane === facts.lane);
   const openingFailure = (facts) => {
@@ -564,6 +564,10 @@ export function findCallResponse(state, opts = {}) {
     }
     if (facts.vocalLanesUnmeasured) return 'unmeasured';
     if (!facts.vocalLanesFree) return 'active';
+    // An instrument lane that is muted or has no reading in the window is not
+    // measured either (rule 3: any NO_PEAKS cell in the window rejects it). The
+    // sentence would say it "can't confirm this space"; it is never offered.
+    if ((facts.notes ?? []).some((n) => n.code === 'MUTED' || n.code === 'NO_PEAKS')) return 'unmeasured';
     return null;
   };
 

@@ -1290,7 +1290,9 @@ def test_history_is_sent_as_a_real_conversation(library):
         {"role": "producer", "text": "I turned the bass down."},
         {"role": "musician", "text": "now play it"},
     ]
-    _run(library, daemon, "and bring the vocal up", history=history)
+    # Producer turns go to a model only where sung words may (local-cloud, local model).
+    _run(library, daemon, "and bring the vocal up", history=history,
+         privacy={"lyrics": "local-cloud"})
 
     messages = daemon.requests[0]["messages"]
     assert [message["role"] for message in messages] == [
@@ -1365,11 +1367,12 @@ def test_the_producer_history_follows_the_model_origin(library):
         {"role": "musician", "text": "what did she sing"},
         {"role": "producer", "text": f"she sang “{heard}” in the chorus"},
     ]
-    # A local model keeps its own earlier replies in the chat.
-    local = {**AGENT_ENV, "TWOBECOMEONE_PRODUCER_MODEL": "qwen2.5:3b-instruct",
-             "TWOBECOMEONE_PRODUCER_HEARD_WORDS": "1"}
+    # A local model keeps its own earlier replies only where sung words may
+    # reach it on this route: the owner's local-cloud setting.
+    local = {**AGENT_ENV, "TWOBECOMEONE_PRODUCER_MODEL": "qwen2.5:3b-instruct"}
     daemon = FakeDaemon(says("ok"))
-    out = _run(library, daemon, "now use that", history=history, env=local)
+    out = _run(library, daemon, "now use that", history=history, env=local,
+               privacy={"lyrics": "local-cloud"})
     assert heard in json.dumps(daemon.requests[0], ensure_ascii=False)
     assert out["notes"] == []
 
@@ -1380,6 +1383,27 @@ def test_the_producer_history_follows_the_model_origin(library):
     assert heard not in json.dumps(daemon.requests[0], ensure_ascii=False)
     assert "what did she sing" in json.dumps(daemon.requests[0], ensure_ascii=False)
     assert out["notes"] == [producer_agent.CLOUD_HISTORY_NOTE]
+
+
+@pytest.mark.parametrize("setting", ["off", "local"])
+def test_a_local_turn_drops_producer_replies_the_lyrics_setting_keeps_from_it(library, setting):
+    """A Call & Response sentence quotes sung words, and it becomes a Producer
+    turn. Under `off` (and `local`, on this tool route) a local model must not
+    receive it: lyric text reaches a model only through the owner's setting."""
+    sentence = 'Answer: B\'s "carry me home" (3.5 beats) after A\'s "I remember you now".'
+    history = [
+        {"role": "musician", "text": "call and response"},
+        {"role": "producer", "text": f"Idea: {sentence}"},
+    ]
+    local = {**AGENT_ENV, "TWOBECOMEONE_PRODUCER_MODEL": "qwen2.5:3b-instruct"}
+    daemon = FakeDaemon(says("ok"))
+    out = _run(library, daemon, "keep going", history=history, env=local,
+               privacy={"lyrics": setting})
+    sent = json.dumps(daemon.requests[0], ensure_ascii=False)
+    assert "carry me home" not in sent
+    assert "I remember you now" not in sent
+    assert "call and response" in sent
+    assert out["notes"] == [producer_agent.LYRICS_HISTORY_NOTE]
 
 
 def test_a_denied_default_model_never_reaches_the_daemon(library):

@@ -160,6 +160,13 @@ MAX_WHY = 200
 CLOUD_HISTORY_NOTE = (
     "Earlier Producer replies were not sent to a cloud model."
 )
+# Said once when the owner's lyrics setting keeps earlier Producer replies from
+# a local model: a reply can quote sung words (a Call & Response sentence does),
+# so a Producer turn reaches a model only where lyric text may.
+LYRICS_HISTORY_NOTE = (
+    "Earlier Producer replies were not sent to the model, because your lyrics "
+    "setting keeps sung words from it."
+)
 
 _ACTIONS_FILE = (Path(__file__).parent / "studio_static" / "js" / "arrangement"
                  / "actions.json")
@@ -2855,13 +2862,22 @@ def run(
     setting = (privacy if isinstance(privacy, dict) else
                producer_privacy.load(None, env=env))["lyrics"]
 
-    # A cloud model never receives a Producer reply, whatever the transcript
-    # opt-in says: a producer turn is unchecked free text and can echo heard
-    # words or a name a tool wrote. The musician's own words stay: they are the
-    # conversation. A local model keeps the turns.
+    loop = _Loop(
+        service=service, project=project,
+        cfg={**cfg, "lyricsSetting": setting}, env=env,
+        opener=opener or urllib.request.urlopen,
+    )
+    # A Producer reply is unchecked free text: it can quote sung words (a Call &
+    # Response sentence does) or echo a name a tool wrote. So a Producer turn
+    # goes to a model only where this route may send lyric text
+    # (``loop.cfg["heardWords"]``: the owner's setting through
+    # ``words_allowed`` plus the tool-route rule), and never to a cloud model,
+    # whatever the setting says. The musician's own words always stay: they
+    # are the conversation.
     items = history if isinstance(history, list) else []
+    is_cloud = producer_brain._is_cloud(str(cfg.get("model") or ""))
     dropped_producer_history = False
-    if producer_brain._is_cloud(str(cfg.get("model") or "")):
+    if is_cloud or not loop.cfg.get("heardWords"):
         # Count only a producer turn that would actually have been sent.
         dropped_producer_history = any(
             isinstance(item, dict) and item.get("role") == "producer"
@@ -2871,19 +2887,13 @@ def run(
         )
         items = [item for item in items
                  if not (isinstance(item, dict) and item.get("role") == "producer")]
-
-    loop = _Loop(
-        service=service, project=project,
-        cfg={**cfg, "lyricsSetting": setting}, env=env,
-        opener=opener or urllib.request.urlopen,
-    )
     # ``_Loop`` applied the owner's lyrics setting (and the tool-route rule):
     # under ``local-cloud`` the sanitized score carries phrase text, otherwise
     # timing only.
     loop.score = (producer_score.sanitize(score, allow_words=bool(loop.cfg.get("heardWords")))
                   if score is not None else None)
     if dropped_producer_history:
-        loop.early_notes.append(CLOUD_HISTORY_NOTE)
+        loop.early_notes.append(CLOUD_HISTORY_NOTE if is_cloud else LYRICS_HISTORY_NOTE)
     trio = _named_trio(loop, text)
     session = loop.session_text()
     messages: list[dict[str, Any]] = [

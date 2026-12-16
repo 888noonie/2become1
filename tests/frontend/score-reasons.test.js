@@ -242,7 +242,8 @@ test('beat mode: "." under a clip is unmeasured; with no clip it is uncovered, n
   assert.match(covered.sentence, /no waveform is loaded for bar 2, beat 3 on A vocals/);
 
   // Beats 8-11 have no clip at all: nothing is placed, so nothing sounds, and
-  // they are NOT called unmeasured. The drums' own uncovered beats are silent.
+  // they are NOT called unmeasured. The drums have no clip there either: that is
+  // not a measurement of silence, so it is never called "silent (measured)".
   const open = explainOpening(m, { lane: 0, fromBeat: 8, toBeat: 12 });
   assert.equal(open.facts.measuredFree, true);
   assert.equal(open.facts.kind, 'full-break');
@@ -253,8 +254,15 @@ test('beat mode: "." under a clip is unmeasured; with no clip it is uncovered, n
   const drumFacts = open.facts.others.find((o) => o.lane === 1);
   assert.equal(drumFacts.meanLevel, 0);
   assert.equal(drumFacts.unmeasured, false);
-  assert.match(open.sentence, /drums silent \(measured\)/);
+  assert.equal(drumFacts.measuredBeats, 0);
+  assert.match(open.sentence, /drums has no clip here/);
+  assert.doesNotMatch(open.sentence, /drums silent \(measured\)/);
   assert.doesNotMatch(open.sentence, /drums not measured/);
+  // Where the drums DO have a measured silent cell, the measured wording stays.
+  const later = explainOpening(beatMatrixOf([a, beatLane(1, 'drums', 'A', '................', '................', {
+    clips: [{ clipId: 'c1', startBeat: 0, endBeat: 16 }],
+  })].map((l, i) => (i === 1 ? { ...l, cells: { ...l.cells, level: U('0000000000000000'), density: U('0000000000000000') } } : l))), { lane: 0, fromBeat: 8, toBeat: 12 });
+  assert.match(later.sentence, /drums silent \(measured\)/);
 });
 
 test('beat mode: a muted lane is unmeasured, never space', () => {
