@@ -1113,3 +1113,141 @@ def test_a_corrupt_stem_path_is_not_listed_and_cannot_be_placed(library):
         assert row["roles"]["vocals"] is False
     finally:
         _set_paths_json(service, stem_set_id, original)
+
+
+def test_open_brief_can_recover_with_another_recording(library, monkeypatch):
+    def waveform(stem_set_id, role):
+        level = 0 if stem_set_id == library["sets"]["y"] else 0.3
+        return {"duration_sec": 56, "peaks": [[-level, level]] * 56}
+
+    monkeypatch.setattr(library["service"], "stem_waveform", waveform)
+    daemon = FakeDaemon(
+        calls(tool("stem_passages", source="S2", role="bass", activity="steady")),
+        calls(tool("stem_passages", source="S1", role="bass", activity="steady")),
+        calls(tool("place_passages", parts=[
+            {"passport": "P1", "lane": "B3", "bar": 1, "speed": "natural"},
+        ], why="Active bass")),
+        says("Ready."),
+    )
+    result = _run(library, daemon, "Arrange a deep house masterpiece", _project(_three_sources(library)))
+    options = json.loads(daemon.requests[1]["messages"][-1]["content"])["alternatives"]
+    assert "S1" in {row["handle"] for row in options}
+    assert "S2" not in {row["handle"] for row in options}
+    assert result["steps"][1]["tool"] == "search_library"
+    assert result["actions"][0]["parts"][0]["trackId"] == library["ids"]["x"]
+
+
+def test_open_brief_still_respects_named_bass(library, monkeypatch):
+    monkeypatch.setattr(library["service"], "stem_waveform", lambda *_: {
+        "duration_sec": 56, "peaks": [[0, 0]] * 56,
+    })
+    daemon = FakeDaemon(calls(tool("stem_passages", source="S2", role="bass", activity="steady")))
+    result = _run(library, daemon, "Arrange a track with bass from Recording Y", _project(_three_sources(library)))
+    assert not result["actions"]
+    assert len(result["steps"]) == 1
+
+
+def test_song_requires_review_replaces_draft_and_reuses_passports(library):
+    first = {"passport": "P2", "lane": "B2", "bar": 1, "lengthBars": 4, "repeat": 4}
+    bass = {"passport": "P3", "lane": "A3", "bar": 5, "lengthBars": 4, "repeat": 3}
+    daemon = FakeDaemon(
+        _three_passage_calls(),
+        calls(tool("draft_song", parts=[first], why="Start with drums")),
+        calls(tool("draft_song", parts=[first, bass], why="Delay the bass")),
+        calls(tool("finish_song", revision=1)),
+        calls(tool("finish_song", revision=2)),
+    )
+    project = dict(_project(_three_sources(library)), production=True)
+    result = _run(library, daemon, "Produce the full track", project)
+    assert len(result["actions"]) == 1, result["steps"]
+    action = result["actions"][0]
+    assert action["song"] and action["why"] == "Delay the bass"
+    assert [p["bar"] for p in action["parts"]] == [1, 5, 9, 13, 5, 9, 13]
+    assert not result["refused"]
+    assert all(p["lengthBars"] == 4 for p in action["parts"])
+    names = {tool["function"]["name"] for tool in daemon.requests[0]["tools"]}
+    assert "place_passages" not in names and "bring_in" not in names
+
+
+@pytest.mark.parametrize("fault", ["overlap", "export", "long", "unfinished", "same_round", "control"])
+def test_song_does_not_publish_an_invalid_or_unreviewed_draft(library, fault):
+    part = {"passport": "P2", "lane": "B2", "bar": 1, "lengthBars": 4, "repeat": 4}
+    project = dict(_project(_three_sources(library)), production=True)
+    project["lanes"][0]["clips"] = [{"id": "mine"}]
+    parts = [part]
+    if fault == "overlap":
+        parts.append(dict(part, bar=8))
+    if fault == "export":
+        part["repeat"] = 32
+    if fault == "long":
+        part["lengthBars"] = 100
+    draft = tool("draft_song", parts=parts, why="Test")
+    finish = tool("finish_song", revision=1)
+    rounds = [calls(draft), calls(finish)]
+    if fault == "unfinished":
+        rounds = [calls(draft)]
+    if fault == "same_round":
+        rounds = [calls(draft, finish)]
+    if fault == "control":
+        rounds = [calls(tool("place_passages", parts=_three_parts(), why="Bypass"))]
+    daemon = FakeDaemon(_three_passage_calls(), *rounds, says("Done."))
+    result = _run(library, daemon, "Create a song", project)
+    assert not result["actions"], result["steps"]
+
+
+def test_song_cannot_replace_an_explicit_source_section(library):
+    daemon = FakeDaemon(
+        _three_passage_calls(),
+        calls(tool("draft_song", parts=[
+            {"passport": "P3", "lane": "A3", "bar": 1, "lengthBars": 4},
+        ], why="Use a different section")),
+        says("Ready"),
+    )
+    result = _run(library, daemon, "Use S3 verse 1 bass", dict(_project(_three_sources(library)), production=True))
+    assert not result["actions"]
+    assert "ask before substituting" in result["steps"][-1]["error"]
+
+
+def test_last_round_passages_get_a_composition_turn(library):
+    daemon = FakeDaemon(
+        *[calls(tool("search_library", query="Recording")) for _ in range(5)],
+        _three_passage_calls(),
+        calls(tool("place_passages", parts=_three_parts(), why="Layer the three passages.")),
+    )
+    out = _run(library, daemon, "arrange these", _project(_three_sources(library)))
+    assert out["actions"][0]["type"] == "compose"
+    assert [t["function"]["name"] for t in daemon.requests[-1]["tools"]] == ["place_passages"]
+
+
+def test_song_recovers_previous_revision_with_tempo_and_lane_correction(library):
+    drums = {"passport": "P2", "lane": "A4", "bar": 1, "lengthBars": 4}
+    daemon = FakeDaemon(
+        _three_passage_calls(),
+        calls(tool("draft_song", bpm=123, parts=[drums], why="Start with drums")),
+        calls(tool("draft_song", bpm=130, parts=[drums, drums], why="Overlap")),
+        calls(tool("finish_song", revision=1)),
+    )
+    project = dict(_project(_three_sources(library)), production=True)
+    result = _run(library, daemon, "Produce at 123 BPM", project)
+    action, = result["actions"]
+    assert action["bpm"] == 123 and action["parts"][0]["lane"] == "A2"
+    assert "A4 to A2" in result["steps"][-3]["summary"]
+    assert "Revision 1 remains" in result["steps"][-2]["error"]
+    assert not result["refused"]
+
+
+def test_song_routes_around_existing_vocal_on_drum_lane_and_kept_return(library):
+    project = dict(_project(_three_sources(library)), production=True)
+    project["lanes"][1]["clips"] = [{"id": "vocal", "startBar": 1, "endBar": 75.45}]
+    project["lanes"][5]["clips"] = [{"id": "kept", "startBar": 67.61, "endBar": 71.97}]
+    drums = {"passport": "P2", "lane": "A4", "bar": 1, "lengthBars": 4}
+    daemon = FakeDaemon(
+        _three_passage_calls(),
+        calls(tool("draft_song", bpm=123, parts=[dict(drums, bar=65)], why="Return")),
+        calls(tool("draft_song", bpm=123, parts=[dict(drums, repeat=16)], why="Build")),
+        calls(tool("finish_song", revision=1)),
+    )
+    result = _run(library, daemon, "Produce at 123 BPM", project)
+    assert "Both drums lanes" in result["steps"][-3]["error"]
+    assert "A4 to B2" in result["steps"][-2]["summary"]
+    assert {p["lane"] for p in result["actions"][0]["parts"]} == {"B2"}

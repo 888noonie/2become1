@@ -577,6 +577,18 @@ def _show_failure_reason(exc: ProducerUnavailable) -> str:
     return _MODEL_SHOW_REASON + (f": {message}" if message else "")
 
 
+def _model_entry(name: str, shown: Any, denied: str | None, default: str) -> dict:
+    raw = shown.get("capabilities") if isinstance(shown, dict) else None
+    caps = frozenset(c for c in raw if isinstance(c, str)) if isinstance(raw, list) else frozenset()
+    tools = "tools" in caps
+    reason = denied or (None if tools else "cannot call tools")
+    return {
+        "name": name, "cloud": _is_cloud(name), "tools": tools,
+        "thinking": _thinking_for(name, caps), "usable": reason is None,
+        "reason": reason, "tested": name == default,
+    }
+
+
 def list_models(
     *, env: Mapping[str, str] | None = None, opener: Callable[..., Any] | None = None,
     now: Callable[[], float] = time.monotonic,
@@ -628,16 +640,7 @@ def list_models(
                             "reason": denied or _show_failure_reason(exc),
                             "tested": name == cfg["model"]})
             continue
-        raw_caps = shown.get("capabilities") if isinstance(shown, dict) else None
-        capabilities = (frozenset(c for c in raw_caps if isinstance(c, str))
-                        if isinstance(raw_caps, list) else frozenset())
-        tools = "tools" in capabilities
-        reason = denied or (None if tools else "cannot call tools")
-        entries.append({
-            "name": name, "cloud": _is_cloud(name), "tools": tools,
-            "thinking": _thinking_for(name, capabilities), "usable": reason is None,
-            "reason": reason, "tested": name == cfg["model"],
-        })
+        entries.append(_model_entry(name, shown, denied, cfg["model"]))
     result = {"default": cfg["model"], "models": entries}
     _MODELS_CACHE[url] = (moment, copy.deepcopy(result))
     return result
@@ -695,6 +698,21 @@ def resolve_model(
         )
     # An unnamed request that did read the listing checks the default's own
     # entry too: the default is not exempt from being unable to call tools.
+    # A transient /show failure can outlive the outage in the minute-long
+    # catalogue. Retry only the requested model, after the deny check above.
+    if entry is not None and (entry.get("reason") or "").startswith(_MODEL_SHOW_REASON):
+        try:
+            shown = _daemon_json(opener or urllib.request.urlopen, "POST", cfg["url"],
+                                 "/api/show", {"model": chosen}, 5.0, f"describe {chosen}")
+        except ProducerUnavailable as exc:
+            raise ProducerUnavailable(_show_failure_reason(exc), "PRODUCER_MODEL_REFUSED") from exc
+        entry = _model_entry(chosen, shown, None, cfg["model"])
+        cached = _MODELS_CACHE.get(cfg["url"])
+        if cached:
+            for item in cached[1]["models"]:
+                if item["name"] == chosen and (item["reason"] or "").startswith(_MODEL_SHOW_REASON):
+                    item.update(entry)
+                    break
     if entry is not None and not entry["usable"]:
         raise ProducerUnavailable(
             entry.get("reason") or f"{chosen} cannot be used here", "PRODUCER_MODEL_REFUSED",
@@ -1017,3 +1035,72 @@ def converse(
         ),
         "privacy": privacy_out,
     }
+
+
+def develop(direction, plan, *, model=None, think="off", env=None, opener=None):
+    """One structured decision over prevalidated, numeric Living Score choices."""
+    cfg = resolve_model(model, think, env=env, opener=opener)
+    item = {"type": "object", "additionalProperties": False,
+            "required": ["slot", "choice", "db", "delay"],
+            "properties": {"slot": {"type": "integer", "minimum": 0},
+                           "choice": {"type": "integer", "minimum": 0},
+                           "delay": {"type": "number", "enum": [0, 0.5, 1]},
+                           "db": {"type": "number", "minimum": -12, "maximum": 0}}}
+    schema = {"type": "object", "additionalProperties": False, "required": ["fills"],
+              "properties": {"fills": {"type": "array", "items": item, "maxItems": len(plan["slots"])}}}
+    task = (
+        "Recut one or more existing vocal responses. The marked lead stays intact. "
+        "Each slot is an existing clip. Skipped slots stay unchanged. Choices are opening or ending "
+        "sections (start is original project beat), pitch -12 is a low dub. "
+        "Place the chosen section at slot start plus delay. "
+        if plan.get("solo") else
+        "Direct a solo vocal variation. The lead, its pickup at anchor and all backing stay. "
+        "Choose returns of existing lead clips for gaps left by the other singer. "
+    )
+    prompt = task + (
+        "Times are project beats from zero. Slot and choice are zero-based array indices. "
+        "Use at most one choice per slot, skip some slots for contrast. Prefer varied phrases. "
+        "Slot drums and bass are fractions covered by unmuted clips, not loudness. Null means unknown. "
+        "Density early/late estimates activity across the first and last halves of touching bars, "
+        "0 sparse to 9 busy, null unknown. Slots describe the busiest backing lane per bar, "
+        "choices the original vocal lane. For space, avoid pairing dense vocals with busy backing. "
+        "Respect requested counts exactly. For one delayed return set delay=0 on every other fill. "
+        "Delay the entry by 0, 0.5 or 1 beat. Choice beats plus delay must fit slot beats. "
+        "Reuse a motif for a hook. db is relative gain, -12 to 0. "
+        'Return only JSON like {"fills":[{"slot":0,"choice":0,"db":-3,"delay":0}]}.'
+    )
+    payload = {"model": cfg["model"], "stream": False, "format": schema,
+               "messages": [{"role": "system", "content": prompt},
+                            {"role": "user", "content": json.dumps(plan, separators=(",", ":"))
+                             + "\nDirection: " + _clean(direction, MAX_MESSAGE)}],
+               "options": {"temperature": 0.25, "num_ctx": 8192}, "keep_alive": "10m"}
+    if cfg.get("think") not in (None, "off"):
+        payload["think"] = cfg["think"]
+    elif cfg.get("thinkCapable") or cfg["model"] == "deepseek-v4.1-flash:1214-cloud":
+        # The default can run before the catalogue loads. DSF otherwise thinks even on Off.
+        payload["think"] = False
+    started = time.monotonic()
+    response = _post(opener or urllib.request.urlopen, cfg["url"], payload, cfg["timeout"])
+    try:
+        result = json.loads(response["message"]["content"])
+        fills = result["fills"]
+        if set(result) != {"fills"} or not isinstance(fills, list) or len(fills) > len(plan["slots"]):
+            raise ValueError
+        used = set()
+        for fill in fills:
+            slot, choice, db = fill["slot"], fill["choice"], fill["db"]
+            delay = fill.get("delay", 0) if isinstance(fill, dict) else None
+            if (set(fill) - {"slot", "choice", "db", "delay"} or type(slot) is not int or slot in used
+                    or not 0 <= slot < len(plan["slots"]) or type(choice) is not int
+                    or not 0 <= choice < len(plan["slots"][slot]["choices"])
+                    or type(delay) not in (float, int) or delay not in (0, 0.5, 1)
+                    or plan["slots"][slot]["choices"][choice]["beats"] + delay > plan["slots"][slot]["beats"] + 1e-7
+                    or type(db) not in (float, int) or not -12 <= db <= 0):
+                raise ValueError
+            used.add(slot)
+    except (KeyError, TypeError, ValueError) as exc:
+        _bad_answer(cfg, "invalid variation choices")
+        raise ProducerUnavailable("The model returned invalid choices. Try Develop without with model.",
+                                  "PRODUCER_BAD_ANSWER") from exc
+    return {"fills": fills, "model": cfg["model"], "think": cfg["thinkLabel"],
+            "seconds": round(time.monotonic() - started, 2)}

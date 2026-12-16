@@ -170,5 +170,22 @@ export function lyricControls(session, json, offerPlan, score = null) {
     for (const id of sets.values()) if (!records.has(id)) void request(id, 'GET');
   }
   root.ontoggle = sync;
-  return { root, sync };
+  // A chat turn can arrive before the panel's next periodic sync. Join
+  // existing reads only. Never start or wait for a transcription job.
+  function readyForScore(signal) {
+    sync();
+    const ids = new Set(sets.values());
+    const loading = () => [...ids].some(id => busy.get(id) === 'GET');
+    if (signal.aborted || !loading()) return;
+    return new Promise(resolve => {
+      const done = () => {
+        unsubscribe();
+        signal.removeEventListener('abort', done);
+        resolve();
+      };
+      const unsubscribe = subscribeLyrics(() => { if (!loading()) done(); });
+      signal.addEventListener('abort', done, { once: true });
+    });
+  }
+  return { root, sync, readyForScore };
 }

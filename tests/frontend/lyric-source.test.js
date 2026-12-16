@@ -242,3 +242,22 @@ test('8. A response does not reassign the editor text, so the caret stays put', 
   await r.settle(r.find(x, 'POST')[0], { words: [W('Machine')], note: 'Computed' });
   assert.equal(r.editor.selectionStart, 2);
 });
+
+test('a cold score joins all vocal reads and Stop releases only its own wait', async () => {
+  const r = rig(['one', 'two']);
+  const stop = new AbortController();
+  const cancelled = r.ctl.readyForScore(stop.signal);
+  let ready = false;
+  const reading = r.ctl.readyForScore(new AbortController().signal).then(() => { ready = true; });
+  stop.abort();
+  await cancelled;
+  assert.equal(ready, false);
+  assert.equal(r.calls.length, 2);
+  await r.settle(r.calls[0], {words:[W('first')]});
+  assert.equal(ready, false);
+  await r.settle(r.calls[1], null, 'missing');
+  await reading;
+  assert.equal(wordsFor(r.ids[0]).length, 1);
+  assert.equal(r.ctl.readyForScore(new AbortController().signal), undefined);
+  assert.equal(r.calls.length, 2);
+});

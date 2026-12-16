@@ -25,6 +25,42 @@ purpose: bring audio you own or have permission to remix.
 
 The [arrangement guide](docs/full-house-daw.md) covers clip editing, playback and export. The [environment guide](docs/environments.md) explains how to set up an engineering worktree or a Studio with Demucs.
 
+Arrangement has no total decoded-audio cap by default. Large projects
+can exhaust browser memory. Save before loading many stems. Clear
+**Remove the total Arrangement memory limit** in Producer to restore
+the session cap. Individual stem limits and Performance desk limits remain.
+
+## Develop a vocal arrangement
+
+Open a saved arrangement and choose **Jam together** in Producer. Pick a
+position inside the vocal you want to keep. For example, try these messages
+one at a time, replacing the position with one from your timeline.
+
+- `Inspect 40 · 4 · 480` shows the clips at that moment, their source times,
+  timed word counts and entrances in the next beat. This runs locally.
+- `Develop 40 · 4 · 480` proposes a separate variation locally.
+- `Develop 40 · 4 · 480 with model Recut two responses. Delay one by half a beat.`
+  asks the selected model to choose from the available edits in one call.
+
+Bars and beats start at one. A beat has 960 ticks. At an overlapping duet,
+the most recently entered voice leads the new solo version. On a single
+vocal source, the Producer can shorten responses, lower an echo by an octave
+or leave space. Check the proposed changes, then choose **Save separate
+version**. Open the copy under **Saved arrangements** to listen. The
+original stays open until you switch.
+
+Develop sends the model numeric choices and your direction. Keep private
+text out of the direction. The score uses saved word timings locally when
+available. The [Living Score guide](docs/living-score.md) covers timing
+and limits. For a new arrangement with library stems, see
+[full track production and optional YouTube search](docs/abracadabra-0-contract.md#full-track-production-15-december-2026).
+
+To use DeepSeek Flash 1214 as the launch default with an Ollama daemon that
+offers it, set `TWOBECOMEONE_PRODUCER_MODEL=deepseek-v4.1-flash:1214-cloud`
+before starting Studio. This is an external model. The repository fallback
+is `qwen2.5:3b-instruct`. Check the model on the reply card. A running server
+keeps its startup environment until restarted.
+
 ## Eclipse listening pages
 
 With audio on the Arrangement lanes, ask the Producer **“Make an HTML preview of this mix”**. Choose **Download Eclipse HTML** below the conversation. Open the downloaded file in a browser and press Play. The page contains the arrangement title and up to the first 30 seconds of stereo audio. Anyone with the file can extract that audio. It works offline.

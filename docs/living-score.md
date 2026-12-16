@@ -68,7 +68,7 @@ milestone.
 ## The Producer reads the score (ticket 2E-1)
 
 - **Browser.** `producerScoreFor` (`js/arrangement/score-reasons.js`) builds
-  `toProducerScore(buildScore(state, {mode: 'arrangement', resolution: 'bar'}), {includeWords: false})`
+  a bar-resolution Arrangement score (4096 bytes for timing only, 8192 when including words)
   at send time, with the canvas's own `peaksFor` and `wordsFor`. It sends it as
   `score` on `/api/producer/agent`, `/converse` and `/creative`. No clips or a
   builder error means no field, and the message is still sent.
@@ -179,3 +179,104 @@ loaded by any page yet.
   already rejects that state).
 - The matrix's lane `gaps` are word gaps; only the Producer payload's gaps
   also require silence.
+
+
+## Producer session controls (15 December 2026)
+
+In Arrangement, open Producer and use Jam for a free-form model prompt.
+The session controls reset on refresh. Full track production and automatic
+application start off. The total memory limit starts removed.
+
+- **Produce full track in Jam** requests a reviewed draft including your
+  existing clips in the 32-clip allowance. The scratch measurement covers
+  the opening. See [the composition contract](abracadabra-0-contract.md).
+
+- **Apply new Producer compositions and edit ideas automatically** applies a
+  validated composition, proposal or control idea through Hear it. Enable it
+  before sending. Clearing it while waiting prevents automatic application.
+  Hear mine compares with the previous arrangement. Keep and Reject stay
+  available. This setting neither starts playback by itself nor grants access
+  to confirmation or owner controls. Each prompt still runs a bounded turn.
+- **Remove the total Arrangement memory limit** bypasses the combined decoded
+  audio checks for loads, staged commits and snapshot restoration. Per-stem
+  ceilings and the Performance desk stay unchanged. Save before large loads.
+  A browser can run out of memory. Clearing the box restores checks on future
+  loads without evicting existing buffers.
+- With Thinking enabled, **What I checked** expands when tool steps arrive in
+  the completed answer. These are tool reports. The Studio does not stream
+  private reasoning.
+- A long score can drop phrase text to fit the server allowance even when
+  transcription is visible. A separate lyric tool can still supply words under
+  the saved privacy setting. The reply reports both facts independently.
+
+### Developing an existing vocal take
+
+In Arrangement chat, use **Inspect 40 · 4 · 480** for a local timing
+reading. The ruler counts 960 ticks per beat. This reports unmuted clips,
+their source seconds and rates, and entrances within the next beat.
+Clip presence alone cannot prove that a singer is audible.
+
+In Jam, **Develop 40 · 4 · 480** selects the most recent vocal entrance
+still covering the position. Equal starts from different sources require a
+clearer position. The proposal keeps the backing and the selected vocal
+stem set. It omits the other vocal clips from a separate version. It may
+repeat whole clips in the freed windows, preserving rate, fades, pitch and
+lane. Local choices favour variety and available transcript phrase timing.
+No new library search, separation, model call or audio render is required.
+
+**Develop 40 · 4 · 480 with model keep the returns sparse** gives Ollama
+one structured choice over the available windows and up to four candidates
+per window. The selected model receives your direction, the solo flag and
+numeric timing, coverage, activity, gain, pitch and phrase counts. Missing phrase counts can reflect
+a missing transcript. The model can leave space or select a return and
+attenuate it by up to 12 dB. Studio checks every choice and dry-runs the
+commands. **Save separate version** creates a new arrangement without
+changing the live project, audio, Undo history or current save target.
+A newer request or edit invalidates that button. A server predating the
+model route falls back to the local proposal and reports that change.
+
+Try `Develop 40 · 4 · 480 with model Keep it spacious. Delay one return by half a beat if it fits.`
+Each opening reports the fraction covered by unmuted drums and bass clips.
+Coverage describes placement only. A clip can contain silence. The model can
+delay a return by half a beat or one beat if the whole clip still fits.
+Check the proposed bars, delays and clip gains before saving. The model
+interprets creative instructions such as how many returns to delay, while
+Studio enforces the timing bounds. For DeepSeek Flash 1214 Cloud, Develop
+sends Thinking Off explicitly even before model discovery finishes.
+
+Develop with model sends early and late density estimates for each opening
+and candidate vocal. These average the Living Score density digits (0–9)
+over the bars touching each half, sharing the middle bar for odd counts.
+Each backing bar uses the busiest overlapping unmuted backing lane.
+Empty backing bars count as zero. A missing reading on a contributing
+lane makes that half unknown. Vocal readings describe the original lane
+and can include adjacent clips in boundary bars. These estimates guide
+spacing without sending audio or transcript text.
+
+### Developing a solo vocal
+
+In Jam together, try `Develop 40 · 4 · 480 with model Recut two responses.
+Delay one by half a beat.` Choose a marker inside the vocal you want to
+protect. For a single vocal source, every clip at the marker stays intact.
+Develop treats unmuted vocal clips of one beat to two bars and existing
+octave-down clips of at least one beat as possible responses. These are
+heuristics. Longer leads stay intact unless already pitched down an octave.
+
+Each option keeps the opening or ending within the original clip window.
+The split prefers a gap between timed words near the midpoint. Without
+one it uses the midpoint unless that crosses a known word, in which case
+the clip is skipped. No transcript means a midpoint can split a word.
+Unshifted clips also offer a low octave. Unselected responses stay put.
+The local version alternates cuts without calling a model. Save separate
+version writes a new arrangement with the original clip count.
+
+### First message after opening an arrangement
+
+Inspect, Develop and new Producer model requests synchronise Lyric Lens
+before reading the score. They wait for pending local transcript reads for
+the current vocal sets, even with the Lens closed. Stop cancels the turn's
+wait. The shared read can still populate the score. No transcription starts.
+An absent or failed read leaves the clip without timings unless previously
+saved words are available. Inspect reports mapped word counts per vocal clip.
+The existing lyric sharing setting still governs ordinary chat. Develop
+sends numeric choices and the musician's direction only.

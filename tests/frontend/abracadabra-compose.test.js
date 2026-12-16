@@ -196,6 +196,8 @@ test('A4b: a composition refused at the dry run leaves session.buffers and decod
 
 test('BUDGET_EXCEEDED: the sum is checked against what is committed; the stage is dropped, uncharged, and the part is named', async () => {
   const m = await mounted({ onAgent: () => composeAnswer() });
+  m.prod.querySelector('.daw__unlimited').click();
+  assert.equal(m.s.unlimitedArrangementAudio, false);
   m.s.decodedBytes = 320 * 1024 * 1024 - 8_000_000; // room for one 30 s section (5.76 MB), not two
   const said = await m.tell(ASK);
   assert.match(said, /BUDGET_EXCEEDED/);
@@ -474,4 +476,116 @@ test('fixture: every part of the offered idea is the validated one (no field the
   assert.equal(vocal.fadeOutBeats, 2);
   assert.equal(vocal.timelineStartBeat, 32, 'bar 9 at 4 beats per bar');
   assert.equal(clone(FIXTURE.composeAction).parts[0].bar, 9);
+});
+
+test('Arrangement allows a composition above 1 GiB by default and Hear mine restores the original', async () => {
+  const m = await mounted({ onAgent: () => composeAnswer(undefined, {
+    think: 'on', steps: [{summary: 'Checked the passages'}],
+  }) });
+  m.s.decodedBytes = 1024 ** 3;
+  assert.equal(m.prod.querySelector('.daw__unlimited').checked, true);
+  m.prod.querySelector('.daw__automatic').click();
+  const said = await m.tell(ASK);
+  assert.match(said, /Applied automatically/);
+  assert.ok(m.prod.querySelector('.daw__checked').open);
+  assert.equal(m.ideaClips().length, 3);
+  m.btn('Hear mine').click();
+  assert.equal(m.ideaClips().length, 0);
+});
+
+function fullTrack() {
+  const action = composeAction();
+  const drums = action.parts.find(p => p.role === 'drums');
+  return { ...action, song: true, parts: [1, 5, 9, 17, 21, 25, 29].map(bar => ({
+    ...drums, bar, lengthBars: 4, speed: 'natural', fadeIn: 0, fadeOut: 0, gainDb: -6,
+  })) };
+}
+
+test('full track reuses one decode across a breakdown and returns in a single reversible batch', async () => {
+  const m = await mounted({ onAgent: () => composeAnswer(fullTrack()) });
+  m.prod.querySelector('.daw__production').click();
+  m.prod.querySelector('.daw__automatic').click();
+  const said = await m.tell('Arrange this as deep house');
+  assert.equal(m.agent()[0].body.project.production, true);
+  assert.equal(m.ideaClips().length, 7, said);
+  assert.deepEqual(m.ideaClips().map(c => c.timelineStartBeat), [0,16,32,64,80,96,112]);
+  assert.ok(m.ideaClips().every(c => c.durationBeats === 16));
+  assert.equal(m.calls.filter(c => c.url.startsWith('/api/stems/')).length, 1);
+  assert.match(said, /through bar 32/);
+  assert.match(said, /measured the opening only/);
+  assert.equal(m.s.edit.revision, 1);
+  m.btn('Hear mine').click();
+  assert.equal(m.ideaClips().length, 0);
+  m.btn('Hear it').click();
+  assert.equal(m.ideaClips().length, 7);
+});
+
+test('full track refuses conflicting spans and stays unavailable outside its mode', async () => {
+  const action = fullTrack();
+  action.parts[1].bar = 4;
+  assert.equal(validateComposeAction(action).code, 'LANE_DUPLICATE');
+  const m = await mounted({ onAgent: () => composeAnswer(fullTrack()) });
+  assert.match(await m.tell(ASK), /production mode/);
+  assert.equal(m.idea(), null);
+});
+
+test('full track leaves an occupied lane and all PCM alone', async () => {
+  const m = await mounted({ onAgent: () => composeAnswer(fullTrack()) });
+  const id = handClip(m.s, 5, 0);
+  const before = clipJson(m.s, id);
+  m.prod.querySelector('.daw__production').click();
+  assert.match(await m.tell(ASK), /occupies/);
+  assert.equal(clipJson(m.s, id), before);
+  assert.equal(m.idea(), null);
+  assert.equal(m.s.decodedBytes, 0);
+});
+
+test('full track compares hot openings and commits only the quieter new clips', async () => {
+  const m = await mounted({
+    onAgent: () => composeAnswer(fullTrack()),
+    render: async (plan) => {
+      const pcm = new Float32Array(plan.output.totalFrames);
+      pcm.fill(plan.clips[0].clipGainLinear > 0.45 ? 0.98 : 0.69);
+      return { audioBuffer: { getChannelData: () => pcm }, wallMs: 0 };
+    },
+  });
+  m.prod.querySelector('.daw__production').click();
+  m.prod.querySelector('.daw__automatic').click();
+  const said = await m.tell(ASK);
+  assert.match(said, /lowered the peak/);
+  assert.equal(m.s.edit.revision, 1);
+  assert.ok(m.ideaClips().every(c => c.clipGainDb === -9));
+});
+
+test('reviewed tempo travels with the clips through Hear, Keep and Undo', async () => {
+  const m = await mounted({ onAgent: () => composeAnswer({ ...fullTrack(), bpm: 123 }) });
+  m.prod.querySelector('.daw__production').click();
+  const said = await m.tell('Produce at 123 BPM');
+  assert.match(said, /123 BPM/);
+  const bpm = () => m.s.state.transport.masterBpm;
+  assert.equal(bpm(), 120);
+  hear(m);
+  assert.equal(bpm(), 123);
+  assert.equal(m.s.edit.revision, 1);
+  m.btn('Hear mine').click();
+  assert.equal(bpm(), 120);
+  hear(m);
+  m.btn('Keep it').click();
+  assert.equal(bpm(), 123);
+  m.btn('Undo').click();
+  assert.equal(bpm(), 120);
+  assert.equal(m.ideaClips().length, 0);
+});
+
+test('the musician owns a manual tempo change during a reviewed song', async () => {
+  const m = await mounted({ onAgent: () => composeAnswer({ ...fullTrack(), bpm: 123 }) });
+  m.prod.querySelector('.daw__production').click();
+  await m.tell('Produce at 123 BPM');
+  hear(m);
+  m.s.apply({ name: 'setMasterBpm', args: { masterBpm: 125 } });
+  m.btn('Hear mine').click();
+  assert.equal(m.s.state.transport.masterBpm, 125);
+  assert.equal(m.ideaClips().length, 0);
+  hear(m);
+  assert.equal(m.ideaClips().length, 0);
 });

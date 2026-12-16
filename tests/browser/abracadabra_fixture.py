@@ -56,6 +56,16 @@ def main():
         says("Ready to compare."),
     ) if "--freeform" in sys.argv else (calls(tool("propose_requested_mix")),))
 
+    song = iter((
+        calls(tool("search_library", query="Recording Y")),
+        calls(tool("stem_passages", source="S2", role="drums", section="s1")),
+        calls(tool("draft_song", bpm=123, parts=[
+            {"passport": "P1", "lane": "B4", "bar": 1, "lengthBars": 4, "repeat": 4},
+            {"passport": "P1", "lane": "B2", "bar": 21, "lengthBars": 4, "repeat": 3},
+        ], why="A four-bar break and return.")),
+        calls(tool("finish_song", revision=1)),
+    ))
+
     class Daemon(BaseHTTPRequestHandler):
         def respond(self, value):
             self.send_response(200)
@@ -66,9 +76,10 @@ def main():
             self.respond({"models": [{"name": model}]})
 
         def do_POST(self):
-            self.rfile.read(int(self.headers["Content-Length"]))
+            payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             if self.path == "/api/chat":
-                self.respond({"message": next(answers, says("Done."))})
+                names = [t["function"]["name"] for t in payload.get("tools", [])]
+                self.respond({"message": next(song if "draft_song" in names else answers, says("Done."))})
             else:
                 self.respond({"capabilities": ["completion", "tools"]})
 

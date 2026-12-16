@@ -757,3 +757,16 @@ def test_status_reports_the_owners_agent_switch():
     assert off["agentOff"] is True
     on = producer_brain.status(opener=down, env={})
     assert on["agentOff"] is False
+
+
+def test_selected_model_recovers_from_cached_show_timeout():
+    name = "deepseek-v4.1-flash:1214-cloud"
+    env = _env(model=name)
+    daemon = FakeDaemon([name, "other"], caps={name: ["tools", "thinking"]},
+                        show_errors={name: TimeoutError()})
+    assert not _by_name(producer_brain.list_models(env=env, opener=daemon))[name]["usable"]
+    daemon.show_errors.clear()
+    resolved = producer_brain.resolve_model(None, "on", env=env, opener=daemon)
+    assert resolved["model"] == name and resolved["think"] is True
+    assert _by_name(producer_brain.list_models(env=env, opener=daemon))[name]["usable"]
+    assert daemon.bodies == [{"model": name}, {"model": "other"}, {"model": name}]

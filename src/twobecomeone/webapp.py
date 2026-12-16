@@ -301,6 +301,48 @@ class ConverseBody(BaseModel):
     score: dict[str, Any] | None = None
 
 
+class VariationNumbers(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
+
+
+class VariationDensity(VariationNumbers):
+    early: float | None = Field(ge=0, le=9)
+    late: float | None = Field(ge=0, le=9)
+
+
+class VariationClip(VariationNumbers):
+    density: VariationDensity | None = None
+    start: float = Field(ge=0)
+    beats: float = Field(gt=0)
+    phrases: int = Field(ge=0)
+    pitch: float
+    gain: float
+
+
+class VariationSlot(VariationNumbers):
+    density: VariationDensity | None = None
+    drums: float | None = Field(default=None, ge=0, le=1)
+    bass: float | None = Field(default=None, ge=0, le=1)
+    start: float = Field(ge=0)
+    beats: float = Field(gt=0)
+    choices: list[VariationClip] = Field(min_length=1, max_length=32)
+
+
+class VariationPlan(VariationNumbers):
+    solo: bool = False
+    anchor: float = Field(ge=0)
+    bpm: float = Field(gt=0)
+    bpb: int = Field(gt=0)
+    slots: list[VariationSlot] = Field(min_length=1, max_length=32)
+
+
+class VariationBody(VariationNumbers):
+    direction: str = Field(min_length=1, max_length=400)
+    plan: VariationPlan
+    model: str | None = Field(default=None, max_length=200)
+    think: Literal["off", "on", "low", "medium", "high"] = "off"
+
+
 class ProducerPrivacyBody(BaseModel):
     """The owner's lyrics setting. ``extra="forbid"`` makes any other field 422."""
 
@@ -524,6 +566,12 @@ def create_app(data_dir: str | Path | None = None, *, bind_host: str | None = No
     # ------------------------------------------------------------------
     # Imports
     # ------------------------------------------------------------------
+
+    @app.post("/api/producer/youtube-search")
+    def youtube_search(body: dict[str, str]):
+        from .sources import youtube_candidates
+        from .separator import demucs_available
+        return {"items": youtube_candidates(body.get("query", "")), "demucs": demucs_available()}
 
     @app.post("/api/imports/youtube", status_code=202)
     def import_youtube(body: TrackImportBody):
@@ -876,6 +924,18 @@ def create_app(data_dir: str | Path | None = None, *, bind_host: str | None = No
                 400 if exc.code in ("PRODUCER_EMPTY", "PRODUCER_MODEL_REFUSED",
                                     "PRODUCER_THINK_REFUSED") else 422
             )
+            raise err from exc
+
+    @app.post("/api/producer/develop")
+    def develop_variation(body: VariationBody):
+        plan = body.plan.model_dump()
+        if sum(len(slot["choices"]) for slot in plan["slots"]) > 128:
+            raise UserError("Too many variation choices.")
+        try:
+            return producer_brain.develop(body.direction, plan, model=body.model, think=body.think)
+        except producer_brain.ProducerUnavailable as exc:
+            err = UserError(str(exc), code=exc.code)
+            err.status = 503 if exc.code == "PRODUCER_MODEL_UNAVAILABLE" else 422
             raise err from exc
 
     @app.post("/api/producer/agent")

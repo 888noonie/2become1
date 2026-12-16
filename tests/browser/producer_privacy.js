@@ -179,7 +179,7 @@ try {
     'setting-off': 'timing only',
     'cloud-not-allowed': 'timing only: lyrics stay with local models',
     'tool-route': 'timing only: the tool-using Producer never gets lyrics unless you allow cloud',
-    'no-words': 'timing only (no lyrics in the score yet)',
+    'no-words': 'timing only (no lyrics included in the model score)',
   };
   const FORBIDDEN = /\/api\/stems|\/home\/|\/tmp\/|\.wav\b|\.flac\b|\.mp3\b|bufferReference|data:audio|sha256/;
 

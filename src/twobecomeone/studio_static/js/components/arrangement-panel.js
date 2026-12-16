@@ -332,7 +332,7 @@ export function mountArrangementPanel(opts) {
   const importBox = h('details', { class: 'daw__import' }, [h('summary', { text: 'Bring in stems' })]);
   const importNote = h('p', {
     class: 'daw__note',
-    text: 'Each track brings its four separated stems onto its four lanes (A: lanes 1–4, B: lanes 5–8). Separate a new track on the Performance desk first. A section is decoded at 48 kHz within the desk’s memory limits; Full length uses the higher limit.',
+    text: 'Each track brings its four separated stems onto its four lanes (A: lanes 1–4, B: lanes 5–8). Separate a new track on the Performance desk first. At 48 kHz each stem can use 40 MiB for sections or 128 MiB for Full length. The Producer panel controls the total memory limit.',
   });
   importBox.append(importNote);
   for (const group of ['A', 'B']) {
