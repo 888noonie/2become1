@@ -285,8 +285,10 @@ Evidence and the demo procedure: `docs/full-house-daw.md`.
 - Assets carry a Studio media URL as `bufferReference` (a stem section such as
   `/api/stems/{set}/audio?name=vocals&start=30&duration=60`). Decoded PCM lives
   in `DawSession.buffers` and never enters project JSON. The server refuses any
-  other reference shape. Decoding uses the desk's limits (40 MiB per stem and
-  320 MiB in all for sections, 128 / 1024 MiB for Full length).
+  other reference shape. Arrangement retains the per-stem decode ceilings
+  (40 MiB for sections, 128 MiB for Full length). The total Arrangement
+  allowance defaults to uncapped. Clearing the session checkbox restores
+  the 320 / 1024 MiB totals. The Performance desk retains its own limits.
 - No AudioContext exists until Play. Performance and Arrangement fire
   `twobecomeone:exclusive-play`; the other one stops. One context per session.
 - The live engine takes edits with `RealtimeEngine.replacePlan`: mixer values
@@ -524,6 +526,22 @@ Contract, evidence and limits: `docs/living-score.md`.
   `heardWords` allows it. `scoreUsed` is the only source for the disclosure
   line. An explanation shown to the musician (`explainOpening`) is built from
   measured facts, never from model text.
+
+### Producer variations and first-message timing
+
+- The local Inspect and Develop commands read the shared score. When a
+  request needs the score, join pending saved-word reads with
+  `lyrics.readyForScore`. Recheck turn and project authority afterwards.
+  Stop releases the wait. Never start transcription for a chat request.
+- Develop with model uses `/api/producer/develop` for one structured choice
+  over numeric options plus user direction. Keep transcript text, audio,
+  history, media references and clip IDs out of the plan. Check both
+  server validation and browser choice validation.
+- Develop saves only from the musician's separate-version button. Validate
+  on a scratch engine and use a fresh ID. Preserve the live edit history,
+  source arrangement and Save target. Full track Jam uses the reviewed
+  draft path instead. See `docs/living-score.md` and
+  `docs/abracadabra-0-contract.md`.
 
 ## Static assets
 

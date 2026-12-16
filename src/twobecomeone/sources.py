@@ -236,3 +236,39 @@ def search_torrents(query: str, index: int = 0, cap: int = 10) -> list[TorrentHi
         return _parse_archiveorg(data, cap)
 
     raise RuntimeError(f"unexpected response type from {url}: {type(data).__name__}")
+
+
+def youtube_candidates(query: str) -> list[dict]:
+    """Read public search metadata only. Never pass a result URL to the downloader."""
+    import json
+
+    query = " ".join(query.split())
+    if not 2 <= len(query) <= 120:
+        raise UserError("Enter a YouTube search of 2 to 120 characters.")
+    _require_ytdlp()
+    try:
+        result = subprocess.run(
+            ["yt-dlp", "--ignore-config", "--flat-playlist", "--skip-download",
+             "--dump-json", "--no-warnings", "--", f"ytsearch20:{query}"],
+            capture_output=True, text=True, timeout=35, check=True,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise UserError("YouTube search failed. Check the connection and yt-dlp.") from exc
+    found = {}
+    for line in result.stdout.splitlines():
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(row, dict):
+            continue
+        key, seconds = row.get("id"), row.get("duration")
+        if not isinstance(key, str) or not _YT_VIDEO_ID_RE.fullmatch(key):
+            continue
+        if not isinstance(seconds, (int, float)) or not 30 <= seconds <= 600:
+            continue
+        found[key] = dict(url=canonicalize_youtube_url(f"https://youtu.be/{key}"),
+                          title=str(row.get("title") or key)[:160],
+                          channel=str(row.get("channel") or row.get("uploader") or "")[:80],
+                          seconds=int(seconds))
+    return list(found.values())[:5]

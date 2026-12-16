@@ -257,8 +257,10 @@ never run for a composition that may still be refused.
 1. Stage every part's section decode with
    `loadSource(url, { stage, signal, alive: authority.live })`.
    - The section URL is `/api/stems/{set}/audio?name={role}&start=…&duration=30|60|90`.
-   - The budget is checked on the sum, against what is already committed: 40 MiB
-     per stem and 320 MiB in all, as today.
+   - Arrangement totals are uncapped by default. Unchecking “Remove the total
+     Arrangement memory limit” restores the 320 MiB section or 1024 MiB full
+     limit across committed and staged audio. Per-stem limits remain 40 and
+     128 MiB respectively. Browser memory can still run out.
 2. Any decode failure, abort or authority loss drops the stage. Nothing is
    published or charged, and the reply names the failing part.
 3. `EditEngine.propose` dry-runs the whole composition, reading lengths from the
@@ -443,3 +445,88 @@ the PM's real-song listening.
    - Cancel retires the request at once.
    - Nothing is placed on failure, timeout or a stale return.
    - No invented progress or ETA.
+
+### Library alternatives for open arrangement requests (15 December 2026)
+
+When a steady drums or bass lookup fails, an open creative brief can trigger
+one additional role search per role. The Producer sees up to four other
+recordings from the first ten complete sets, ranked by distance from project
+tempo at half, normal or double tempo. The extra search appears in What I
+checked. This is a shortlist only. The model must request another passage and
+the ordinary waveform, analysis, passport and placement checks still apply.
+The six-round limit stays in place. The brief detector uses English keywords
+and conservative exclusions for named sources and restrictions. A specific
+failed lookup still asks for a choice. A genre search can return zero when
+suitable recordings lack that tag.
+
+## Full track production (15 December 2026)
+
+In Arrangement, choose Jam and check **Produce full track**. For a hands-off
+first take, also check **Apply new Producer compositions and edit ideas
+automatically**. Leave this second setting off to review before Hear it. Try
+a brief such as “Keep both my vocal lanes intact. Find drums and bass from
+my library, build a 64-bar arrangement with a sparse opening, a break and a
+return, and taper off under the last vocal.” Save before reloading the Studio.
+
+The checkbox sets `project.production` for this request only. It selects a
+14-round tool loop with library and score reads, `draft_song` and
+`finish_song`. The normal six-round, three-passage path stays available
+with the box off. The mode grants no transport, confirmation or owner actions.
+An analysis wait can restart the request through the existing analysis flow.
+
+Each full track draft can specify a project tempo from 20 to 400 BPM. Omitting
+it uses the original tempo. Hear it applies the reviewed tempo and clips in one
+edit. Hear mine and Undo restore the original tempo unless the musician has
+changed it. The tempo affects existing fitted clips and the time covered by
+manual clips. Source bounds still apply. The server routes a misplaced role
+to the matching lane in the same bank, or the other bank if the first is
+occupied by existing material. The draft report lists corrections. If neither
+lane is free across all copies, Producer receives the occupied spans to revise.
+
+Each complete draft uses current passage IDs. A part specifies the lane,
+one-based bar, project length in bars and optional consecutive copy count
+(including the first), plus the ordinary speed, gain and fade controls.
+Each copy uses the same in-point. The draft report gives the revision, occupied
+bar spans and remaining clip count. A valid draft replaces the old one. A failed revision leaves the previous valid draft available for explicit review. Only a
+separate finish call for the current valid revision can return a composition.
+The server checks the files and passage fingerprints again. Natural speed
+keeps the original tempo. Fit uses the literal tempo ratio, including on
+half-time recordings. Neither guarantees a beat-aligned loop.
+
+The browser verifies the whole plan against actual decoded durations,
+preserves existing clips and refuses overlapping parts on one lane. Existing
+clips count towards the 32-clip export limit. Repeated cuts share decoded
+audio. The browser renders the opening, up to 16 bars or 39 seconds, on a
+scratch project. At a peak of -1 dBFS or above it can try lowering the new
+clips by up to 3 dB. It keeps the alternative only for a lower peak of at
+least -12 dBFS with no new problem category. No later section is certified.
+A failed measurement is disclosed. The result is one editable batch with
+Hear mine, Keep, Reject and Undo. The browser does not start playback.
+
+The tool limit bounds a request. The model can still stop early, choose
+short material or miss an instruction. Numbered handle instructions like
+“S3 verse 1 bass” get an additional explicit section check. Free-form names
+are interpreted by the model. Review the source list before keeping a take.
+
+### Finishing an arrangement and finding missing parts
+
+After six discovery rounds (14 for full tracks), an unfinished turn with
+passages and no pending action can use two more calls. Only placement or
+draft and finish are available. The original passage identities and
+validation rules still apply.
+
+In Jam, open **YouTube fallback in Jam** and enter public search words
+before sending the brief. A blank field disables it. Any agent reply with
+no action can trigger this search, including a clarification. YouTube gets
+the separate query. Search checks up to 20 results and offers at most five
+videos between 30 seconds and ten minutes. Titles and BPM claims are
+unverified. Check the link and permission before selecting one recording.
+
+The approval button queues the normal YouTube import. Studio follows
+auto separation and checks all four playable roles on one Demucs set.
+If necessary it requests explicit Demucs when there is no active job.
+A new request or a project change prevents continuation. Stop ends the
+wait and jobs already submitted may still finish in Activity. Once ready,
+the original brief continues with the imported source handle. Analysis
+and the usual arrangement checks still apply. No result guarantees a
+suitable part. The search field clears on import.

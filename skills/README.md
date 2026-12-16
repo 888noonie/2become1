@@ -10,7 +10,7 @@ The Producer ranks and plans from measurements. It does not hear the music. The 
 | [2become1-lyric-lens](2become1-lyric-lens/SKILL.md) | Timed vocals, three-bar preview, quoted lyric search and reversible vocal arrangements |
 | [clockwork-audio](clockwork-audio/SKILL.md) | Transport, Stop, Draw Levels, live playback against WAV export |
 | [musical-analysis](musical-analysis/SKILL.md) | Section fingerprints and chorus ranking |
-| [autonomous-producer](autonomous-producer/SKILL.md) | Take the decks, human takeover, remembered plans, measured takes (unmerged branch) |
+| [autonomous-producer](autonomous-producer/SKILL.md) | Inspect, Develop, full track Jam, measured takes and human takeover |
 | [audio-validation](audio-validation/SKILL.md) | Negative controls and export evidence |
 | [stem-audio-contract](stem-audio-contract/SKILL.md) | Stem identity, preview URL, Range, sections, waveform, refusals, stretch wording |
 | [stem-workspace](stem-workspace/SKILL.md) | Keep-mounted Studio, Cutting Room, stem identity, Stem-Focus, role visuals |

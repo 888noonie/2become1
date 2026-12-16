@@ -1650,6 +1650,7 @@ test('R5.6 a staged import re-checks the live total before it publishes: PCM pub
   const s = new DawSession({
     fetchImpl: async () => ({ ok: true, arrayBuffer: async () => new ArrayBuffer(8) }), decodeAudio,
   });
+  s.unlimitedArrangementAudio = false; // Exercise the optional aggregate limit.
   const urls = Array.from({ length: 30 }, (_, i) => `/api/stems/set${i}/audio?name=vocals&start=0&duration=30`);
   for (const u of urls.slice(0, 27)) await s.loadSource(u);
   let hits = 0;
@@ -1697,4 +1698,16 @@ test('R5.6 an accepted passage is published once, when the idea is offered', asy
   m.btn('Hear it').click();
   assert.ok(ideaClip(m.s));
   assert.ok(m.s.buffers[ideaClip(m.s) && m.s.state.assets[ideaClip(m.s).assetId].bufferReference], 'the clip’s audio is in the session');
+});
+
+test('automatic Producer applies a validated proposal after the turn and allows Hear mine', async () => {
+  const m = await mounted({
+    groups: ['A', 'B'],
+    onAgent: () => ({ status: 200, body: { actions: [{ type: 'propose', intent: HEADLINE }] } }),
+  });
+  m.prod.querySelector('.daw__automatic').click();
+  await m.tell('put the vocal at bar 17');
+  assert.ok(ideaClip(m.s), m.prod.textContent.slice(-600));
+  m.btn('Hear mine').click();
+  assert.equal(ideaClip(m.s), undefined);
 });

@@ -31,7 +31,7 @@ try {
     await delay(100);
   }
   browser = await chromium.launch({ executablePath: resolveChromium(), args: ['--mute-audio', '--disable-audio-output', '--autoplay-policy=no-user-gesture-required'] });
-  const page = await browser.newPage();
+  const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
   const pageErrors = [];
   page.on('pageerror', error => pageErrors.push(error.message));
   page.on('console', msg => { if (msg.type() === 'error') console.error(msg.text()); });
@@ -81,6 +81,68 @@ try {
   await button('Keep it').click();
   await button('Undo').click();
   assert.equal((await clips()).length, 0);
+  if (!liveModel) {
+    const start = await revision();
+    await page.locator('.daw__production').check();
+    await page.locator('.daw__automatic').check();
+    const tempo = () => page.evaluate(() => window.__arrangement.session.state.transport.masterBpm);
+    const originalTempo = await tempo();
+    await input.fill('Produce 32 bars at 123 BPM with a drum break and return.');
+    await input.press('Enter');
+    try {
+      await page.locator('.daw__talk-log').getByText(/Reviewed arrangement through bar 32/).first().waitFor({ timeout: 45000 });
+    } catch (error) {
+      throw Error(await page.locator('.daw__talk-log').innerText(), { cause: error });
+    }
+    assert.match(await page.locator('.daw__talk-log').innerText(), /measured the opening only/);
+    assert.equal((await clips()).length, 7);
+    assert.equal(await revision(), start + 1);
+    assert.equal(await tempo(), 123);
+    await button('Hear mine').click();
+    assert.equal(await tempo(), originalTempo);
+    assert.equal((await clips()).length, 0);
+    await button('Reject').click();
+    await page.locator('.daw__production').uncheck();
+    await page.locator('.daw__automatic').uncheck();
+    console.log('PASS full track, offline opening measurement and reversal');
+  }
+  if (!liveModel) {
+    const stub = (pattern, json) => page.route('**/api/' + pattern, route => route.fulfill({ json }), { times: 1 });
+    await stub('producer/agent', { actions: [], reply: 'No match.' });
+    await stub('producer/youtube-search', { demucs: true, items: [
+      { title: 'Test instrumental', channel: 'Fixture', seconds: 200, url: 'https://www.youtube.com/watch?v=abcdefghijk' },
+    ] });
+    await stub('imports/youtube', { status: 'complete', result: { track_id: 'fixture' } });
+    await stub('jobs?kind=separate&limit=100', { items: [] });
+    await stub('tracks/fixture/stems', { variants: ['drums', 'bass', 'other', 'vocals'].map(name =>
+      ({ name, stem_set_id: 'testset', method: 'demucs', audio_url: '/fixture' })) });
+    await card.getByText('YouTube fallback in Jam').click();
+    await card.getByRole('searchbox').fill('deep house instrumental');
+    await input.fill('Arrange a track with drums');
+    await input.press('Enter');
+    const approve = card.getByRole('button', { name: /I have permission/ });
+    await approve.waitFor({ timeout: 8000 });
+    await page.waitForFunction(() => document.querySelector('.daw__producer-card form').getAttribute('aria-busy') !== 'true');
+    await stub('producer/agent', { actions: [], reply: 'Imported source checked.' });
+    const resumed = page.waitForRequest(r => r.url().endsWith('/api/producer/agent'), { timeout: 8000 });
+    await page.route('**/audit.js', route => route.fulfill({ path: 'tests/browser/a11y.js', contentType: 'text/javascript' }));
+    for (const [width, height] of [[1280, 800], [390, 844]]) {
+      await page.setViewportSize({ width, height });
+      if (width === 390) await page.locator('#sidebar-open').click();
+      await approve.focus();
+      const audit = await page.evaluate(async () => (await import('/audit.js')).auditDocument(document, { viewportWidth: innerWidth }));
+      assert.deepEqual(audit.findings.filter(f => f.severity !== 'info'), []);
+    }
+    await approve.press('Enter');
+    const continuation = (await resumed).postDataJSON();
+    const added = continuation.project.sources.find(s => s.trackId === 'fixture');
+    assert.equal(added.stemSetId, 'testset');
+    assert.ok(continuation.message.includes(added.handle));
+    await card.getByText('Imported source checked.').first().waitFor();
+    await page.keyboard.press('Escape');
+    await page.setViewportSize({ width: 1280, height: 800 });
+    console.log('PASS YouTube fallback and guarded continuation');
+  }
   let releaseRequest;
   const pending = new Promise(resolve => { releaseRequest = resolve; });
   await page.route('**/api/producer/agent', releaseRequest, { times: 1 });

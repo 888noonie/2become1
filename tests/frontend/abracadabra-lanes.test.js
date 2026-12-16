@@ -107,6 +107,7 @@ test('groups() reports a bank that holds more than one recording as {mixed, sour
 test('a staged decode over the budget is BUDGET_EXCEEDED and charges nothing', async () => {
   const s = makeSession();
   const stage = new Map();
+  s.unlimitedArrangementAudio = false;
   s.decodedBytes = 320 * 1024 * 1024 - 1000; // what is already committed
   await assert.rejects(
     s.loadSource('/api/stems/set-a/audio?name=vocals&start=0&duration=30', { stage }),

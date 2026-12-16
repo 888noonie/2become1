@@ -16,7 +16,7 @@
 // the section start minus the cut start, and the clip length follows the
 // shared time-math (fit to project tempo or the stem's own speed).
 
-import { GROUP_BASE, ROLES, ROLE_LABEL } from './daw-session.js';
+import { EXPORT_CLIP_LIMIT, GROUP_BASE, ROLES, ROLE_LABEL } from './daw-session.js';
 import { MIN_VOLUME_DB } from './project-state.js';
 import { MIN_CLIP_DURATION_BEATS, beatsToSourceSeconds, sourceAdvanceRate } from './time-math.js';
 
@@ -706,11 +706,21 @@ export function buildIdea(state, spec, { analyses = {}, groups = {}, records = {
       if (durationBeats - Math.floor(durationBeats) < 1e-3) durationBeats = Math.floor(durationBeats);
       durationBeats = Math.max(MIN_CLIP_DURATION_BEATS, durationBeats);
     }
+    if (from && m.projectBars) {
+      const requested = m.projectBars * bpb;
+      if (durationBeats + 0.004 < requested || m.fadeIn + m.fadeOut > requested) {
+        return { refusal: `The ${m.stem} passage on ${tag} cannot fill ${m.projectBars} bars with these fades.`, fields: [] };
+      }
+      durationBeats = Math.min(durationBeats, requested);
+    }
     const trackIndex = Number.isInteger(m.laneIndex) ? m.laneIndex : laneIndex(m.song, m.stem);
     // A clip the musician kept owns its time on its lane. A new part never
     // plays on top of it: it comes in where the kept clip ends.
     const clear = clearOfKept(state, spec.kept, trackIndex, m.afterVocal && vocalEnd != null ? vocalEnd : m.startBeat, durationBeats);
     const startBeat = clear.startBeat;
+    if (clear.moved && from && m.projectBars) {
+      return { refusal: `A clip of yours occupies ${state.tracks[trackIndex].name} at ${fmtPos(m.startBeat, bpb)}. Choose an open lane or bar.`, fields: [] };
+    }
     if (clear.moved) {
       notes.push(`your kept ${state.tracks[trackIndex].name} clip stays at ${fmtPos(clear.kept.timelineStartBeat, bpb)}, so this part comes in after it`);
     }
@@ -775,7 +785,7 @@ export function buildIdea(state, spec, { analyses = {}, groups = {}, records = {
     if (from) {
       composed.push({
         clipId: m.clipId, trackIndex, role: m.stem, title: group.title, trackId: group.trackId, stemSetId: src.stemSetId, passage: m.passage.name,
-        speed: m.speed, rate, nativeBpm, bpmSource: from.bpmSource ?? null, projectBpm: bpm, startBeat: want.startBeat, durationBeats: want.durationBeats,
+        speed: m.speed, rate, nativeBpm, gainDb: want.gainDb, bpmSource: from.bpmSource ?? null, projectBpm: bpm, startBeat: want.startBeat, durationBeats: want.durationBeats,
         url: src.url, cutFrame: src.startFrame, passageFrame: src.passageFrame, sampleRate: src.rate, inPointSec: want.sourceOffsetSec,
         firstHeardSec: src.firstHeardSec, roundingSec: src.roundingSec, moved: clear.moved,
       });
@@ -922,7 +932,7 @@ export const COMPOSE_MAX_PARTS = 3;
 export const COMPOSE_LANE_ROLES = Object.freeze({
   A1: 'vocals', A2: 'drums', A3: 'bass', A4: 'other', B1: 'vocals', B2: 'drums', B3: 'bass', B4: 'other',
 });
-const COMPOSE_ACTION_KEYS = ['type', 'why', 'parts'];
+const COMPOSE_ACTION_KEYS = ['type', 'why', 'parts', 'song', 'bpm'];
 const COMPOSE_REQUIRED = ['passport', 'source', 'trackId', 'stemSetId', 'title', 'role', 'section', 'startSec', 'endSec', 'bars', 'lane', 'bar', 'speed'];
 const COMPOSE_OPTIONAL = ['stemSampleRate', 'gainDb', 'fadeIn', 'fadeOut', 'bpm', 'bpmSource'];
 const COMPOSE_SECTION_KEYS = ['id', 'name', 'basis', 'confidence'];
@@ -949,15 +959,20 @@ export function validateComposeAction(action) {
   if (action.type !== 'compose') return invalid('this is not a composition');
   if (action.why !== undefined && typeof action.why !== 'string') return invalid('the composition’s reason is not text');
   if (!Array.isArray(action.parts) || action.parts.length === 0) return invalid('the composition has no parts');
-  if (action.parts.length > COMPOSE_MAX_PARTS) {
-    return { ok: false, code: 'TOO_MANY_PARTS', error: `a composition holds at most ${COMPOSE_MAX_PARTS} parts, and this has ${action.parts.length}` };
+  if (action.song !== undefined && action.song !== true) return invalid('invalid song flag');
+  if (action.bpm !== undefined && (!action.song || !NUMBER(action.bpm) || action.bpm < 20 || action.bpm > 400)) {
+    return invalid('a full track tempo must be between 20 and 400 BPM');
   }
-  const lanes = new Set();
+  const limit = action.song ? EXPORT_CLIP_LIMIT : COMPOSE_MAX_PARTS;
+  if (action.parts.length > limit) {
+    return { ok: false, code: 'TOO_MANY_PARTS', error: `a composition holds at most ${limit} parts, and this has ${action.parts.length}` };
+  }
+  const lanes = new Map();
   const parts = [];
   for (const [i, raw] of action.parts.entries()) {
     const at = i + 1;
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return invalid(`part ${at} is not an object`, { part: at });
-    const stray2 = Object.keys(raw).find((k) => !COMPOSE_REQUIRED.includes(k) && !COMPOSE_OPTIONAL.includes(k));
+    const stray2 = Object.keys(raw).find((k) => !COMPOSE_REQUIRED.includes(k) && !COMPOSE_OPTIONAL.includes(k) && !(action.song && k === 'lengthBars'));
     if (stray2) return invalid(`part ${at} has an unknown field “${stray2}”`, { part: at });
     for (const k of COMPOSE_REQUIRED) if (raw[k] === undefined) return invalid(`part ${at} has no ${k}`, { part: at });
     for (const k of ['passport', 'source', 'trackId', 'stemSetId', 'title']) if (!nonEmpty(raw[k])) return invalid(`part ${at}: ${k} is empty`, { part: at });
@@ -986,8 +1001,16 @@ export function validateComposeAction(action) {
     if (bpmSource !== null && !['measured', 'entered'].includes(bpmSource)) return invalid(`part ${at}: bpmSource is not valid`, { part: at });
     if (raw.speed === 'fit' && bpm === null) return invalid(`part ${at}: a fit needs the recording's tempo`, { part: at });
     if (!(raw.lane in COMPOSE_LANE_ROLES)) return invalid(`part ${at}: “${raw.lane}” is not a lane`, { part: at });
-    if (lanes.has(raw.lane)) return { ok: false, code: 'LANE_DUPLICATE', error: `two parts are on lane ${raw.lane}`, part: at };
-    lanes.add(raw.lane);
+    if (action.song && (!Number.isInteger(raw.lengthBars) || raw.lengthBars < 1 || raw.lengthBars > 128 || raw.bar > 999)) {
+      return invalid(`part ${at}: invalid project bar or length`);
+    }
+    const spans = lanes.get(raw.lane) ?? [];
+    const end = raw.bar + (raw.lengthBars ?? 0);
+    if (spans.some(([a, b]) => !action.song || (a < end && raw.bar < b))) {
+      return { ok: false, code: 'LANE_DUPLICATE', error: `two parts conflict on lane ${raw.lane}`, part: at };
+    }
+    spans.push([raw.bar, end]);
+    lanes.set(raw.lane, spans);
     parts.push({ ...structuredClone(raw), gainDb, fadeIn, fadeOut, bpm, bpmSource });
   }
   // The role check comes after every part has been read, so a shape error is never hidden by it.
@@ -1038,6 +1061,7 @@ export function composeSpec(parts, { bpb, clipIds, hand = [] }) {
         basis: part.section.basis, confidence: part.section.confidence, evidence: [],
       },
       lengthBars: part.bars,
+      projectBars: part.lengthBars,
       startBeat: (part.bar - 1) * bpb,
       pitch: 0,
       fadeIn: part.fadeIn,

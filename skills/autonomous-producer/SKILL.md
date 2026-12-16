@@ -2,7 +2,7 @@
 name: autonomous-producer
 description: >
   Change the 2become1 Producer that takes the decks, revises an arrangement,
-  and returns control. Use when a remembered plan, a late callback, or Take
+  and returns control. Covers Inspect, Develop and full track Jam. Use when a remembered plan, a late callback, or Take
   over can move or delete the musician's clips.
 ---
 
@@ -10,7 +10,7 @@ description: >
 
 ## When to use
 
-Changing Take the decks, Try another, More energy, Keep, Hear mine, Take over, Take back, Restore, or You play.
+Changing Living Score proposals, full track Jam, Take the decks, Try another, More energy, Keep, Hear mine, Take over, Take back, Restore, or You play.
 
 ## Problem
 
@@ -138,15 +138,40 @@ Failed, and must stay failed:
 - Aborting the fetch while leaving `conv.busy` true. Ordinary commands, including Stop, never ran.
 - Expecting `arrangementDirty` to protect the next take. It does not.
 
-Still true after the repair: a command that names a clip may replace it. A new Take the decks may replace untouched Producer clips. A preserved clip can sit beside a new vocal. The Producer plans from analysis and commits without hearing the candidates.
+Still true after the repair: a command that names a clip may replace it. A new Take the decks may replace untouched Producer clips. A preserved clip can sit beside a new vocal. The Producer uses signal measurements. Musical acceptance belongs to the musician.
 
 ## What not to do
 
-Do not invent a governance layer or a new project type. Do not treat a remembered spec as safe for fields the command still names. Do not leave the input disabled after control returns. Do not claim the Producer heard its candidates. Measuring candidates before commit is the next bottleneck recorded in `docs/the-maestro.md`; the section below records the unmerged attempt.
+Do not invent a governance layer or a new project type. Do not treat a remembered spec as safe for fields the command still names. Do not leave the input disabled after control returns. Do not claim the Producer heard its candidates.
 
-## Measured takes (unmerged: `claude/first-hearing`)
+## Choose the editing path
 
-Not on `main`. Branch `claude/first-hearing`, checkpoint `dbc92e2`, independently accepted for its scope (stale-request authority for Play and audition completion). PM listening acceptance is outstanding; it is not merged or released. Read `docs/first-hearing.md` on that branch before reusing any of this.
+- For full track Jam, trace `draft_song` and `finish_song` in `producer_agent.py`.
+  Check the reviewed revision, source fingerprints, lane ownership and the
+  existing clips in the 32-clip allowance. The scratch render covers the
+  opening only. See [the composition contract](../../docs/abracadabra-0-contract.md).
+- For Inspect or Develop, start in `arrangement/develop.js`. Convert the
+  one-based bar and beat plus zero-based ticks at 960 per beat. Check the
+  latest audible vocal entry against the marker and exact stem-set identity.
+  Use `score-matrix.js` for density. A missing reading stays unknown.
+- Exercise a duet pickup and a single-source project at the export limit.
+  In a solo recut verify the source offset at the clip's actual rate, the
+  original lane window and every clip crossing the marker. Inspect the
+  proposed copy on a scratch engine. Save with a fresh ID and check that
+  the original serialization, undo history and next Save target stay intact.
+- Test local and `with model` requests separately. Inspect the numeric plan
+  and single structured answer at `/api/producer/develop`. Reject bad indices,
+  duplicate slots, out-of-window delays and unexpected fields on both sides.
+  Separate model elapsed time from transcript loading, decoding and rendering.
+  Start with `tests/frontend/develop.test.js` and `tests/test_producer_develop.py`.
+- If a reply names an unexpected model, compare the actual server environment,
+  the chat selection and the reply. A login shell may predate the desktop
+  launcher's environment file. For tests of the built-in local default use
+  `env -u TWOBECOMEONE_PRODUCER_MODEL PYTHONPATH=src .venv/bin/pytest -q`.
+
+## Measured takes
+
+See [First Hearing](../../docs/first-hearing.md) for the audition path.
 
 - Build the candidate on a scratch `EditEngine` from `session.edit.snapshot()`; the live project changes only through one validated batch.
 - Render the window through the export path (`compileRenderPlan` + `renderOffline`), never a second engine. Excerpt and export agree to about −120 dBFS, not bit-identically.
@@ -155,4 +180,3 @@ Not on `main`. Branch `claude/first-hearing`, checkpoint `dbc92e2`, independentl
 - Comparison counts problems: the alternative (a drum crossfade) wins only with fewer problems and nothing worse; a tie keeps the requested take.
 - Every await can be overtaken by Take over, Stop, You play, Open, New, a same-recording reload or a hand edit. Capture identity at request time (turn and epoch, load snapshot, import generation, project generation, transport token, per-Play ticket) and re-check after every await and immediately before the write or Play. Guard the shared paths, not each caller.
 - Evidence is `pending` until the terminal reply and carries its request id and project generation; a cancelled take never counts.
-- Open: 15–30 s per measured take (render starts at frame 0), one repair type only, Jam and typed refinements unmeasured.

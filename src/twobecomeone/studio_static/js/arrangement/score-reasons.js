@@ -33,7 +33,7 @@ export function producerScoreFor(session, { peaksFor, wordsFor, includeWords = f
     const state = session?.state;
     if (!state || !Array.isArray(state.clips) || state.clips.length === 0) return null;
     const matrix = buildScore(state, { mode: 'arrangement', resolution: 'bar', peaksFor, wordsFor });
-    const payload = toProducerScore(matrix, { includeWords: includeWords === true });
+    const payload = toProducerScore(matrix, { includeWords: includeWords === true, maxBytes: includeWords === true ? 8192 : 4096 });
     if (!payload || payload.error) return null;
     return payload;
   } catch (err) {
@@ -46,7 +46,7 @@ const REDUCTION_WORDS = {
   'cells-2-bar': 'at 2-bar detail',
   'cells-4-bar': 'at 4-bar detail',
   'phrases-per-bar': 'with phrases merged per bar',
-  'phrase-text': 'with word text dropped',
+  'phrase-text': 'with lyrics omitted from the model score to fit the size limit',
 };
 
 /**
@@ -74,13 +74,15 @@ const WORDS_PHRASE = {
   'setting-off': 'timing only',
   'cloud-not-allowed': 'timing only: lyrics stay with local models',
   'tool-route': 'timing only: the tool-using Producer never gets lyrics unless you allow cloud',
-  'no-words': 'timing only (no lyrics in the score yet)',
+  'no-words': 'timing only (no lyrics included in the model score)',
 };
 
 function baseLine(used, sentScore, meta) {
   const bars = Number(used.bars);
   const count = Number.isFinite(bars) ? `${bars} bar${bars === 1 ? '' : 's'}, ` : '';
-  const words = WORDS_PHRASE[used.wordsReason] ?? (used.words === true ? 'with words' : 'timing only');
+  const words = used.wordsReason === 'no-words' && Array.isArray(used.reduced) && used.reduced.includes('phrase-text')
+    ? 'timing only'
+    : WORDS_PHRASE[used.wordsReason] ?? (used.words === true ? 'with words' : 'timing only');
   const reduced = Array.isArray(used.reduced) && used.reduced.length
     ? `, ${used.reduced.map((r) => REDUCTION_WORDS[r] ?? r).join(', ')}`
     : '';

@@ -127,6 +127,7 @@ export class DawSession {
     this.importGeneration = { A: 0, B: 0 };
     // Aborted when Open or New begins, so a passage fetch for the old project stops.
     this._sourceAbort = new AbortController();
+    this.unlimitedArrangementAudio = true;
     this.decodedBytes = 0;
     this.ctx = null;
     this.monitor = null;
@@ -543,7 +544,7 @@ export class DawSession {
     }
     let held = this.decodedBytes;
     if (stage) for (const [u, r] of stage) if (!this.buffers[u]) held += r.bytes;
-    if (held + decoded > limits.total) {
+    if (!this.unlimitedArrangementAudio && held + decoded > limits.total) {
       throw Object.assign(new Error(`would hold ${((held + decoded) / MIB).toFixed(1)} MiB of decoded audio, over the ${limits.total / MIB} MiB limit`), { code: 'BUDGET_EXCEEDED' });
     }
     const channels = [];
@@ -654,7 +655,7 @@ export class DawSession {
     // published and nothing is applied.
     let adding = 0;
     for (const [url, record] of staged) if (!this.buffers[url]) adding += record.bytes;
-    if (this.decodedBytes + adding > limits.total) {
+    if (!this.unlimitedArrangementAudio && this.decodedBytes + adding > limits.total) {
       return {
         ok: false, refused: 'over-budget',
         reason: `The song would bring the decoded audio to ${((this.decodedBytes + adding) / MIB).toFixed(1)} MiB, over the ${limits.total / MIB} MiB limit, so nothing was placed.`,
@@ -710,7 +711,7 @@ export class DawSession {
     if (token && !this.current(token)) return false;
     let adding = 0;
     for (const [url, record] of stage) if (!this.buffers[url]) adding += record.bytes;
-    if (this.decodedBytes + adding > this.#sourceLimits().total) return false;
+    if (!this.unlimitedArrangementAudio && this.decodedBytes + adding > this.#sourceLimits().total) return false;
     for (const [url, record] of stage) this.#publish(url, record);
     stage.clear();
     return true;
@@ -973,8 +974,18 @@ export class DawSession {
 
   // ---------------------------------------------------------------- persistence
 
-  #savedDocument() {
-    const doc = JSON.parse(this.edit.serialize());
+  #savedDocument(variation = null) {
+    const engine = variation ? this.edit.scratch() : this.edit;
+    if (variation) {
+      for (let i = 0; i < variation.length; i += 64) {
+        engine.run({ name: 'batch', args: { commands: variation.slice(i, i + 64) } });
+      }
+    }
+    const doc = JSON.parse(engine.serialize());
+    if (variation) {
+      const used = new Set(doc.clips.map(c => c.assetId));
+      for (const id of Object.keys(doc.assets)) if (!used.has(id)) delete doc.assets[id];
+    }
     doc.transport.isPlaying = false;
     return doc;
   }
@@ -1010,7 +1021,7 @@ export class DawSession {
     if (!this.current(token)) throw new Error('The project changed.');
     const added = [...staged.keys()].filter(url => !this.buffers[url]);
     const bytes = added.reduce((sum, url) => sum + staged.get(url).bytes, this.decodedBytes);
-    if (bytes > limits.total) throw new Error('Insufficient decoded audio budget to keep Undo available.');
+    if (!this.unlimitedArrangementAudio && bytes > limits.total) throw new Error('Insufficient decoded audio budget to keep Undo available.');
     for (const url of added) this.#publish(url, staged.get(url));
     const result = this.apply({ name: 'restoreSnapshot', args: { project: state } });
     if (!result.ok) {
@@ -1036,7 +1047,8 @@ export class DawSession {
    *                    a newer Send, New, Open) writes nothing.
    * Either way the open arrangement becomes the one just written.
    */
-  async save(name = this.projectName, { newId = false, id: overwriteId = null, alive = null } = {}) {
+  async save(name = this.projectName, { newId = false, id: overwriteId = null, alive = null, variation = null } = {}) {
+    if (variation && (!newId || overwriteId || !alive)) throw new Error('A variation requires a fresh save and a current project.');
     const label = String(name || '').trim() || 'Untitled arrangement';
     const rand = this.deps.randomId ?? (() => Math.random().toString(36).slice(2, 8));
     const live = () => typeof alive !== 'function' || alive();
@@ -1067,7 +1079,7 @@ export class DawSession {
     const res = await this.deps.fetchImpl(`/api/arrangements/${id}`, {
       method: 'PUT',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ name: label, project: this.#savedDocument() }),
+      body: JSON.stringify({ name: label, project: this.#savedDocument(variation) }),
     });
     if (!res.ok) {
       const body = await res.json().catch(() => null);
@@ -1079,6 +1091,8 @@ export class DawSession {
       // the export that depended on it fails clearly.
       throw new Error('this save belongs to an arrangement that is no longer open');
     }
+    // Saving a separate variation never redirects subsequent Save or Export.
+    if (variation) return { id, name: label, revision };
     this.projectId = id;
     this.projectName = label;
     this.savedRevision = revision;

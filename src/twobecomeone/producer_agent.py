@@ -138,6 +138,8 @@ SECONDS_CHOICES = (30, 60, 90)
 DEFAULT_SECONDS = 60
 DEFAULT_START = 30.0
 MAX_ROUNDS = 6
+SONG_ROUNDS = 14
+SONG_CLIPS = 32
 MAX_RESULTS = 10
 MAX_REPLY = 700
 # One turn carries at most twelve actions (songs, an idea and controls).
@@ -873,7 +875,7 @@ HOW YOU CHOOSE
 STEMS AND SOURCES
 - For vocals from one named recording over drums or bass from other recordings, even with empty banks, start by calling search_library once per title. Use the returned source handles to call stem_passages for each requested role. Then call place_passages once. Leave both banks as they are.
 - Each recording already in the session has a source handle (S1, S2 ...) in the LIBRARY SOURCES block. A handle names one recording; A and B name whatever song is in that bank. Never ask the musician for a handle or a track id.
-- Use stem_passages to take a passage from one role of one recording. Give exactly one selector: section id, label, lyric or activity. For steady or active parts, or drums and bass without a specified section, use activity="steady". It ranks sustained waveform peaks locally, without measuring groove or timing. Respect explicit sections. If a requested steady part has no sustained activity, report that and ask for a different source or a specific section. Never silently substitute a named section. Read the returned passport.
+- Use stem_passages to take a passage from one role of one recording. Give exactly one selector: section id, label, lyric or activity. For steady or active parts, or drums and bass without a specified section, use activity="steady". It ranks sustained waveform peaks locally, without measuring groove or timing. Respect explicit sections. For open arrangement briefs, a style is a target, not necessarily a title or genre tag. Search by role with tempo_family=true (including half and double tempo) and drop restrictive filters if empty. If a steady part fails and alternatives are supplied, try another handle with the same role and activity="steady" before asking. Keep successful passports. Never override a named source or treat a candidate as a verified passage. For advice-only requests suggest components without placing anything. Never silently substitute a named section. Read the returned passport.
 - Use place_passages with one to three passports. A passage goes on the lane that holds its own role (vocals on a vocals lane, drums on a drums lane), each part on a different lane. Quote the passage numbers exactly; if one part fails, the whole composition is refused, so read the error and ask again.
 - stem_passages never starts an analysis. If it says a recording has not been listened to yet, tell the musician it needs analysing first; do not place anything.
 
@@ -981,6 +983,10 @@ class _Loop:
         # The one composition this request may propose, and the analysis wait
         # that ends it with nothing placed.
         self.composed: dict | None = None
+        self.production = self.project.get("production") is True
+        self.draft = None
+        self.draft_number = 0
+        self.required_sections = []
         self.await_analysis: dict | None = None
 
     # ------------------------------------------------------------ context
@@ -1589,7 +1595,98 @@ class _Loop:
                 return section
         return sections[0] if sections else None
 
-    def _compose(self, args: dict) -> tuple[dict, str]:
+    def _draft_song(self, args: dict) -> tuple[dict, str]:
+        """Resolve a complete revision. Only the reviewed revision can leave the turn."""
+        # A refused replacement must leave the last validated revision reviewable.
+        bpm = self._bounded(args["bpm"], 20, 400, "bpm", "song") if "bpm" in args else None
+        corrections = []
+        parts = args.get("parts")
+        room = SONG_CLIPS - len(self._clip_ids())
+        if room <= 0:
+            raise _ToolError("The arrangement has no space left under the 32-clip export limit.")
+        if not isinstance(parts, list) or not 1 <= len(parts) <= room:
+            raise _ToolError(f"Give one complete draft within {room} available clips.")
+        existing = {}
+        for lane_id, lane_data in zip(LANE_ROLE_BY_ID, self.project.get("lanes") or []):
+            if not isinstance(lane_data, dict):
+                continue
+            for clip in lane_data.get("clips") or []:
+                if isinstance(clip, dict):
+                    left, right = _clip_span(clip, _number(self.project.get("beatsPerBar")) or 4)
+                    if left is not None and right is not None:
+                        existing.setdefault(lane_id, []).append((left, right))
+
+        expanded = []
+        occupied = {}
+        for raw in parts:
+            if not isinstance(raw, dict):
+                raise _ToolError("Every part must be an object.")
+            part = dict(raw)
+            bars = self._bounded(part.pop("lengthBars", None), 1, 128, "lengthBars", "part")
+            repeat = self._bounded(part.pop("repeat", 1), 1, SONG_CLIPS, "repeat", "part")
+            bar = self._bounded(part.get("bar"), 1, 999, "bar", "part")
+            if not all(n.is_integer() for n in (bar, bars, repeat)):
+                raise _ToolError("Use whole numbers for bar, lengthBars and repeat.")
+            if len(expanded) + repeat > room:
+                raise _ToolError(f"Repeats exceed the {room} clips left for export. Shorten the draft.")
+            lane = part.get("lane")
+            if not isinstance(lane, str) or lane not in LANE_ROLE_BY_ID:
+                raise _ToolError("Choose a valid lane.")
+            passport = part.get("passport")
+            record = self.passports.get(passport) if isinstance(passport, str) else None
+            end = bar + bars * repeat
+            if record:
+                # Route the whole phrase, repeats included. Never move an existing clip.
+                choices = [k for k, role in LANE_ROLE_BY_ID.items() if role == record["role"]]
+                choices.sort(key=lambda k: k[0] != lane[0])
+                target = next((k for k in choices if not any(
+                    bar < stop and start < end for start, stop in existing.get(k, [])
+                )), None)
+                if not target:
+                    raise _ToolError(f"Both {record['role']} lanes are occupied within bars "
+                                     f"{bar:g}–{end - 1:g}. Shorten or split this part. "
+                                     f"Existing spans (end exclusive): "
+                                     f"{ {k: existing[k] for k in choices} }")
+                if target != lane:
+                    corrections.append(f"{passport} {record['role']} moved from {lane} to {target}")
+                    part["lane"] = lane = target
+            spans = occupied.setdefault(lane, [])
+            if any(bar < stop and start < end for start, stop in spans):
+                raise _ToolError(f"Overlapping parts on {lane}. Leave room for each repeat.")
+            spans.append((bar, end))
+            for i in range(int(repeat)):
+                expanded.append(dict(part, bar=int(bar + i * bars), lengthBars=int(bars)))
+        action, _ = self._compose({"parts": expanded, "why": args.get("why")}, song=True, song_bpm=bpm)
+        for handle, section, role in self.required_sections:
+            if not any(part["source"] == handle and part["role"] == role
+                       and _slug(part["section"]["name"]) == _slug(section)
+                       for part in action["parts"]):
+                raise _ToolError(f"The request specifies {handle} {section} {role}. "
+                                 "If unavailable, ask before substituting.")
+        self.draft_number += 1
+        self.draft = (action, expanded)
+        report = {"revision": self.draft_number, "clips": len(expanded),
+                  "bpm": bpm or self.project.get("bpm"), "laneCorrections": corrections,
+                  "remaining": room - len(expanded), "laneSpans": occupied,
+                  "review": "Spans are [first bar, end exclusive]. Check gaps, returns and dynamics. "
+                            "Replace the whole draft or call finish_song with this revision."}
+        summary = f"Draft {self.draft_number}: {len(expanded)} clips across {len(occupied)} lanes"
+        if bpm:
+            summary += f" at {bpm:g} BPM"
+        return report, ". ".join([summary, *corrections])
+
+    def _finish_song(self, args: dict) -> tuple[dict, str]:
+        if not self.draft or type(args.get("revision")) is not int or args["revision"] != self.draft_number:
+            raise _ToolError("Review a valid current draft before finishing.")
+        action, parts = self.draft
+        # Revalidate the files and the source fingerprints after model review.
+        checked, _ = self._compose({"parts": parts, "why": action["why"]}, song=True, song_bpm=action.get("bpm"))
+        if checked != action:
+            raise _ToolError("The recording changed during review. Draft again.")
+        self.composed = checked
+        return {"accepted": True}, f"Reviewed draft {self.draft_number}: {len(parts)} clips"
+
+    def _compose(self, args: dict, *, song=False, song_bpm=None) -> tuple[dict, str]:
         """OPERATION ABRACADABRA: one composition, validated whole or refused."""
         if self.await_analysis is not None:
             raise _ToolError("the request is waiting for an analysis; place nothing yet")
@@ -1602,7 +1699,7 @@ class _Loop:
         parts = args.get("parts")
         if not isinstance(parts, list) or not parts:
             raise _ToolError("place_passages needs one to three parts")
-        if len(parts) > MAX_PARTS:
+        if len(parts) > (SONG_CLIPS if song else MAX_PARTS):
             raise _ToolError(
                 f"at most {MAX_PARTS} parts in one idea; this one had {len(parts)}",
                 code="TOO_MANY_PARTS",
@@ -1612,11 +1709,14 @@ class _Loop:
             raise _ToolError("say why in one short phrase: the musical reason for this composition")
         resolved: list[dict] = []
         lanes: set[str] = set()
+        rates = {}
         for index, raw in enumerate(parts, 1):
             if not isinstance(raw, dict):
                 raise _ToolError(f"part {index} is not an object")
             extra = sorted(set(raw) - {"passport", "lane", "bar", "speed",
                                        "gainDb", "fadeIn", "fadeOut"})
+            if song:
+                extra = [key for key in extra if key != "lengthBars"]
             if extra:
                 raise _ToolError(f"part {index} has a field this idea does not use: {extra[0]}")
             passport_id = raw.get("passport")
@@ -1635,7 +1735,7 @@ class _Loop:
             lane_index = "ABCD".index(lane[0]) * 4 + int(lane[1]) - 1
             if lanes_in_session and lane_index >= len(lanes_in_session):
                 raise _ToolError(f"{label}: lane {lane} is not in this session")
-            if lane in lanes:
+            if not song and lane in lanes:
                 raise _ToolError(
                     f"{label}: lane {lane} is already used by another part of this idea",
                     code="LANE_DUPLICATE",
@@ -1656,10 +1756,22 @@ class _Loop:
             gain = self._bounded(raw.get("gainDb", 0), -24, 24, "gainDb", label)
             fade_in = self._bounded(raw.get("fadeIn", 0), 0, 64, "fadeIn", label)
             fade_out = self._bounded(raw.get("fadeOut", 0), 0, 64, "fadeOut", label)
-            self._still_available(record, label)
-            self._fresh_fingerprint(record, label)
-            audio = self.service.stem_audio_path(record["stemSetId"], record["role"])
-            sample_rate = self.service._probe_audio_layout(audio)["sample_rate"]
+            if song:
+                bpm = record.get("bpm") if speed == "fit" else (song_bpm or _number(self.project.get("bpm")))
+                bpb = _number(self.project.get("beatsPerBar")) or 4
+                if not bpm or bpm <= 0 or bpb <= 0:
+                    raise _ToolError(f"{label}: missing tempo")
+                available = (record["endSec"] - record["startSec"]) * bpm / 60 / bpb
+                if raw["lengthBars"] > available + 0.001:
+                    raise _ToolError(f"{label}: use at most {math.floor(available + 0.001)} bars per copy at {speed} speed")
+                if fade_in + fade_out > raw["lengthBars"] * bpb:
+                    raise _ToolError(f"{label}: fades exceed the clip length")
+            if passport_id not in rates:
+                self._still_available(record, label)
+                self._fresh_fingerprint(record, label)
+                audio = self.service.stem_audio_path(record["stemSetId"], record["role"])
+                rates[passport_id] = self.service._probe_audio_layout(audio)["sample_rate"]
+            sample_rate = rates[passport_id]
             resolved.append({
                 "stemSampleRate": sample_rate,
                 "passport": passport_id,
@@ -1681,6 +1793,13 @@ class _Loop:
                 "bpm": record.get("bpm"),
                 "bpmSource": record.get("bpmSource"),
             })
+            if song:
+                resolved[-1]["lengthBars"] = raw["lengthBars"]
+        if song:
+            action = {"type": "compose", "song": True, "why": why, "parts": resolved}
+            if song_bpm is not None:
+                action["bpm"] = song_bpm
+            return action, ""
         self.composed = {"type": "compose", "why": why, "parts": resolved}
         summary = "Idea: " + "; ".join(
             f'{part["role"]} from “{part["title"]}” on {part["lane"]} at bar {part["bar"]}'
@@ -1852,6 +1971,11 @@ class _Loop:
             "propose": self._propose,
             "place_passages": self._compose,
         }.get(name)
+        if self.production:
+            if name in ("draft_song", "finish_song"):
+                handler = self._draft_song if name == "draft_song" else self._finish_song
+            elif handler is None or self._is_action_tool(name):
+                return self._refuse(name, args, "Full track mode accepts only reads, draft_song and finish_song.")
         if handler is None and name in _actions_document()["byName"]:
             handler = lambda given, tool=name: self._control(tool, given)  # noqa: E731
         if handler is None:
@@ -1860,7 +1984,10 @@ class _Loop:
         try:
             payload, summary = handler(args)
         except _ToolError as exc:
-            return self._refuse(name, args, str(exc), summary=exc.summary, code=exc.code)
+            reason = str(exc)
+            if name == "draft_song" and self.draft:
+                reason += f" Revision {self.draft_number} remains available for finish_song or replacement."
+            return self._refuse(name, args, reason, summary=exc.summary, code=exc.code)
         except UserError as exc:
             # Raw exception text can name a managed path or carry ffmpeg
             # stderr. The model gets a fixed sentence; the log gets the detail.
@@ -2759,6 +2886,84 @@ _TRIO_TOOL = {"type": "function", "function": {
 }}
 
 
+def _song_tools(tools: list[dict]) -> list[dict]:
+    """Use the same passage schema, adding timeline length and repeats."""
+    reads = [tool for tool in tools if not _Loop._is_action_tool(tool["function"]["name"])]
+    draft = next(tool for tool in tools if tool["function"]["name"] == "place_passages")
+    fn = draft["function"]
+    fn.update(name="draft_song", description="Draft or replace the complete arrangement for review.")
+    fn["parameters"]["properties"]["bpm"] = {
+        "type": "number", "minimum": 20, "maximum": 400,
+        "description": "Project BPM for this complete revision. Omit to keep the original tempo.",
+    }
+    parts = fn["parameters"]["properties"]["parts"]
+    parts["maxItems"] = SONG_CLIPS
+    item = parts["items"]
+    item["properties"].update({
+        "lengthBars": {"type": "integer", "minimum": 1, "maximum": 128,
+                       "description": "Project bars per copy, within the passage duration."},
+        "repeat": {"type": "integer", "minimum": 1, "maximum": SONG_CLIPS,
+                   "description": "Total copies, consecutive. Defaults to one."},
+    })
+    item["required"].append("lengthBars")
+    return reads + [draft, {"type": "function", "function": {
+        "name": "finish_song", "description": "Finish the reviewed draft in a separate round.",
+        "parameters": {"type": "object", "properties": {"revision": {"type": "integer"}},
+                       "required": ["revision"]},
+    }}]
+
+
+SONG_BRIEF = """
+FULL TRACK MODE replaces the place_passages and control instructions. Use only read tools,
+draft_song and finish_song. Put the requested project tempo in draft_song.bpm on every
+revision. Never call project_tempo. If no change is requested, keep the original tempo.
+Budget one clip per copy. Stagger the groove and bass, thin the layers under vocal
+exchanges, leave room for a breakdown, bring the theme back and ease out. Adapt the
+form to the brief. Build a coherent arrangement around existing clips. Preserve
+the musician's material. Check the score if available. An exact requested section is binding.
+If missing, ask before replacing it. Use search_library for track IDs, never pass handles
+to track_sections. Search the library for complementary
+roles across tempo families. Get passages in parallel. Never invent a passport. One draft
+contains the whole form: stagger entrances, make space, develop a motif, create contrast
+and a return, then an ending. Reuse passports and vary levels and fades. Use the same lane
+at different times without overlap. A1/B1 vocals, A2/B2 drums, A3/B3 bass, A4/B4 other.
+Use natural speed for half-time sources near half the project BPM. Fit uses the literal
+tempo ratio. Specify project lengthBars per copy and repeat count, including the first.
+Read the draft report. Revise by sending a complete replacement if needed, then call
+finish_song alone with the latest revision. No other tool can submit a song. Never claim
+to hear audio. Do not draft when the musician asks only for advice.
+"""
+
+
+def _library_options(loop: _Loop, text: str, args: dict) -> list[dict]:
+    """Offer other recordings only for open briefs, never issue a passport here."""
+    role = args.get("role")
+    if role not in ("drums", "bass") or (not loop.production and not re.search(
+        r"\b(?:arrange|produce|create|masterpiece|my library|any recording|other recordings)\b",
+        text, re.I,
+    )):
+        return []
+    failed = loop.resolve_source(args.get("source"))
+    if (re.search(r"\b(?:only|just|exclusively|without|never|don't|do not)\b", text, re.I)
+            or _slug(failed["title"]) in _slug(text)
+            or re.search(r"\b(?:drums?|bass)\s+(?:from|of|by)\s+(?!my library\b)", text, re.I)):
+        return []
+    # A failed activity probe is a read. Search through the ordinary library
+    # projection so role availability, handles and the visible audit stay in sync.
+    result = json.loads(loop.call("search_library", {"role": role, "stems": "any"}))
+    target = _number(loop.project.get("bpm")) or 120
+    options = [
+        {key: row[key] for key in ("handle", "name", "bpm")}
+        for row in result.get("tracks", [])
+        if row["handle"] and row["handle"] != failed["handle"] and row["roles"][role]
+    ]
+    def distance(row):
+        bpm = row["bpm"]
+        return min(abs(bpm * factor - target) for factor in (0.5, 1, 2)) if bpm else math.inf
+
+    return sorted(options, key=distance)[:4]
+
+
 def _named_trio(loop: _Loop, text: str) -> tuple[list[str], int, str] | None:
     """Recognise the release brief only when each complete title resolves uniquely."""
     match = re.fullmatch(
@@ -2804,6 +3009,40 @@ def _propose_named_trio(loop: _Loop, trio: tuple[list[str], int, str]) -> dict:
     return loop.result(result.get("error") or "The three passages are ready to compare.")
 
 
+def _moment_context(text, project):
+    """Locate a ruler reference even when the compact score groups multiple bars."""
+    match = re.search(r"(?<![\d.])(\d{1,6})\s*[·.:]\s*(\d{1,2})\s*[·.:]\s*(\d{1,3})(?!\d)", text)
+    bpb = _number(project.get("beatsPerBar"))
+    if not match or not bpb or bpb <= 0:
+        return ""
+    bar, beat, tick = map(int, match.groups())
+    if not bar or not 1 <= beat <= bpb or tick >= 960:
+        return ""
+    position = bar + (beat - 1 + tick / 960) / bpb
+    lanes = project.get("lanes")
+    if not isinstance(lanes, list):
+        return ""
+    solo = any(isinstance(l, dict) and l.get("solo") for l in lanes)
+    events = []
+    for index, lane in enumerate(lanes[:8]):
+        if not isinstance(lane, dict) or not (lane.get("solo") if solo else not lane.get("mute")):
+            continue
+        for clip in lane.get("clips") or []:
+            if not isinstance(clip, dict):
+                continue
+            start, stop = _clip_span(clip, bpb)
+            if start is None or stop is None or stop <= position:
+                continue
+            offset = (start - position) * bpb
+            if offset <= 1:
+                events.append((offset, _lane_id(index)))
+    active = [lane for delta, lane in sorted(events, reverse=True) if delta <= 0]
+    entering = [f"{lane} in {delta:.3f} beats" for delta, lane in sorted(events) if delta > 0]
+    return (f"\nRuler {bar}·{beat}·{tick} (960 ticks per beat). Unmuted clip spans, "
+            f"newest entrance first: {active[:12]}. Next beat: {entering[:12]}. "
+            "Approximate timeline positions, not proof of audible sound.")
+
+
 def run(
     message: str,
     project: dict,
@@ -2818,7 +3057,7 @@ def run(
     score: dict | None = None,
     privacy: dict | None = None,
 ) -> dict:
-    """Answer one request with at most six model rounds and validated actions.
+    """Answer with validated actions in six rounds, or fourteen in full track mode.
 
     ``service`` is the Studio service, so the read tools call the same code as
     the HTTP routes and nothing is fetched over the network except the model
@@ -2884,8 +3123,11 @@ def run(
                   if score is not None else None)
     if dropped_producer_history:
         loop.early_notes.append(CLOUD_HISTORY_NOTE)
-    trio = _named_trio(loop, text)
+    trio = None if loop.production else _named_trio(loop, text)
     session = loop.session_text()
+    focus = _moment_context(text, project)
+    if focus:
+        session = loop.session = session[:MAX_SESSION_CHARS - len(focus)] + focus
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": SYSTEM},
         *_history_messages(items),
@@ -2900,22 +3142,48 @@ def run(
             "The Studio checks the sections, files and lanes. It waits for the musician to keep it."
         )
 
-    for _round in range(MAX_ROUNDS):
+    if loop.production:
+        loop.required_sections = [
+            (handle.upper(), section, role.lower())
+            for handle, section, role in re.findall(
+                r"\b(S\d+)\s+((?:verse|chorus|instrumental|bridge)\s+\d+)\s+(drums|bass|vocals|other)\b",
+                text, re.I,
+            )
+        ]
+        messages[0]["content"] += SONG_BRIEF + f" You have {SONG_CLIPS - len(loop._clip_ids())} available clips."
+    expanded_roles = set()
+    budget = SONG_ROUNDS if loop.production else MAX_ROUNDS
+    # Preserve this turn's passports if discovery used the entire budget.
+    for _round in range(budget + 2):
+        finishing = _round >= budget
+        if finishing and (trio is not None or not loop.passports or loop.await_analysis
+                          or loop._action_count()):
+            break
         # The source enum is this session's real handles (plus A/B), exactly
         # as section, clip and lane ids are enumerated. A handle minted by an
         # earlier round is offered in the next one.
         tools = ([_TRIO_TOOL] if trio is not None
                  else tool_schemas(loop.source_handles(), score=loop.score is not None))
-        eclipse_ready = (trio is None and loop.project.get("eclipseReady") is True
+        if loop.production:
+            tools = _song_tools(tools)
+        eclipse_ready = (not loop.production and trio is None and loop.project.get("eclipseReady") is True
                          and not loop._action_count() and loop.await_analysis is None)
         if eclipse_ready:
             tools.append(_ECLIPSE_TOOL)
+        if finishing:
+            allowed = {"draft_song", "finish_song"} if loop.production else {"place_passages"}
+            tools = [t for t in tools if t["function"]["name"] in allowed]
+            messages.append({"role": "user", "content":
+                "Discovery is complete. If the musician asked for an arrangement and the "
+                "passages meet the brief, use the available composition tools now. Otherwise "
+                "explain what is missing. Available passages: " + ", ".join(
+                    f"{key} {p['role']} {p['source']}" for key, p in loop.passports.items())})
         payload: dict[str, Any] = {
             "model": cfg["model"],
             "stream": False,
             "messages": messages,
             "tools": tools,
-            "options": {"temperature": 0, "num_ctx": 8192},
+            "options": {"temperature": 0, "num_ctx": 16384 if loop.production else 8192},
             "keep_alive": "10m",
         }
         # Thinking: a chosen level is sent as itself. "Off" is sent as an
@@ -2938,6 +3206,10 @@ def run(
             )
         calls = reply_message.get("tool_calls") or []
         if not isinstance(calls, list) or not calls:
+            if loop.production and loop.draft:
+                return loop.result("The draft was not finished. Nothing was placed.")
+            if loop.production and any(step["tool"] == "draft_song" for step in loop.steps):
+                return loop.result("The draft did not validate. Nothing was placed. Check the reported steps.")
             reply = _reply_text(reply_message.get("content"))
             if trio is not None:
                 return loop.result(reply if reply.endswith("?") else "I did not prepare the three passages.")
@@ -2948,6 +3220,8 @@ def run(
             "tool_calls": calls,
         }
         messages.append(assistant)
+        if finishing and any(_call_parts(call)[0] not in allowed for call in calls):
+            return loop.result("I could not finish from the available passages. Nothing was placed.")
         # A listening request is terminal. Never run accompanying edits or
         # transport calls, even if the model bundled them in the same answer.
         if any(_call_parts(call)[0] == "create_preview_page" for call in calls):
@@ -2968,18 +3242,38 @@ def run(
                 if len(calls) == 1 and name == "propose_requested_mix" and args == {}:
                     return _propose_named_trio(loop, trio)
                 reply = loop._refuse(name or "unknown", {}, "Use propose_requested_mix with an empty object.")
+            elif loop.production and name == "finish_song" and len(calls) != 1:
+                reply = loop._refuse(name, {}, "Review the draft first, then finish_song alone.")
             else:
                 reply = loop.call(name, args)
-                # A fallback section needs a musician's choice in a new turn.
+                if (loop.production or finishing) and loop.composed:
+                    return loop.result("The reviewed arrangement is ready.")
+                if loop.production and loop.await_analysis:
+                    return loop.result("I need the recording analysis to continue.")
                 if loop.steps and loop.steps[-1].get("code") == "ACTIVITY_UNAVAILABLE":
                     reason = loop.steps[-1]["error"]
-                    return loop.result(f"{reason.capitalize()}. Which section or other recording should I use?")
+                    role = args.get("role")
+                    options = [] if role in expanded_roles else _library_options(loop, text, args)
+                    if not options and loop.production:
+                        messages.append({"role": "tool", "tool_name": name, "content": reply})
+                        continue
+                    if not options:
+                        return loop.result(f"{reason.capitalize()}. Which section or other recording should I use?")
+                    expanded_roles.add(role)
+                    reply = json.dumps({"error": reason, "role": role, "alternatives": options,
+                                        "next": "Check another source with stem_passages and activity=steady."})
             messages.append({
                 "role": "tool",
                 "content": reply,
                 "tool_name": name or "unknown",
             })
 
+    if loop.composed:
+        return loop.result("The arrangement is ready.")
+    if loop.passports and not loop._action_count():
+        return loop.result("I found passages but could not finish a valid arrangement. Nothing was placed.")
+    if loop.production:
+        return loop.result("I reached 14 rounds without finishing the arrangement. Nothing was placed.")
     return loop.result(
         "I stopped searching after six rounds and did not finish; what I checked is on the card."
     )

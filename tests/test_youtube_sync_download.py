@@ -61,3 +61,19 @@ def test_a_symlink_printed_by_the_child_is_not_the_download(tmp_path, monkeypatc
     with pytest.raises(UserError, match="work directory"):
         sources.from_youtube(VIDEO, work)
     assert outside.read_bytes() == b"secret"
+
+
+def test_search_only_offers_canonical_short_recordings(monkeypatch):
+    import json
+    monkeypatch.setattr(sources, "_require_ytdlp", lambda: None)
+
+    def search(cmd, **kwargs):
+        assert cmd[-1] == "ytsearch20:deep house"
+        assert "--skip-download" in cmd and "--ignore-config" in cmd
+        rows = [{"id": VIDEO_ID, "duration": 180, "url": "https://example.org"},
+                {"id": "../unsafe", "duration": 90},
+                {"id": "abcdefghijk", "duration": 3600}]
+        return subprocess.CompletedProcess(cmd, 0, stdout="\n".join(map(json.dumps, rows)))
+
+    monkeypatch.setattr(sources.subprocess, "run", search)
+    assert [r["url"] for r in sources.youtube_candidates("deep house")] == [CANONICAL]

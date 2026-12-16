@@ -666,7 +666,7 @@ test('the disclosure line follows the server wordsReason, and says where lyrics 
     ['setting-off', 'Read the Living Score: 8 bars, timing only.'],
     ['cloud-not-allowed', 'Read the Living Score: 8 bars, timing only: lyrics stay with local models.'],
     ['tool-route', 'Read the Living Score: 8 bars, timing only: the tool-using Producer never gets lyrics unless you allow cloud.'],
-    ['no-words', 'Read the Living Score: 8 bars, timing only (no lyrics in the score yet).'],
+    ['no-words', 'Read the Living Score: 8 bars, timing only (no lyrics included in the model score).'],
   ];
   for (const [wordsReason, line] of cases) {
     const m = await mounted({ onAgent: () => answer([], { scoreUsed: { bars: 8, cellBars: 1, reduced: [], words: wordsReason === 'allowed', wordsReason }, privacy: { lyrics: 'local', wordsSent: false, reason: wordsReason } }) });

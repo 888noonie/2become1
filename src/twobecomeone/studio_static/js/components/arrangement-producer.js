@@ -1,3 +1,5 @@
+import { developRequest, readMoment, development, variationCommands } from '../arrangement/develop.js';
+import { youtubeFallback, importCandidate } from './producer-youtube.js';
 import { lyricControls, wordsFor } from "./lyric-source.js";
 import { producerScoreFor, scoreUsedLine } from '../arrangement/score-reasons.js';
 import { eclipseExport, previewRequest } from './eclipse-export.js';
@@ -17,7 +19,7 @@ import { eclipseExport, previewRequest } from './eclipse-export.js';
 //   * Nothing here starts playback.
 
 import { createElement as h, replaceChildren } from '../dom.js';
-import { GROUP_BASE, ROLES, SAMPLE_RATE, peaksFor } from '../arrangement/daw-session.js';
+import { EXPORT_CLIP_LIMIT, GROUP_BASE, ROLES, SAMPLE_RATE, peaksFor } from '../arrangement/daw-session.js';
 import { beatsToSourceSeconds, sourceAdvanceRate } from '../arrangement/time-math.js';
 import { MIN_CLIP_DURATION_BEATS } from '../arrangement/time-math.js';
 import { applyIntent, buildIdea, clipObject, composeClipIds, composeLaneIndex, composeSpec, entranceRequest, fmtPos, keptOnLane, halfBeatOnly, laneIndex, localCommand, mmss, passageSource, projectSummary, refusalText, validateAwaitAnalysis, validateComposeAction } from '../arrangement/producer-intent.js';
@@ -229,12 +231,7 @@ export function controlIdeaFields(session, commands) {
     }
   });
   if (after.transport.masterBpm !== before.transport.masterBpm) {
-    fields.push({
-      key: 'tempo:masterBpm', value: after.transport.masterBpm,
-      label: () => 'Project tempo', read: (st) => st.transport.masterBpm,
-      command: (_st, v) => ({ name: 'setMasterBpm', args: { masterBpm: v } }),
-      show: (v) => `${v} BPM`,
-    });
+    fields.push(tempoField(after.transport.masterBpm));
   }
   if (!same(after.transport.loopRange ?? null, before.transport.loopRange ?? null)) {
     fields.push({
@@ -411,7 +408,17 @@ const flat = (cmd) => [].concat(cmd ?? []);
  * original offset must be back before the original length is asked for).
  * Everything else keeps the order it was offered in.
  */
-const RESTORE_RANK = { speed: 0, slip: 1, length: 2, pitch: 3, gain: 4, fades: 5, position: 6 };
+function tempoField(value) {
+  return {
+    key: 'tempo:masterBpm', value,
+    label: () => 'Project tempo', read: st => st.transport.masterBpm,
+    command: (_st, masterBpm) => ({ name: 'setMasterBpm', args: { masterBpm } }),
+    show: v => `${v} BPM`,
+  };
+}
+
+// Remove new clips before restoring a slower tempo that could extend their source spans.
+const RESTORE_RANK = { masterBpm: 7, speed: 0, slip: 1, length: 2, pitch: 3, gain: 4, fades: 5, position: 6 };
 function restoreOrder(fields) {
   return fields.map((f, i) => [f, i]).sort((a, b) => {
     const ra = RESTORE_RANK[String(a[0].key).split(':')[1]] ?? 0;
@@ -588,6 +595,34 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     return 'Press Hear it to try the vocal arrangement.';
   });
   const eclipse = eclipseExport(session, compare, currentRegion);
+  const unlimited = h('input', { type: 'checkbox', class: 'daw__unlimited' });
+  unlimited.checked = Boolean(session.unlimitedArrangementAudio);
+  unlimited.addEventListener('change', () => { session.unlimitedArrangementAudio = unlimited.checked; });
+  const youtube = youtubeFallback(json, async (request, url, current) => {
+    const { auth } = request;
+    conv.busy = true;
+    conv.asking = false;
+    sync();
+    say('Importing recording. Stop ends the wait. Queued jobs can continue.');
+    try {
+      const source = await importCandidate(json, url, auth.signal, text => say(text), current);
+      if (!current()) return;
+      const table = conv.sources ??= [];
+      let row = table.find(r => r.trackId === source.trackId && r.stemSetId === source.stemSetId);
+      if (!row) {
+        row = { ...source, handle: 'S' + (++conv.sourceHandleHighWater), title: 'Imported recording' };
+        table.push(row);
+      }
+      auth.query = '';
+      await resumeRequest({ ...request, message: request.message + '\nUse the newly separated ' + row.handle + ' for suitable backing parts.' });
+    } catch (err) {
+      if (auth.alive()) say(err.message);
+    } finally {
+      if (auth.alive()) { conv.busy = false; sync(); }
+    }
+  });
+  const production = h('input', { type: 'checkbox', class: 'daw__production' });
+  const automatic = h('input', { type: 'checkbox', class: 'daw__automatic' });
   container.replaceChildren(h('section', { class: 'daw__producer-card', 'aria-label': 'AI Producer' }, [
     h('h3', { class: 'daw__ins-title', text: 'AI Producer' }),
     h('p', { class: 'daw__ins-sub', text: 'You play, jam together, or hand me the decks. Hear it, compare it with yours, then keep it or go back. Your own moves always win.' }),
@@ -596,8 +631,16 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     nowKept,
     direct,
     restore,
+    h('label', { class: 'daw__ins-sub' }, [production, ' Produce full track in Jam. Draft, review and measure one arrangement. Up to 32 clips including yours.']),
+    h('label', { class: 'daw__ins-sub' }, [automatic, ' Apply new Producer compositions and edit ideas automatically. Hear mine reverses them.']),
+    h('label', { class: 'daw__ins-sub' }, [unlimited, ' Remove the total Arrangement memory limit this session. High memory use can crash this tab. Save first.']),
     modelLine,
     chat.root,
+    h('details', { class: 'daw__ins-sub' }, [
+      h('summary', { text: 'Develop a vocal from the Living Score' }),
+      'Try “Inspect 40 · 4 · 480” or “Develop 40 · 4 · 480” locally. Add “with model keep it sparse” to send timing, clip settings and your direction to the selected model. The latest vocal entrance wins an overlap. Save creates a separate version.',
+    ]),
+    youtube.root,
     eclipse.link,
     h('div', { class: 'daw__ins-actions' }, [hear, keep, reject]),
     details,
@@ -695,6 +738,8 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     // claims that still hold before this synchronous write, so the restore
     // cannot grant re-Hear authority over an edited lane.
     const auth = idea.compose?.auth;
+    const writesTempo = auth?.production && auth.tempoOwned()
+      && built.commands.some(cmd => cmd.name === 'setMasterBpm');
     const ownedLanes = auth ? auth.targets.filter((lane) => auth.lanesOwned([lane])) : [];
     // session.apply notifies synchronously: this write is not a hand edit.
     conv.writing = true;
@@ -707,6 +752,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
       conv.writing = false;
     }
     if (!applied.ok) { conv.writeError = applied.error; return false; }
+    if (writesTempo) auth.tempoToken = session.reclaim(auth.tempoToken);
     if (ownedLanes.length && built.commands.length) {
       const after = session.reclaim(auth.laneToken);
       for (const lane of ownedLanes) auth.laneToken.lanes[lane] = after.lanes[lane];
@@ -2743,7 +2789,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
       answer = await json('/api/producer/agent', {
         method: 'POST', headers: { 'content-type': 'application/json' },
         // Send the source table and its allocation watermark on every turn.
-        body: JSON.stringify({ message, project: { ...project, ...sourceTable(), eclipseReady: Boolean(session.state.clips.length) }, history: chat.history.forModel(), ...asked, ...scoreField() }),
+        body: JSON.stringify({ message, project: { ...project, ...sourceTable(), ...(compose?.production ? { production: true } : {}), eclipseReady: Boolean(session.state.clips.length) }, history: chat.history.forModel(), ...asked, ...scoreField() }),
         signal: conv.turnAbort?.signal,
       });
     } catch (err) {
@@ -2771,11 +2817,20 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
       notes: (Array.isArray(answer?.notes) ? answer.notes : []).map((n) => String(n ?? '').trim()).filter(Boolean),
       refused: (Array.isArray(answer?.refused) ? answer.refused : []).filter((r) => r && typeof r === 'object'),
       model: typeof answer?.model === 'string' ? { name: answer.model } : answer?.model,
+      expandChecks: Boolean(conv.turnMeta.think && conv.turnMeta.think !== 'off'),
+      automatic: compose.automatic,
       message, intentCtx,
     };
     plan.reads = banksRead(plan.steps, project);
     plan.reply = String(answer?.reply || '').trim() || (plan.actions.length ? '' : 'I looked, and have nothing to change.');
     const show = showFor(plan);
+    if (!plan.actions.length && compose?.query) {
+      show(plan.reply, 'is-agent');
+      const current = () => compose.status() === 'ok' && session.owns(compose.laneToken)
+        && session.owns(compose.tempoToken) && previewRevision === session.edit.revision;
+      if (current()) await youtube.search({ query: compose.query, auth: compose, token: guard.token, message }, current);
+      return true;
+    }
     if (plan.actions.some(action => action?.type === 'create_preview_page')) {
       const changedScope = plan.actions[0]?.source === 'selection' && previewRegion !== JSON.stringify(currentRegion());
       if (changedScope || plan.actions.length !== 1 || !guard.still() || previewRevision !== session.edit.revision) {
@@ -2784,6 +2839,10 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
         const text = await eclipse.create(plan.actions[0].source ?? 'auto', guard.still);
         if (guard.still()) show(text, 'is-local');
       }
+      return true;
+    }
+    if (compose?.production && plan.actions.some(a => !['compose', 'await_analysis'].includes(a?.type))) {
+      show('Full track mode requires a reviewed composition. Nothing was placed.', 'is-error');
       return true;
     }
     if (conv.mode === 'you-play' && plan.actions.length > 0) {
@@ -2856,7 +2915,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
       const li = log.lastElementChild;
       if (kind === 'is-agent' && plan.model?.name) li.title = `${plan.model.name} (${plan.model.local ? 'on this machine' : 'external'}) answered in ${plan.model.elapsedMs ?? '?'} ms`;
       if (plan.steps.length) {
-        li.append(h('details', { class: 'daw__checked' }, [
+        li.append(h('details', { class: 'daw__checked', ...(plan.expandChecks ? { open: true } : {}) }, [
           h('summary', { text: 'What I checked' }),
           h('ul', {}, plan.steps.map((st) => {
             const refused = st?.ok === false || st?.refused === true || Boolean(st?.error);
@@ -2889,6 +2948,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     let failed = false;
     let rationale = '';
     let proposed = false;
+    let pendingIdea = null;
     let played = null; // null: no Play asked, else true/false
     const whys = []; // the reasons the model gave for what the Studio actually did
     const reasonOf = (action) => String(action?.why ?? '').replace(/\s+/g, ' ').trim().slice(0, 300);
@@ -2938,6 +2998,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
             proposed = true;
             if (reasonOf(action)) whys.push(`Why this idea: ${sentenceEnd(reasonOf(action))}`);
             // Said from the card's real state: the idea is on the lanes only once Hear it (or a rewrite of a heard idea) wrote it.
+            if (rationale && idea && idea.hearing !== 'idea') pendingIdea = { idea, index: account.length };
             account.push(rationale && idea?.hearing === 'idea' ? `The idea is on the lanes: ${rationale}.` : result.text);
           } else {
             failed = true;
@@ -2993,6 +3054,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
               idea.generation = guard.token.generation; // the project this idea was made for
               proposed = true;
               rationale = text;
+              pendingIdea = { idea, index: account.length };
               account.push(`Idea: ${text}. Press Hear it to listen.`);
             } else {
               failed = true;
@@ -3042,6 +3104,10 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
       // final reply only when nothing was proposed or played (a bring-in alone
       // may keep a one-sentence remark).
       const outcome = [...account];
+      if (plan.automatic && automatic.checked && pendingIdea && pendingIdea.idea === idea
+          && idea.hearing !== 'idea' && guard.status() === 'ok' && hearToggle() && idea?.hearing === 'idea') {
+        outcome[pendingIdea.index] = `Applied: ${rationale}. Hear mine restores your version.`;
+      }
       const waiting = proposed && Boolean(rationale) && idea?.hearing !== 'idea';
       if (played) outcome.push(waiting ? 'Playing your arrangement; the idea is waiting behind Hear it.' : 'Playing your arrangement.');
       else if (played === null && (proposed || actions.some((a) => a?.type === 'bring_in')) && !actions.some((a) => a?.type === 'transport')) {
@@ -3403,6 +3469,9 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
       epoch: base.epoch,
       transitions: base.projectGeneration,
       engine: base.engine,
+      query: conv.mode === 'jam' ? youtube.query() : '',
+      production: production.checked && conv.mode === 'jam',
+      automatic: automatic.checked,
       laneToken: session.claim([], { lanes: 'all' }), // every lane, now: the model chooses its lanes later
       tempoToken: session.claim([], { tempo: true }),
       signal: abort.signal,
@@ -3486,12 +3555,20 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
   }
 
   async function composeTurn(plan, action, { guard, auth, show }) {
+    if (Boolean(action.song) !== Boolean(auth.production)) {
+      composeRefusal(show, 'COMPOSE_INVALID', 'the response does not match the selected production mode');
+      return;
+    }
     const checked = validateComposeAction(action);
     if (!checked.ok) { composeRefusal(show, checked.code, checked.part ? `${checked.error} (part ${checked.part})` : checked.error); return; }
     if (plan.refused.length) { composeRefusal(show, 'COMPOSE_INVALID', 'part of the request was refused, and a composition is placed whole or not at all'); return; }
     const { parts } = checked;
-    auth.targets = parts.map((p) => composeLaneIndex(p.lane));
-    auth.fit = parts.some((p) => p.speed === 'fit');
+    if (action.song && session.state.clips.length + parts.length > EXPORT_CLIP_LIMIT) {
+      composeRefusal(show, 'TOO_MANY_PARTS', 'the full arrangement would exceed the 32-clip export limit');
+      return;
+    }
+    auth.targets = action.song ? session.state.tracks.map(t => t.trackIndex) : parts.map(p => composeLaneIndex(p.lane));
+    auth.fit = action.song || parts.some((p) => p.speed === 'fit');
     if (conv.mode === 'you-play') { show('You play is on, so I have not placed anything.', 'is-local'); return; }
     if ((session.pendingTransitions ?? 0) > 0) { show('An arrangement is opening, so I have placed nothing.', 'is-local'); return; }
     if (idea?.hearing === 'idea') {
@@ -3537,7 +3614,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
       // 2. The parts as a spec: the lane clips that are the musician's stay where they are.
       const state0 = session.state;
       const bpb = state0.transport.timeSignature[0];
-      const hand = handOwnedClips(state0).map((clip) => clip.id);
+      const hand = (action.song ? state0.clips : handOwnedClips(state0)).map((clip) => clip.id);
       const clipIds = composeClipIds(state0, parts.length);
       const spec = composeSpec(parts, { bpb, clipIds, hand });
       const urls = [];
@@ -3566,7 +3643,15 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
       release();
       const records = Object.create(session.buffers);
       for (const [url, record] of stage) records[url] = record;
-      const built = buildIdea(session.state, spec, { analyses: conv.analyses, groups: {}, records });
+      const build = () => {
+        const state = session.state;
+        const change = action.bpm !== undefined && action.bpm !== state.transport.masterBpm;
+        const projected = change ? { ...state, transport: { ...state.transport, masterBpm: action.bpm } } : state;
+        const draft = buildIdea(projected, spec, { analyses: conv.analyses, groups: {}, records });
+        if (change && draft.fields?.length) draft.fields.unshift(tempoField(action.bpm));
+        return draft;
+      };
+      let built = build();
       if (built.refusal || built.needsSource || !built.fields.length) {
         stage.clear();
         composeRefusal(show, null, built.refusal ?? 'a passage did not load');
@@ -3583,18 +3668,50 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
         return;
       }
       // 5. Measurement of the scratch project (never the live one; nothing written).
+      const measurementRevision = session.edit.revision;
       let measured = null;
       let measureNote = '';
       try {
         const scratch = new EditEngine({ project: session.edit.snapshot() });
         scratch.run({ name: 'batch', args: { commands: batch.commands } });
         say('Measuring the proposed mix before preview…');
-        measured = await measureComposition(scratch.snapshot(), built.composed, stage);
+        measured = await measureComposition(scratch.snapshot(), built.composed, stage, action.song);
+        if (stop()) return;
+        if (action.song) {
+          measureNote = ' I measured the opening only.';
+          if (measured.peakDbfs >= -1) {
+            // Compare the same opening at a lower clip gain, leaving every existing clip alone.
+            for (const m of spec.parts) m.gainDb = Math.max(-24, m.gainDb - 3);
+            const lower = build();
+            if (lower.fields.length && !lower.refusal) {
+              const trial = new EditEngine({ project: session.edit.snapshot() });
+              const commands = buildCommands(trial, lower.fields, f => f.value);
+              if (commands.ok && !trial.run({ name: 'batch', args: { commands: commands.commands } }).noop) {
+                say('Checking a quieter version of the opening…');
+                const second = await measureComposition(trial.snapshot(), lower.composed, stage, true);
+                if (stop()) return;
+                const problems = m => m.findings.filter(f => f.kind === 'problem');
+                const original = problems(measured);
+                if (second.peakDbfs < measured.peakDbfs && second.peakDbfs >= -12
+                    && problems(second).every(f => original.some(o => o.code === f.code))) {
+                  measureNote += ` Reducing the new clips by up to 3 dB lowered the peak from ${measured.peakDbfs} to ${second.peakDbfs} dBFS.`;
+                  built = lower;
+                  measured = second;
+                } else measureNote += ' I checked a quieter version and kept the first draft.';
+              }
+            }
+          }
+        }
       } catch (err) {
-        measured = null;
-        measureNote = ` I could not render it to measure it (${String(err?.message ?? err).replace(/[.\s]+$/, '')}), so I did not measure the audio. Hear it still works.`;
+        if (measured) measureNote += ' The quieter comparison failed. I kept the first draft.';
+        else measureNote = ` I could not render it to measure it (${String(err?.message ?? err).replace(/[.\s]+$/, '')}), so I did not measure the audio. Hear it still works.`;
       }
       if (stop()) return;
+      if (action.song && measurementRevision !== session.edit.revision) {
+        stage.clear();
+        composeRefusal(show, 'AUTHORITY_LOST', 'the arrangement changed during measurement');
+        return;
+      }
       // 6. Offer it: ONE idea, Hear it / Hear mine / Keep / Reject / Undo as always.
       const before = idea;
       conv.spec = null;
@@ -3607,18 +3724,22 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
       idea.identity = null; // the lanes may hold several recordings now; the compose authority owns this idea
       idea.generation = session.generation;
       idea.compose = { stage, auth, parts, composed: built.composed, committed: false, published: [] };
-      composeCard(show, built, parts, measured, measureNote, guard);
+      const applyNow = (!action.song || production.checked) && auth.automatic && automatic.checked && !plan.refused.length && auth.status() === 'ok';
+      if (applyNow && !hearToggle()) return;
+      composeCard(show, built, parts, measured, measureNote, applyNow);
     } finally {
       release();
     }
   }
 
   /** The reply and the card: what validated, then what was measured. Never what it sounds like. */
-  function composeCard(show, built, parts, measured, measureNote) {
+  function composeCard(show, built, parts, measured, measureNote, applied) {
     const rounding = Math.max(...built.composed.map((c) => c.roundingSec));
     const halfSample = Math.min(...built.composed.map((c) => 0.5 / c.sampleRate));
     const fit = built.composed.filter((c) => c.speed === 'fit');
-    const head = `A composition of ${built.composed.length} part${built.composed.length === 1 ? '' : 's'} is ready: ${built.rationale}.`;
+    const song = parts[0].lengthBars != null;
+    const endBar = Math.max(...parts.map(p => p.bar + (p.lengthBars ?? 1) - 1));
+    const head = song ? `Reviewed arrangement through bar ${endBar} with ${parts.length} new clips at ${built.composed[0].projectBpm} BPM.` : `A composition of ${built.composed.length} part${built.composed.length === 1 ? '' : 's'} is ready: ${built.rationale}.`;
     const timing = ` Each passage starts on a whole sample of its own stem; against the analysis time the largest rounding is ${(rounding * 1e6).toFixed(1)} µs (at most ${(halfSample * 1e6).toFixed(1)} µs for the stem's rate).`;
     const fitted = fit.length ? ` ${fit.length === 1 ? 'The fit is' : 'The fits are'} a tempo fit of the whole clip only, using ${fit.every((c) => c.bpmSource === 'entered') ? 'an entered' : fit.some((c) => c.bpmSource === 'entered') ? 'measured and entered' : 'a measured'} tempo; it is not beat matched.` : '';
     const kept = built.composed.some((c) => c.moved) ? ' A part that would have played over a clip of yours comes in after it instead; your clip is untouched.' : '';
@@ -3627,12 +3748,13 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
       ? ` I rendered ${fmtPos(m.window.startBeat, session.state.transport.timeSignature[0])} to ${fmtPos(m.window.endBeat, session.state.transport.timeSignature[0])} (${m.window.seconds} s) through the export engine and measured the signal. That is measurement, not listening: ${describeMeasures(m)}.`
         + `${m.findings.filter((f) => f.kind === 'problem').length ? ` Still measured: ${m.findings.filter((f) => f.kind === 'problem').map((f) => f.text).join('; ')}.` : ''}`
       : '';
-    const li = show(`${head}${timing}${fitted}${kept}${measureLine}${measureNote} Nothing is placed until you press Hear it.`, 'is-agent is-compose');
+    const result = applied ? 'Applied automatically. Hear mine restores your version.' : 'Nothing is placed until you press Hear it.';
+    const li = show(`${head}${timing}${fitted}${kept}${measureLine}${measureNote} ${result}`, 'is-agent is-compose');
     if (li) {
       li.append(h('div', { class: 'daw__compose', role: 'group', 'aria-label': 'The composition' }, [
-        h('ul', { class: 'daw__compose-parts' }, built.composed.map((c) => h('li', {
+        h('ul', { class: 'daw__compose-parts' }, built.composed.map((c, i) => h('li', {
           dataset: { role: c.role, lane: String(c.trackIndex) },
-          text: `${c.title} · ${c.role} · ${c.passage} · ${session.state.tracks[c.trackIndex].name}, ${fmtPos(c.startBeat, session.state.transport.timeSignature[0])} · ${c.speed === 'fit' ? `fit, ratio ${Math.round(c.rate * 1000) / 1000} (${c.bpmSource === 'entered' ? 'entered' : 'measured'} tempo), not beat matched` : 'its own speed'}`,
+          text: `${c.title} · ${c.role} · ${c.passage} · ${session.state.tracks[c.trackIndex].name}, ${fmtPos(c.startBeat, session.state.transport.timeSignature[0])} ${song ? 'for ' + parts[i].lengthBars + ' bars at ' + c.gainDb + ' dB · ' : '· '}${c.speed === 'fit' ? `fit, ratio ${Math.round(c.rate * 1000) / 1000} (${c.bpmSource === 'entered' ? 'entered' : 'measured'} tempo), not beat matched` : 'its own speed'}`,
         }))),
         measured ? h('p', { class: 'daw__compose-measure', text: `Measured: ${describeMeasures(measured)}. That is measurement, not listening.` }) : null,
       ].filter(Boolean)));
@@ -3640,7 +3762,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
   }
 
   /** Render the scratch project around the entrances and measure it (First Hearing's tools). */
-  async function measureComposition(scratchState, composed, stage) {
+  async function measureComposition(scratchState, composed, stage, opening = false) {
     if (typeof session.renderExcerpt !== 'function') throw new Error('rendering is not available here');
     const bpb = scratchState.transport.timeSignature[0];
     const all = { drums: [laneIndex('A', 'drums'), laneIndex('B', 'drums')], vocalsA: [laneIndex('A', 'vocals')], vocalsB: [laneIndex('B', 'vocals')] };
@@ -3666,8 +3788,10 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     const starts = composed.map((c) => scratchState.clips.find((x) => x.id === c.clipId)).filter(Boolean).map((clip) => clip.timelineStartBeat);
     if (!starts.length) throw new Error('the composition did not place a clip');
     const lastEnd = Math.max(...scratchState.clips.map((clip) => clip.timelineStartBeat + clip.durationBeats));
-    const startBeat = Math.max(0, Math.min(...starts) - bpb);
-    const endBeat = Math.min(lastEnd, Math.max(...starts) + 2 * bpb);
+    const startBeat = opening ? 0 : Math.max(0, Math.min(...starts) - bpb);
+    const endBeat = opening ? Math.min(lastEnd, 16 * bpb, 39 * scratchState.transport.masterBpm / 60)
+      : Math.min(lastEnd, Math.max(...starts) + 2 * bpb);
+    if (opening && Math.min(...starts) >= endBeat) throw new Error('the first new clip is outside the opening window');
     const window = { startBeat, endBeat };
     const jobs = [['mix', null], ...Object.entries(buses)];
     const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
@@ -3683,7 +3807,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     const pcm = Object.fromEntries(jobs.slice(1).map(([name], i) => [name, rendered[i + 1]]));
     const result = measureExcerpt({
       mix, buses: pcm, sampleRate: mix.sampleRate, bpm: scratchState.transport.masterBpm, beatsPerBar: bpb, window,
-      marks: { handoffBeat: null, entrances, breaks: [], scoreDrums: false },
+      marks: { handoffBeat: null, entrances: entrances.filter(e => e.beat < endBeat), breaks: [], scoreDrums: false },
     });
     return { ...result, renderMs: Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0), renders: jobs.length };
   }
@@ -3697,6 +3821,10 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
       return false;
     }
     if (c.committed) return true; // already published, but authority still matters
+    if (c.auth.production && session.state.clips.length + c.parts.length > EXPORT_CLIP_LIMIT) {
+      abandonComposition('The arrangement now exceeds the 32-clip export limit. Nothing was placed.');
+      return false;
+    }
     const built = buildCommands(session.edit, idea.fields, (f) => f.value);
     const dry = built.ok && built.commands.length ? session.edit.propose({ name: 'batch', args: { commands: built.commands } }) : { status: built.ok ? 'pending' : 'refused', errors: [built.error] };
     if (dry.status !== 'pending') { abandonComposition(`The DAW refused the composition now: ${refusalText(dry.errors?.[0] ?? dry.error).replace(/[.\s]+$/, '')}. ${COMPOSE_NOTHING}`); return false; }
@@ -4013,6 +4141,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     if (!message) return;
     expireConfirm();
     // A newer request ends an analysis wait: whatever returns later places nothing.
+    youtube.reset();
     retireWait('you sent a newer request');
     const myTurn = ++conv.turn;
     // The project this message was sent in: claimed before the first await.
@@ -4044,6 +4173,76 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
       // the model reads. Read again for the Converse fallback.
       const describe = describeNow;
       let { groups, spec, project } = describe();
+      const revision = session.edit.revision;
+      const current = () => compose.alive() && sameProject() && session.edit.revision === revision;
+      const prepareScore = () => {
+        const waiting = lyrics.readyForScore(compose.signal);
+        if (!waiting) return;
+        say('Loading saved word timings…');
+        return waiting.then(() => {
+          if (current()) return true;
+          if (sameProject()) answer('The arrangement changed. Ask again.');
+          return false;
+        });
+      };
+      const request = developRequest(message);
+      if (request) {
+        conv.asking = false;
+        const waiting = prepareScore();
+        if (waiting && !await waiting) return;
+        const moment = readMoment(session.state, request, { peaksFor, wordsFor, ...scoreDeps });
+        if (request.inspect) { answer(moment.summary + ' Local reading.'); return; }
+        if (conv.mode !== 'jam') { answer('Choose Jam together to develop a separate version.'); return; }
+        const recipe = development(session.state, moment);
+        let fills = recipe.local;
+        let via = 'Local arrangement.';
+        if (request.model && recipe.slots.length) {
+          const pick = chat.selection();
+          try {
+            const result = await json('/api/producer/develop', {
+              method: 'POST', headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ direction: request.direction, plan: recipe.plan, ...pick }),
+              signal: conv.turnAbort.signal,
+            });
+            if (!current()) { if (sameProject()) answer('The arrangement changed. Ask again.'); return; }
+            fills = result.fills;
+            conv.turnMeta = result;
+            via = 'One model call using numeric score choices and your direction. No transcript or audio sent.';
+          } catch (err) {
+            if (!current()) return;
+            if (err.status !== 404) throw err;
+            via = 'Local arrangement. Restart Studio to enable the model variation route.';
+          }
+        }
+        const commands = variationCommands(session.edit, recipe, fills);
+        const name = (recipe.title + (recipe.plan.solo ? ' · Dub ' : ' · Solo ') + moment.position).slice(0, 120);
+        const text = moment.summary + ' ' + via + ' Keep “' + recipe.title + '” and the backing. '
+          + (recipe.plan.solo ? 'Recut ' + fills.length + ' vocal responses in a separate copy. Everything else stays.'
+            : 'Omit ' + recipe.removed.length + ' other vocal clips and add ' + fills.length + ' returns in a separate copy.')
+          + fills.map(f => {
+            const row = recipe.plan.slots[f.slot];
+            const bar = 1 + Math.floor((row.start + (f.delay || 0)) / recipe.plan.bpb);
+            const choice = row.choices[f.choice];
+            const cut = recipe.plan.solo ? (choice.start > row.start ? 'ending' : 'opening') + ', '
+              + choice.beats + ' beats, ' + choice.pitch + ' semitones, ' : '';
+            return ' Bar ' + bar + ' (' + cut + (f.delay || 0) + ' beat delay, '
+              + Math.max(-24, row.choices[f.choice].gain + f.db) + ' dB clip gain).';
+          }).join('');
+        const card = line('producer', text, 'is-local');
+        const note = h('span', { role: 'status' });
+        const save = h('button', { type: 'button', class: 'button', text: 'Save separate version' });
+        save.addEventListener('click', async () => {
+          save.disabled = true;
+          if (!current()) { note.textContent = 'This proposal expired. Ask again.'; return; }
+          try {
+            const saved = await session.save(name, { newId: true, variation: commands, alive: current });
+            note.textContent = 'Saved “' + saved.name + '”. Open it from Saved arrangements.';
+          } catch (err) { note.textContent = err.message; save.disabled = !current(); }
+        });
+        card.append(save, note);
+        say(text);
+        return;
+      }
       const selection = /^offer (spacious|driving)[.!]?$/i.exec(message);
       if (selection) {
         conv.asking = false;
@@ -4081,6 +4280,17 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
         state: session.state, analyses: conv.analyses, groups, selectedClipId: selectedClipId(), pending: conv.pending,
         sentence: message, mine: project.mine,
       });
+      if (compose.production || !Object.keys(groups).length) {
+        const waiting = prepareScore();
+        if (waiting && !await waiting) return;
+      }
+      if (compose.production) {
+        conv.askedModel = true;
+        if (!agentRoute() || !await selectorTurn({ message, project, intentCtx, live, spec, token: sendToken, compose })) {
+          if (live()) answer('Full track production requires a tool-capable Producer.');
+        }
+        return;
+      }
       if (!Object.keys(groups).length) {
         // Empty lanes are exactly when the Selector is useful: it can find a
         // song and bring it in. Without it, the old guidance stands.
@@ -4130,6 +4340,8 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
           answer(`${await harmonyTurn(moves[read.move])} I took “${read.words}” as ${MOVE_WORDS[read.move]}, from the words alone; no model was used.`);
           return;
         }
+        const waiting = prepareScore();
+        if (waiting && !await waiting) return;
         try {
           const authority = captureAuthority();
           conv.askedModel = true;
@@ -4157,6 +4369,8 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
         }
       }
       if (!live()) return;
+      const waiting = prepareScore();
+      if (waiting && !await waiting) return;
       say('Thinking…');
       conv.askedModel = true;
       if (agentRoute() && await selectorTurn({ message, project, intentCtx, live, spec, token: sendToken, compose })) return;
@@ -4227,12 +4441,10 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
 
   const refreshModel = () => json('/api/producer/model').then((m) => {
     conv.model = m;
-    const where = m.local ? 'on this machine; nothing leaves it' : 'external: lyrics are not sent';
+    const where = m.local ? 'local' : 'external';
     modelLine.textContent = !m.available
-      ? `Producer model unavailable: ${m.note}. The buttons and clear words still work without it.`
-      : m.answered
-        ? `Producer model: ${m.model} via Ollama, ${where}${m.agent ? '; it can search your library and bring songs in' : ''}.`
-        : `Producer model: ${m.model} is installed in Ollama, ${where}${m.agent ? '; it can search your library and bring songs in' : ''}; it has not answered yet in this session.`;
+      ? `Default model unavailable (${m.note}). You can still use the manual controls.`
+      : `Ollama default is ${m.model} (${where})${m.agent ? ', and it can search your library and bring songs in' : ''}. Check each reply for the model used and lyric sharing.`;
   }).catch(() => { modelLine.textContent = 'The Producer’s model could not be reached. Every edit still works by hand.'; });
   void refreshModel();
 
