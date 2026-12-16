@@ -466,6 +466,7 @@ export function mountScoreColumns({
   // The beats come from the Producer's proposal (the matrix's own reading); this
   // file computes no timing. The highlight is view state: it is never saved,
   // never enters ProjectState, and a rebuild re-applies it.
+  let pendingScroll = false; // a scroll to the lit opening that the layout has not let land yet
   let hl = null; // { lanes:Set, fromBeat, toBeat, callLane, answerLane, callFromBeat, callToBeat }
   let hlMarks = []; // overlay nodes
   const hlLabels = new Map(); // cell -> its aria-label before the highlight
@@ -528,9 +529,18 @@ export function mountScoreColumns({
     const fromCall = rowTop(rowOf(start)) - headHeight() - ROW_H;
     const openingBottom = rowTop(openingRow) - headHeight() + ROW_H;
     const target = openingBottom - fromCall <= visible ? fromCall : rowTop(openingRow) - headHeight() - ROW_H;
-    body.scrollTop = Math.max(0, target);
+    const want = Math.max(0, target);
+    body.scrollTop = want;
     autoTop = body.scrollTop;
     lastUserScroll = now(); // the playhead does not pull the view away from what was just shown
+    // A popup's stylesheet loads after the node moves in: until then the body is
+    // not a scroll container and the browser clamps scrollTop to 0. Keep the
+    // scroll pending until it lands or the body truly cannot go further; the size
+    // watcher retries it when the layout changes, and the musician's own scrolling
+    // cancels it.
+    const scrollable = body.scrollHeight > body.clientHeight + 1;
+    const atEnd = body.scrollTop >= body.scrollHeight - body.clientHeight - 1;
+    pendingScroll = !(Math.abs(body.scrollTop - want) <= 1 || (scrollable && atEnd));
     schedule('range');
   }
   /** Light one opening. Returns false (and lights nothing) for a span that is not a span. */
@@ -551,6 +561,7 @@ export function mountScoreColumns({
   function clearHighlight() {
     if (!hl) return false;
     hl = null;
+    pendingScroll = false;
     applyHighlight();
     return true;
   }
@@ -662,10 +673,11 @@ export function mountScoreColumns({
   }
 
   // The musician's own scrolling (wheel, touch, scrollbar, keys) pauses following for a while.
-  const userScrolled = () => { lastUserScroll = now(); };
+  const userScrolled = () => { lastUserScroll = now(); pendingScroll = false; };
   body.addEventListener('wheel', userScrolled, { passive: true });
   body.addEventListener('touchmove', userScrolled, { passive: true });
   body.addEventListener('keydown', userScrolled);
+  body.addEventListener('pointerdown', () => { pendingScroll = false; }); // a scrollbar drag
   body.addEventListener('scroll', () => {
     if (autoTop === null || Math.abs(body.scrollTop - autoTop) > 1) userScrolled();
     autoTop = null;
@@ -676,7 +688,11 @@ export function mountScoreColumns({
     resizeObs?.disconnect?.();
     resizeObs = null;
     const RO = hostWindow()?.ResizeObserver;
-    if (typeof RO === 'function') { resizeObs = new RO(() => schedule('range')); resizeObs.observe(body); }
+    if (typeof RO === 'function') { resizeObs = new RO(() => {
+      if (disposed) return;
+      if (pendingScroll && hl) scrollToHighlight();
+      schedule('range');
+    }); resizeObs.observe(body); }
   }
 
   const onSession = (kind) => {
