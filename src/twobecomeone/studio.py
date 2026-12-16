@@ -597,7 +597,7 @@ class StudioService:
         metadata: dict | None = None,
         artwork_source: str | Path | None = None,
     ) -> dict:
-        if source_kind not in {"upload", "local", "youtube"}:
+        if source_kind not in {"upload", "local", "youtube", "arrangement"}:
             raise UserError(f"unknown media source: {source_kind}")
         suffix = Path(original_name).suffix.lower()
         if suffix not in ALLOWED_AUDIO_SUFFIXES:
@@ -1173,7 +1173,7 @@ class StudioService:
             raise UserError("status must be active, trash, or all")
         if sort not in self._SORT_COLUMNS:
             raise UserError(f"unknown sort: {sort}")
-        if source is not None and source not in {"upload", "local", "youtube"}:
+        if source is not None and source not in {"upload", "local", "youtube", "arrangement"}:
             raise UserError(f"unknown source: {source}")
 
         allowed_ids = self._matching_filter_ids(
@@ -4052,6 +4052,48 @@ class StudioService:
             except OSError:
                 continue
         return removed
+
+    def add_arrangement_to_library(
+        self, arrangement_id: str, name: str, mix_staging_key: str, stems: list[dict],
+    ) -> dict:
+        """Store a rendered arrangement as a Library track with four stems.
+
+        The browser renders the saved arrangement (the full mix plus one render
+        per stem role) and stages the five WAVs. The mix becomes the track
+        (``source_kind="arrangement"``, ``source_ref="arrangement:<id>"``) and
+        the four renders become its imported stem set through the ordinary
+        owner-stem path. Nothing is separated and no model is called; the
+        mix is never queued for separation. If the stems are refused, a track
+        this call created is moved to the trash so no half-made song stays
+        in the Library; an identical earlier render is left as it was.
+        """
+        if self._closed:
+            raise UserError("studio service is closed")
+        mix_path = self._resolve_staging_key(str(mix_staging_key or ""))
+        if mix_path.suffix.lower() != ".wav" or mix_path.is_symlink() or not mix_path.is_file():
+            raise UserError("the arrangement mix must be a staged WAV file")
+        label = clean_track_display_name(name)
+        digest = media.sha256_file(mix_path)
+        with self._connect() as conn:
+            existed = conn.execute(
+                "SELECT 1 FROM tracks WHERE content_sha256 = ?", (digest,)
+            ).fetchone() is not None
+        try:
+            with mix_path.open("rb") as source:
+                track = self.ingest(
+                    source, f"{label}.wav", source_kind="arrangement",
+                    source_ref=f"arrangement:{arrangement_id}",
+                )
+        finally:
+            mix_path.unlink(missing_ok=True)
+        self._set_display_name_if_unset(track["id"], label)
+        try:
+            stem_set = self.import_stem_set(track["id"], stems)
+        except Exception:
+            if not existed:
+                self.trash_track(track["id"])
+            raise
+        return {"track": self.get_track(track["id"]), "stem_set": stem_set, "existing": existed}
 
     def import_stem_set(self, track_id: str, entries: list[dict]) -> dict:
         """Attach four owner-supplied, already separated files to a track.

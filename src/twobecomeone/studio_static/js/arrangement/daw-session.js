@@ -28,6 +28,18 @@ export const GROUP_BASE = Object.freeze({ A: 0, B: 4 });
 export const ROLE_LABEL = Object.freeze({ vocals: 'Vocals', drums: 'Drums', bass: 'Bass', other: 'Other' });
 export const DEFAULT_MONITOR_DB = -12;
 export const EXPORT_TAIL_SEC = 0.5;
+export const LIBRARY_ROLES = Object.freeze(['vocals', 'drums', 'bass', 'other']);
+
+/** The stem role a clip's audio was cut from: its recorded source, else its stem URL. */
+export function libraryRoleOf(asset) {
+  let role = asset?.source?.role;
+  if (!role && typeof asset?.bufferReference === 'string') {
+    const m = /[?&]name=([a-z]+)/.exec(asset.bufferReference);
+    role = m?.[1];
+  }
+  if (role === 'percussion') return 'drums';
+  return LIBRARY_ROLES.includes(role) ? role : 'other';
+}
 export const EXPORT_CLIP_LIMIT = 32;
 const MIB = 1024 * 1024;
 /** The Stem Desk's accepted decoded-PCM budgets, unchanged. */
@@ -1250,6 +1262,75 @@ export class DawSession {
     this.say('notice', 'EXPORTED', `Exported “${saved.name}”: ${report.durationSec.toFixed(2)} s, ${report.channels} channels, ${SAMPLE_RATE} Hz, 24-bit, peak ${report.peakDbfs.toFixed(2)} dBFS.`);
     this.#emit('exported');
     return { wav, report, fileName: `${slug(saved.name)}.wav` };
+  }
+
+  /**
+   * Add to Library: SAVE first, then render that saved state five times
+   * through the export bounce (the full mix, and one render per stem role,
+   * each keeping only the clips cut from that role's stems), stage the five
+   * WAVs and ask the server to store them as a Library track with an
+   * imported stem set. Nothing is separated and no model is called. A clip
+   * whose source role is not vocals, drums or bass goes to other
+   * (percussion to drums). Each render has its own limiter, so the four
+   * stems summed can differ slightly from the mix at its loudest moments.
+   */
+  async addToLibrary() {
+    if (!this.edit.state.clips.length) throw new Error('there is nothing on the lanes to add');
+    if (this.edit.state.clips.length > EXPORT_CLIP_LIMIT) {
+      throw new Error(`the offline bounce renders at most ${EXPORT_CLIP_LIMIT} clips at once; this arrangement has ${this.edit.state.clips.length}`);
+    }
+    const state = this.edit.snapshot();
+    const saved = await this.save();
+    const tailFrames = Math.round(EXPORT_TAIL_SEC * SAMPLE_RATE);
+    const plan = compileRenderPlan(state, { tailFrames });
+    const roles = new Map(plan.clips.map((c) => [c.clipId, libraryRoleOf(state.assets[c.assetId])]));
+    const render = async (role) => {
+      const { audioBuffer } = await this.deps.renderOffline(plan, this.buffers, {
+        ...this.deps.modules,
+        StretchFactory: this.deps.StretchFactory,
+        clipFilter: role ? (clip) => roles.get(clip.clipId) === role : null,
+      });
+      return encodeWav24([audioBuffer.getChannelData(0), audioBuffer.getChannelData(1)], SAMPLE_RATE);
+    };
+    const base = slug(saved.name);
+    const stage = async (wav, fileName) => {
+      const form = new FormData();
+      form.append('file', new Blob([wav], { type: 'audio/wav' }), fileName);
+      const res = await this.deps.fetchImpl('/api/stems/stage', { method: 'POST', body: form });
+      const body = await res.json().catch(() => null);
+      if (!res.ok) throw new Error(body?.error?.message || `staging answered ${res.status}`);
+      return body.staging_key;
+    };
+    const staged = [];
+    try {
+      const mixKey = await stage(await render(null), `${base}.wav`);
+      staged.push(mixKey);
+      const stems = [];
+      for (const role of LIBRARY_ROLES) {
+        const key = await stage(await render(role), `${base}-${role}.wav`);
+        staged.push(key);
+        stems.push({ role, staging_key: key, original_name: `${base}-${role}.wav` });
+      }
+      const res = await this.deps.fetchImpl(`/api/arrangements/${encodeURIComponent(saved.id)}/library`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ mix_staging_key: mixKey, stems }),
+      });
+      const body = await res.json().catch(() => null);
+      staged.length = 0; // the server owns (and cleans) every key it was given
+      if (!res.ok) throw new Error(body?.error?.message || `adding to the Library answered ${res.status}`);
+      const counts = LIBRARY_ROLES.map((r) => `${[...roles.values()].filter((x) => x === r).length} ${r}`).join(', ');
+      this.say('notice', 'ADDED_TO_LIBRARY', body.existing
+        ? `“${saved.name}” is already in the Library as this exact render; nothing new was added.`
+        : `Added “${saved.name}” to the Library with four stems (clips: ${counts}). It is in Library, the Crate and Bring in stems; nothing was separated.`);
+      return { trackId: body.track?.id, existing: !!body.existing, name: saved.name };
+    } finally {
+      if (staged.length) {
+        await this.deps.fetchImpl('/api/stems/stage/discard', {
+          method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ staging_keys: staged }),
+        }).catch(() => {});
+      }
+    }
   }
 
   /**

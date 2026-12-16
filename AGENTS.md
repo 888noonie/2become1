@@ -301,6 +301,18 @@ Evidence and the demo procedure: `docs/full-house-daw.md`.
   priming range plays and is reported as `STRETCH_UNQUALIFIED`.
 - Save writes `/api/arrangements/{id}` (1 MiB JSON limit, atomic replace).
   Reopening restores the exact ProjectState; undo history starts fresh.
+- **Add to Library** (beside Export WAV) saves, then renders that saved state
+  five times through the export bounce: the mix, and one render per stem role
+  keeping only clips cut from that role (`libraryRoleOf`: the asset's source
+  role, else the stem URL's `name`; percussion goes to drums, anything else to
+  other). The five WAVs are staged and `POST /api/arrangements/{id}/library`
+  stores the mix as a track (`source_kind="arrangement"`,
+  `source_ref="arrangement:<id>"`, named from the saved arrangement, never the
+  request) with the four renders as its imported stem set. No separation is
+  queued and no model is called. Refused stems trash a track the call created;
+  every staged key is removed on refusal. The song is a snapshot: edit the
+  arrangement and add it again. Each render has its own limiter, so the summed
+  stems can differ slightly from the mix at its loudest moments.
 - Two named snapshots belong to one saved arrangement ID. Check source
   availability before recall, stage decoding privately and apply through
   restoreSnapshot in the same edit history. Never include PCM or chat.

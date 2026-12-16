@@ -103,6 +103,7 @@ export function mountLibrary({ store, container, stemApi = null, navigate = null
     createElement('option', { value: 'upload', text: 'Upload' }),
     createElement('option', { value: 'local', text: 'Local' }),
     createElement('option', { value: 'youtube', text: 'YouTube' }),
+    createElement('option', { value: 'arrangement', text: 'Arrangement' }),
   ]);
   const sortSelect = createElement('select', {
     class: 'select', 'aria-label': 'Sort tracks',

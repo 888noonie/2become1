@@ -178,6 +178,11 @@ class StemImportBody(BaseModel):
     files: list[StemImportEntry]
 
 
+class ArrangementLibraryBody(BaseModel):
+    mix_staging_key: str
+    stems: list[StemImportEntry]
+
+
 class StagedDiscardBody(BaseModel):
     staging_keys: list[str]
 
@@ -466,7 +471,7 @@ def create_app(data_dir: str | Path | None = None, *, bind_host: str | None = No
         q: str | None = Query(default=None),
         status: Literal["active", "trash", "all"] = "active",
         sort: Literal["name", "created", "bpm", "duration"] = "created",
-        source: Literal["upload", "local", "youtube"] | None = Query(default=None),
+        source: Literal["upload", "local", "youtube", "arrangement"] | None = Query(default=None),
         bpm_min: float | None = Query(default=None),
         bpm_max: float | None = Query(default=None),
         tempo_family: bool = Query(default=False),
@@ -545,7 +550,7 @@ def create_app(data_dir: str | Path | None = None, *, bind_host: str | None = No
         q: str | None = Query(default=None),
         status: Literal["active", "trash", "all"] = "active",
         sort: Literal["name", "created", "bpm", "duration"] = "created",
-        source: Literal["upload", "local", "youtube"] | None = Query(default=None),
+        source: Literal["upload", "local", "youtube", "arrangement"] | None = Query(default=None),
         bpm_min: float | None = Query(default=None),
         bpm_max: float | None = Query(default=None),
         tempo_family: bool = Query(default=False),
@@ -807,6 +812,27 @@ def create_app(data_dir: str | Path | None = None, *, bind_host: str | None = No
     @app.put("/api/arrangements/{arrangement_id}")
     def save_arrangement(arrangement_id: str, body: ArrangementSaveBody):
         return arrangements.save(arrangement_id, body.name, body.project)
+
+    @app.post("/api/arrangements/{arrangement_id}/library", status_code=201)
+    def add_arrangement_to_library(arrangement_id: str, body: ArrangementLibraryBody):
+        """Add a rendered saved arrangement to the Library with four stems.
+
+        The name comes from the saved arrangement, never from the request.
+        A refused request removes every staged file it named.
+        """
+        entries = [entry.model_dump() for entry in body.stems]
+        try:
+            envelope = arrangements.get(arrangement_id)
+            return service.add_arrangement_to_library(
+                envelope["id"], envelope["name"], body.mix_staging_key, entries,
+            )
+        except Exception:
+            for key in [body.mix_staging_key, *(e["staging_key"] for e in entries)]:
+                try:
+                    service._resolve_staging_key(key).unlink(missing_ok=True)
+                except Exception:
+                    pass
+            raise
 
     @app.get("/api/arrangements/{arrangement_id}/snapshots")
     def list_snapshots(arrangement_id: str):

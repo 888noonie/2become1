@@ -321,10 +321,11 @@ export function mountArrangementPanel(opts) {
   const openBtn = h('button', { type: 'button', class: 'button', text: 'Open' });
   const newBtn = h('button', { type: 'button', class: 'button', text: 'New' });
   const exportBtn = h('button', { type: 'button', class: 'button button--primary', text: 'Export WAV' });
+  const libraryBtn = h('button', { type: 'button', class: 'button', text: 'Add to Library', title: 'Save, then render this arrangement into a Library song with four stems' });
   const saveState = h('span', { class: 'daw__save-state', 'data-field': 'save-state' });
   const snapshots = snapshotControls(session, currentRegion);
   const projectRow = h('div', { class: 'daw__project', role: 'group', 'aria-label': 'Project' }, [
-    nameInput, saveBtn, openSelect, openBtn, newBtn, exportBtn, saveState, snapshots.root, levels,
+    nameInput, saveBtn, openSelect, openBtn, newBtn, exportBtn, libraryBtn, saveState, snapshots.root, levels,
   ]);
 
   // Import ("Bring in stems")
@@ -1319,6 +1320,7 @@ export function mountArrangementPanel(opts) {
       ? (session.dirty ? 'unsaved changes' : 'all edits saved')
       : (session.state.clips.length ? 'not saved yet' : '');
     exportBtn.disabled = session.state.clips.length === 0;
+    libraryBtn.disabled = ui.addingToLibrary || session.state.clips.length === 0;
   }
 
   function renderControls() {
@@ -2049,6 +2051,33 @@ export function mountArrangementPanel(opts) {
     }
   }
   exportBtn.addEventListener('click', () => { void runExport(); });
+
+  // Add to Library: the same save-then-bounce as Export, kept as a Library
+  // song with four stems instead of a download. Bring in lists refresh so the
+  // new song can be chosen at once.
+  async function runAddToLibrary() {
+    if (ui.addingToLibrary) return false;
+    ui.addingToLibrary = true;
+    libraryBtn.disabled = true;
+    libraryBtn.textContent = 'Rendering 5 files…';
+    try {
+      session.projectName = nameInput.value.trim() || session.projectName;
+      const out = await session.addToLibrary();
+      ui.tracks = [];
+      await loadTrackChoices();
+      await refreshSaved();
+      onAnnounce(out.existing ? `${out.name} is already in the Library.` : `Added ${out.name} to the Library.`);
+      return true;
+    } catch (err) {
+      session.say('error', 'ADD_TO_LIBRARY_FAILED', err.message);
+      return false;
+    } finally {
+      ui.addingToLibrary = false;
+      libraryBtn.textContent = 'Add to Library';
+      renderProject();
+    }
+  }
+  libraryBtn.addEventListener('click', () => { void runAddToLibrary(); });
 
   function defaultSaveFile(wav, fileName) {
     const blob = new win.Blob([wav], { type: 'audio/wav' });

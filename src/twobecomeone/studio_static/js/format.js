@@ -29,5 +29,6 @@ export function formatBpm(track) {
 export function sourceLabel(kind) {
   if (kind === 'youtube') return 'YouTube';
   if (kind === 'local') return 'Local';
+  if (kind === 'arrangement') return 'Arrangement';
   return 'Upload';
 }
