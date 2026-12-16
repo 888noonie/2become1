@@ -394,15 +394,16 @@ def test_a_cloud_model_gets_no_heard_words_from_track_sections(library, monkeypa
     _run(library, local, "what parts does alpha have",
          env={**AGENT_ENV, "TWOBECOMEONE_PRODUCER_HEARD_WORDS": "1"})
     sent = json.dumps(local.requests, ensure_ascii=False)
-    # The tool-capable route never carries heard words, even for a local model
-    # with the opt-in on: a tool could copy a lyric into a name the next cloud
-    # turn sees (item 1, new blocker 1).
-    assert "paper lanterns" not in sent
-    assert "heard_words" not in sent and '"lyrics"' not in sent and '"words"' not in sent
+    # A local model with the opt-in (``local``) now gets the heard words on the
+    # tool route; lane naming is locked instead, so no tool can carry them into
+    # a name the next cloud turn sees (ticket 2E-2 follow-up).
+    assert "paper lanterns" in sent
+    offered = {t["function"]["name"] for t in local.requests[0]["tools"]}
+    assert "lane_name" not in offered
 
 
-def test_a_transcript_enabled_local_agent_turn_never_sends_heard_words(library, monkeypatch):
-    """A synthetic lyric marker is absent from the prompt and every tool result."""
+def test_a_transcript_enabled_local_agent_turn_sends_heard_words_with_naming_locked(library, monkeypatch):
+    """Under ``local`` a local model reads the words; it cannot rename a lane."""
     marker = "SYNTHETICLYRICMARKER"
     analysis = {**library["analyses"]["alpha"]}
     analysis["words"] = [{"w": marker, "start": 24.1, "end": 24.5, "p": 0.9}]
@@ -422,8 +423,8 @@ def test_a_transcript_enabled_local_agent_turn_never_sends_heard_words(library, 
     _run(library, daemon, "what parts does alpha have", project=project, env=env)
 
     sent = json.dumps(daemon.requests, ensure_ascii=False)
-    assert marker not in sent
-    assert "HEARD WORDS" not in sent
+    assert marker in sent
+    assert all("lane_name" not in {t["function"]["name"] for t in r["tools"]} for r in daemon.requests)
 
 
 def test_the_agent_flag_follows_the_enabling_rule():
@@ -1385,11 +1386,12 @@ def test_the_producer_history_follows_the_model_origin(library):
     assert out["notes"] == [producer_agent.CLOUD_HISTORY_NOTE]
 
 
-@pytest.mark.parametrize("setting", ["off", "local"])
+@pytest.mark.parametrize("setting", ["off"])
 def test_a_local_turn_drops_producer_replies_the_lyrics_setting_keeps_from_it(library, setting):
     """A Call & Response sentence quotes sung words, and it becomes a Producer
-    turn. Under `off` (and `local`, on this tool route) a local model must not
-    receive it: lyric text reaches a model only through the owner's setting."""
+    turn. Under `off` a local model must not receive it: lyric text reaches a
+    model only through the owner's setting. (Under `local` a local model may
+    read lyrics, so it keeps the turns; a cloud model never does.)"""
     sentence = 'Answer: B\'s "carry me home" (3.5 beats) after A\'s "I remember you now".'
     history = [
         {"role": "musician", "text": "call and response"},

@@ -1429,13 +1429,22 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
   takeOver.addEventListener('click', () => speak('I’ll take over'));
   restore.addEventListener('click', () => speak('Restore the arrangement'));
 
+  // The Ask buttons offer a new idea; an idea on the lanes (a heard Call &
+  // Response answer included) would be left there with nothing to take it back.
+  const heardIdeaBlocks = () => {
+    if (idea?.hearing !== 'idea') return false;
+    say('An idea is on the lanes right now. Keep it or press Hear mine, then ask again.');
+    return true;
+  };
   ask.addEventListener('click', () => {
+    if (heardIdeaBlocks()) return;
     const proposal = suggestArrangementIdea(session.state);
     conv.spec = null;
     offer({ rationale: proposal.rationale, fields: proposal.fields.map(trackField) }, 'Bring stems onto the lanes first.');
   });
 
   askClip.addEventListener('click', () => {
+    if (heardIdeaBlocks()) return;
     const state = session.state;
     const bVocals = GROUP_BASE.B + ROLES.indexOf('vocals');
     const clip = state.clips.find((c) => c.id === selectedClipId()) ?? state.clips.find((c) => c.trackIndex === bVocals) ?? state.clips[0];

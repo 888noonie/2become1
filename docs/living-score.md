@@ -119,12 +119,15 @@ milestone.
 - **One decision.** `producer_privacy.words_allowed` runs against the model
   actually resolved. Converse, the SESSION heard words, score phrase text,
   `read_score` and `track_sections` all use it.
-- **The tool route.** It gets words only under `local-cloud`. This
-  restriction is temporary and conservative. A tool can copy a lyric into a
-  lane name, and a later cloud turn reads lane names. The follow-up ticket is
-  to stop lyric text reaching lane names, or to scrub them before a cloud
-  turn, so that `local` gives a local model the full tool route. Until then,
-  `local` keeps the tool route timing only.
+- **The tool route.** It gets words wherever `words_allowed` allows them, so
+  `local` gives a local model the words here too (2E-2 follow-up, 2026-12-16).
+  A tool could copy a lyric into a lane name, and every later turn reads lane
+  names under whatever setting holds then (a cloud model after a switch to
+  `off` included). So on every turn that has words (`namesLocked`),
+  `lane_name` is not offered and is refused if called
+  (`NAME_WRITING_CONTROLS`). A turn without words cannot write a lyric. It is the only control whose free text a later
+  model reads back; saved arrangement names never reach a model. Earlier
+  Producer replies follow the same decision and never go to a cloud model.
 - **Disclosure.**
   - Responses carry `privacy: {lyrics, wordsSent, reason}`, computed from the
     finished messages, and `scoreUsed.wordsReason`.

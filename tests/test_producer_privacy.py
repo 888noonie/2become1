@@ -143,8 +143,6 @@ def _expected(setting: str, model: str, route: str) -> tuple[bool, str]:
         return False, "setting-off"
     if setting == "local" and not local:
         return False, "cloud-not-allowed"
-    if route == "agent" and setting != "local-cloud":
-        return False, "tool-route"
     return True, "allowed"
 
 
@@ -298,7 +296,6 @@ def test_read_score_carries_phrase_text_only_where_the_table_allows(agent_words)
 
 @pytest.mark.parametrize("setting,model,reason", [
     ("off", LOCAL, "setting-off"),
-    ("local", LOCAL, "tool-route"),
     ("local", CLOUD, "cloud-not-allowed"),
 ])
 def test_read_score_hides_phrase_text_when_the_setting_does_not_allow_it(
@@ -333,13 +330,64 @@ def test_track_sections_heard_words_follow_the_tool_route_rule(agent_words):
     assert out["privacy"] == {"lyrics": "local-cloud", "wordsSent": True,
                               "reason": "allowed"}
 
-    # ``local`` allows a local model on the read-only route but never here: a
-    # tool can copy the words into a name a later cloud turn reads.
+    # ``local`` gives a local model the words on this route too (ticket 2E-2
+    # follow-up): lane naming is locked instead, so no tool can carry a lyric
+    # into a name a later cloud turn reads.
     out, captured = _track_sections_turn("local", LOCAL, agent_words)
     tool_reply = captured.bodies[1]["messages"][-1]
+    assert HEARD in tool_reply["content"] and "heard_words" in tool_reply["content"]
+    assert out["privacy"] == {"lyrics": "local", "wordsSent": True, "reason": "allowed"}
+
+    # A cloud model under ``local`` still gets none.
+    out, captured = _track_sections_turn("local", CLOUD, agent_words)
+    tool_reply = captured.bodies[1]["messages"][-1]
     assert HEARD not in tool_reply["content"] and "heard_words" not in tool_reply["content"]
-    assert out["privacy"]["wordsSent"] is False
-    assert out["privacy"]["reason"] == "tool-route"
+    assert out["privacy"]["reason"] == "cloud-not-allowed"
+
+
+# ---------------------------------------------------------------------------
+# the lane-name lock (ticket 2E-2 follow-up)
+# ---------------------------------------------------------------------------
+
+def _offered(captured) -> set[str]:
+    return {t["function"]["name"] for t in captured.bodies[0].get("tools") or []}
+
+
+@pytest.mark.parametrize("setting,model,locked", [
+    ("local", LOCAL, True),          # words: a name would outlive the setting
+    ("local-cloud", LOCAL, True),    # words: a later switch to off would not unwrite it
+    ("local-cloud", CLOUD, True),
+    ("off", LOCAL, False),           # no words at all
+    ("local", CLOUD, False),         # no words for this model
+])
+def test_lane_naming_is_locked_on_every_turn_that_has_words(
+        setting, model, locked, agent_words):
+    captured = Capture({"content": "ok"})
+    _agent(setting, model, captured)
+    assert ("lane_name" not in _offered(captured)) is locked
+    assert "lane_volume" in _offered(captured), "every other control stays"
+
+
+def test_a_lane_name_call_under_local_is_refused_and_never_becomes_an_action(agent_words):
+    captured = Capture(
+        {"tool_calls": [{"function": {"name": "lane_name", "arguments": {
+            "lane": "A1", "name": "paper lanterns", "why": "her words"}}}]},
+        {"content": "ok"},
+    )
+    out = _agent("local", LOCAL, captured)
+    assert not any(a.get("name") == "lane_name" for a in out["actions"])
+    tool_reply = captured.bodies[1]["messages"][-1]
+    assert tool_reply["role"] == "tool"
+    assert "lane renaming is off for this request" in tool_reply["content"]
+
+    # With no words in the turn (off) the same call is an ordinary control.
+    captured = Capture(
+        {"tool_calls": [{"function": {"name": "lane_name", "arguments": {
+            "lane": "A1", "name": "Lead", "why": "clearer"}}}]},
+        {"content": "ok"},
+    )
+    out = _agent("off", LOCAL, captured)
+    assert any(a.get("name") == "lane_name" for a in out["actions"])
 
 
 # ---------------------------------------------------------------------------

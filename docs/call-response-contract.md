@@ -119,14 +119,14 @@ Owner's acceptance criteria (Richard and Astra, 2026-12-13):
 - **E. Wording.** A lane with no clip in the window "has no clip here". "Silent
   (measured)" is said only for a lane with a measured cell there.
 - **F. One idea on the lanes.** A fresh Call & Response while any idea is heard
-  is refused with a sentence. Only Try another swaps a heard answer, as one
-  undo step. An idea that changes while the engine loads for the first time
+  is refused with a sentence, and so is Ask for an idea / Ask for a clip idea
+  (re-check, F1). Only Try another swaps a heard answer, as one undo step. An idea that changes while the engine loads for the first time
   also ends the ask.
 - **G. Privacy of the sentence (rule 9, enforced on the server).** The sentence
   quotes sung words and becomes a Producer chat line. The agent route
   (`producer_agent.run`) sends earlier Producer turns to a model only where it
-  may send lyric text: a local model under `local-cloud`. It never sends them
-  to a cloud model. Otherwise it drops them and says so
+  may send lyric text: a local model under `local` or `local-cloud`. It never
+  sends them to a cloud model. Otherwise it drops them and says so
   (`LYRICS_HISTORY_NOTE`). The converse route never sends Producer turns.
 
 ## Known limits (Junior 3 audit, recorded, not fixed)
@@ -137,3 +137,13 @@ Owner's acceptance criteria (Richard and Astra, 2026-12-13):
   answer lane must still measure silent there.
 - The first-load idea check (F) is a guard on a first-use await. No test drives
   the real lazy import.
+- A Call & Response pressed while an older model turn is still answering can
+  be replaced by that turn's own `call_response` action, if the newer answer
+  is still only on offer (re-check F3). A heard answer is protected by F, so
+  nothing is left on the lanes.
+
+## Re-check (Junior 3, DSF4.1, after the main merge, 2026-12-16)
+- All four c19815d fixes confirmed closed.
+- F1 (Ask buttons over a heard answer) fixed; F2 (a lane name written while the
+  model had words outliving a later stricter setting) closed by locking
+  `lane_name` on every turn that has words; F3 recorded above.

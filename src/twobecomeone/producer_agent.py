@@ -165,6 +165,12 @@ CLOUD_HISTORY_NOTE = (
 # Said once when the owner's lyrics setting keeps earlier Producer replies from
 # a local model: a reply can quote sung words (a Call & Response sentence does),
 # so a Producer turn reaches a model only where lyric text may.
+# Controls whose free text a later model reads back (lane names are in every
+# SESSION). Locked on every turn that has lyric text.
+NAME_WRITING_CONTROLS = frozenset({"lane_name"})
+NAMES_LOCKED = ("lane renaming is off for this request, because it can read sung words "
+                "and a lane name stays where later requests read it; the musician can "
+                "rename a lane themselves")
 LYRICS_HISTORY_NOTE = (
     "Earlier Producer replies were not sent to the model, because your lyrics "
     "setting keeps sung words from it."
@@ -910,24 +916,25 @@ class _Loop:
                  opener: Callable[..., Any]) -> None:
         self.service = service
         self.project = project if isinstance(project, dict) else {}
-        # The tool-capable route sends lyric text ONLY under the owner's
-        # ``local-cloud`` setting. Under ``local`` it stays off even for a local
-        # model, because a tool can copy a lyric into a lane or arrangement
-        # name, and that name is later shown to a cloud model: a tool result is
-        # not a private read-only view (ticket 2E-2). The decision is still
-        # ``producer_privacy.words_allowed``; this is the one place that adds
-        # the tool-route rule on top of it.
+        # The tool-capable route sends lyric text exactly where
+        # ``producer_privacy.words_allowed`` allows it. A tool could copy a
+        # lyric into a lane name, and every later turn reads lane names, under
+        # whatever setting the owner has THEN (a cloud model after a switch to
+        # ``local`` or ``off`` included). So every turn that has words has lane
+        # naming locked: the ``lane_name`` control is not offered and is
+        # refused if called (ticket 2E-2 follow-up). A turn without words
+        # cannot put a lyric into a name. It is the only control whose free
+        # text a later model reads back.
         setting = cfg.get("lyricsSetting")
         if setting is None:
             setting = producer_privacy.load(None, env=env)["lyrics"]
         allowed, decision = producer_privacy.words_allowed(setting, cfg)
-        tool_allowed = allowed and setting == "local-cloud"
         self.cfg = {
             **cfg,
             "lyricsSetting": setting,
-            "heardWords": tool_allowed,
-            "wordsReason": (decision if not allowed
-                            else ("allowed" if tool_allowed else "tool-route")),
+            "heardWords": allowed,
+            "namesLocked": allowed,
+            "wordsReason": decision,
         }
         self.env = env
         self.opener = opener
@@ -2640,6 +2647,8 @@ class _Loop:
         spec = doc["byName"].get(name)
         if spec is None:
             raise _ToolError(f"there is no control called {producer_brain._clean(name, 60)}")
+        if name in NAME_WRITING_CONTROLS and self.cfg.get("namesLocked"):
+            raise _ToolError(NAMES_LOCKED)
         why = _text(args.get("why"), MAX_WHY)
         rest = {key: value for key, value in args.items() if key != "why"}
         problem = _schema_problem(_control_args_schema(spec, doc["lanes"]), rest)
@@ -3176,6 +3185,8 @@ def run(
                  else tool_schemas(loop.source_handles(), score=loop.score is not None))
         if loop.production:
             tools = _song_tools(tools)
+        if loop.cfg.get("namesLocked"):
+            tools = [t for t in tools if t["function"]["name"] not in NAME_WRITING_CONTROLS]
         eclipse_ready = (not loop.production and trio is None and loop.project.get("eclipseReady") is True
                          and not loop._action_count() and loop.await_analysis is None)
         if eclipse_ready:

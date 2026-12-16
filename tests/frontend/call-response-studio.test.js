@@ -534,6 +534,27 @@ test('a second Call & Response while an answer is heard refuses, and Hear mine s
   m.api.dispose();
 });
 
+test('Ask for an idea while a Call & Response answer is heard refuses; Reject and Hear mine still own the answer', async () => {
+  const m = await mounted();
+  const before = snap(m.s);
+  press(m.btn('Call & Response'));
+  await wait(20);
+  press(m.btn('Hear it'));
+  await wait(5);
+  for (const name of ['Ask for an idea', 'Ask for a clip idea']) {
+    const b = m.btn(name);
+    assert.ok(b, `${name} exists`);
+    press(b);
+    await wait(5);
+    assert.equal(m.clipsOf().length, 1, `${name}: the heard answer stays`);
+  }
+  assert.ok(m.prod.querySelector('.daw__cr-card:not([hidden])'), 'the answer is still the idea on offer');
+  press(m.btn('Hear mine'));
+  await wait(5);
+  assert.equal(snap(m.s), before, 'nothing is left behind');
+  m.api.dispose();
+});
+
 test('a heard idea that is not a call and response blocks a new ask with a sentence', async () => {
   const m = await mounted();
   press(m.btn('Ask for an idea'));

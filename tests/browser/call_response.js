@@ -10,6 +10,10 @@
 //
 //   env CR_DATA_SRC   the QA data to copy (default: the scratchpad's qa-data)
 //   env CR_KEEP=1     keep the data copy and the server log
+//   env CR_MODEL=<name>  ALSO run journey 4 with a REAL Producer model on the
+//                        agent route (e.g. deepseek-v4.1-flash:1214-cloud through
+//                        the loopback daemon). Opt-in: a model's choice is not
+//                        deterministic, so the journey reports what it did.
 //
 // Journey 1: seed Lens words for BOTH tracks' vocals (phrases with real gaps)
 //   BEFORE bring-in; bring in two tracks; Call & Response; Hear it; Hear mine;
@@ -154,7 +158,9 @@ const button = (page, name) => page.locator('.daw__producer button', { hasText: 
 try {
   cpSync(SRC, DATA, { recursive: true });
   server = spawn(WEB, ['web', '--host', '127.0.0.1', '--port', String(PORT), '--data-dir', DATA], {
-    cwd: ROOT, env: { ...process.env, PYTHONPATH: join(ROOT, 'src') }, stdio: ['ignore', 'pipe', 'pipe'],
+    cwd: ROOT,
+    env: { ...process.env, PYTHONPATH: join(ROOT, 'src'), ...(process.env.CR_MODEL ? { TWOBECOMEONE_PRODUCER_MODEL: process.env.CR_MODEL, TWOBECOMEONE_PRODUCER_AGENT: '1' } : {}) },
+    stdio: ['ignore', 'pipe', 'pipe'],
   });
   server.stdout.on('data', (c) => { serverLog += c; });
   server.stderr.on('data', (c) => { serverLog += c; });
@@ -257,7 +263,38 @@ try {
   await second.page.screenshot({ path: join(SHOTS, '4-declined.png') });
   assert.deepEqual(second.errors, [], `page errors: ${second.errors.join(' | ')}`);
 
-  console.log(JSON.stringify({ ok: true, sentence, declined: reason, screenshots: SHOTS }, null, 2));
+  // ================================================================ journey 4 (opt-in): a real model
+  // Words that are NOT the typed Call & Response keywords, so only the model can choose the tool.
+  let model = null;
+  if (process.env.CR_MODEL) {
+    const third = await openStudio(context);
+    const start = await project(third.page);
+    const agentCalls = [];
+    third.page.on('request', (r) => { if (r.url().endsWith('/api/producer/agent')) agentCalls.push(JSON.parse(r.postData() || '{}')); });
+    const linesBefore = await third.page.locator('.daw__talk-log > li').count();
+    await third.page.fill('.daw__talk-input', 'Find a gap where the singer on B can reply to a line the singer on A just sang. Do not play anything.');
+    await third.page.locator('.daw__talk button[type=submit]').click();
+    await until(async () => (await third.page.locator('.daw__talk-log > li').count()) >= linesBefore + 2
+      && !(await third.page.locator('.daw__talk button[type=submit]').isDisabled()), 'the model to answer', 240000);
+    await third.page.waitForTimeout(1500);
+    const card = await third.page.locator('.daw__cr-card:not([hidden])').count();
+    const replyLines = await third.page.evaluate(() => [...document.querySelectorAll('.daw__talk-log > li')].map((li) => li.textContent.trim()).slice(-4));
+    model = {
+      model: process.env.CR_MODEL,
+      agentRequests: agentCalls.length,
+      cardOffered: card > 0,
+      sentence: card ? (await third.page.locator('.daw__cr-sentence').innerText()).trim() : null,
+      nothingPlacedBeforeHearIt: (await project(third.page)) === start,
+      replyLines,
+      historyRoles: agentCalls.map((b) => (b.history || []).map((h) => h.role)),
+    };
+    await third.page.screenshot({ path: join(SHOTS, '5-real-model.png') });
+    assert.ok(agentCalls.length >= 1, 'the request went to the agent route');
+    assert.ok(model.nothingPlacedBeforeHearIt, 'a model turn places nothing before Hear it');
+    assert.deepEqual(third.errors, [], `page errors: ${third.errors.join(' | ')}`);
+  }
+
+  console.log(JSON.stringify({ ok: true, sentence, declined: reason, model, screenshots: SHOTS }, null, 2));
 } finally {
   for (const b of browsers) await b.close().catch(() => {});
   await stopServer();
