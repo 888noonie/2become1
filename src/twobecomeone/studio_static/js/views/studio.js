@@ -238,6 +238,7 @@ export function mountStudio({ container, railHost = null }) {
         listStems,
         fetchJson: (url) => get(url),
         producer: mountArrangementProducer,
+        compass: railHost?.compass,
         producerContainer: railHost?.arrangementProducer,
         sessionDeps: {
           fetchImpl: (url, init) => window.fetch(url, init),

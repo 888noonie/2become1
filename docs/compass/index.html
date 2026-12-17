@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>2B1 · Emotional Compass</title>
+<style>
+*{box-sizing:border-box}
+body{margin:auto;max-width:1100px;padding:4vh 4%;background:radial-gradient(ellipse at 30% 40%,#103833,#071716 68%);color:#fff6df;font:16px/1.5 system-ui}
+header,footer,.row{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+header,footer{border-block:1px solid #44605a;padding:14px 0}
+small,b,output{font:600 13px monospace;letter-spacing:.09em;color:#ffc391}
+h1{font:normal clamp(35px,5vw,58px) Georgia;margin:18px 0 0}
+p{margin:6px 0 18px;color:#bed2ca}
+main{margin-bottom:20px;display:grid;grid-template-columns:1.45fr minmax(340px,1fr);gap:4%;align-items:center}
+svg{display:block;width:100%;touch-action:none;cursor:crosshair;user-select:none}
+svg text{font:500 15px system-ui;fill:#fff6df}
+section{padding:22px;border:1px solid #405b53;background:#091d1ce6;border-radius:18px}
+label{display:grid;grid-template-columns:96px 1fr 48px;gap:8px;align-items:center;min-height:41px;font-size:14px}
+input{width:100%;min-width:0;accent-color:#7ae0c9;cursor:pointer}
+output{text-align:right;color:#96efde}
+button{font:inherit;font-size:14px;background:#143732;border:1px solid #69847b;color:inherit;padding:9px 14px;border-radius:24px;cursor:pointer}
+button:hover{background:#235349}
+:focus-visible{outline:3px solid #ffd097;outline-offset:2px}
+#status{font:24px Georgia;color:#91ebd8}
+@media(max-width:760px){main{display:block}section{margin-bottom:20px;padding:16px}svg{max-width:510px;margin:auto}svg text{font-size:16px}}
+</style>
+<header><b>2B1 &nbsp; / &nbsp; CREATIVE BRIEF</b><small>STUDY 01</small></header>
+<h1>Emotional Compass</h1>
+<p>Drag the brass puck through the centre. Set individual strengths with the faders.</p>
+<main>
+<svg viewBox="-280 -250 560 500" tabindex="0" role="group" aria-label="Direction puck. Arrow keys move it. Home centres it.">
+<defs>
+<radialGradient id="brass" cx=".35" cy=".25" r=".8"><stop stop-color="#fff0c9"/><stop offset=".6" stop-color="#efab71"/><stop offset="1" stop-color="#89502f"/></radialGradient>
+<radialGradient id="wash"><stop stop-color="#72e6c6" stop-opacity=".08"/><stop offset="1" stop-color="#72e6c6" stop-opacity=".38"/></radialGradient>
+</defs>
+<g id="grid"></g>
+<polygon id="shape" fill="url(#wash)" stroke="#83efd3" stroke-width="2"/>
+<g id="spokes"></g>
+<circle id="puck" r="16" fill="url(#brass)" stroke="#ffe1b9" stroke-width="2"/>
+</svg>
+<section>
+<div class="row"><small>INTENSITY</small><button id="centre">Centre puck</button></div>
+<div id="controls"></div>
+<p>Each fader sets an independent strength. Moving one keeps the current mix and centres the puck.</p>
+<div class="row"><button id="balance">Try opposing forces</button><button id="clear">Clear all</button></div>
+</section>
+</main>
+<footer><span id="status" role="status"></span><small id="load"></small></footer>
+<p>Mean strength averages all eight values. Opposition measures how much of their combined pull cancels out. These are creative intentions. Nothing is saved or sent.</p>
+<script>
+const $ = id => document.getElementById(id);
+const svg = document.querySelector('svg');
+function draw(parent, tag, attrs) {
+  const node = document.createElementNS(svg.namespaceURI, tag);
+  for (const [k,v] of Object.entries(attrs)) node.setAttribute(k,v);
+  $(parent).append(node);
+  return node;
+}
+const radius = 174;
+for(let r=12;r<=radius;r+=3) draw('grid','circle',{r,fill:'none',stroke:'#82b4a2',opacity:r%15 ? .055 : .22});
+const names = ['Tension','Darkness','Stillness','Sorrow','Tenderness','Hope','Euphoria','Energy'];
+const axes = names.map((name,i)=>{
+  const x=Math.cos(i*Math.PI/4), y=Math.sin(i*Math.PI/4);
+  draw('grid','line',{x1:0,y1:0,x2:x*radius,y2:y*radius,stroke:'#54776c'});
+  const line=draw('spokes','line',{x2:x*radius,y2:y*radius,stroke:'#ffc594'});
+  draw('spokes','circle',{cx:x*radius,cy:y*radius,r:5,fill:'#ffcca0'});
+  draw('grid','text',{x:x*231,y:y*214+5,'text-anchor':'middle'}).textContent=name;
+  const label=document.createElement('label'), input=document.createElement('input'), out=document.createElement('output');
+  input.type='range'; input.setAttribute('aria-label',name);
+  label.append(name,input,out); $('controls').append(label);
+  input.oninput=()=>{base=values.slice();base[i]=Number(input.value);move(0,0)};
+  return {x,y,line,input,out};
+});
+let base=names.map(()=>0),values=[],px=0,py=0;
+function move(x,y){
+  const length=Math.max(1,Math.hypot(x,y));
+  px=x/length;py=y/length;
+  $('puck').setAttribute('cx',px*radius);$('puck').setAttribute('cy',py*radius);
+  let sx=0,sy=0,total=0;
+  const points=axes.map(({x,y,line,input,out},i)=>{
+    const dot=px*x+py*y;
+    const v=Math.round(base[i]+dot*(dot>0?100-base[i]:base[i]));
+    values[i]=v;input.value=v;out.value=v+'%';
+    line.setAttribute('x1',px*radius);line.setAttribute('y1',py*radius);
+    line.setAttribute('opacity',.14+.008*v);line.setAttribute('stroke-width',1+v/40);
+    sx+=x*v;sy+=y*v;total+=v;
+    return [x*radius*v/100,y*radius*v/100].join(',');
+  });
+  $('shape').setAttribute('points',points.join(' '));
+  const pull=Math.hypot(sx,sy);
+  const index=(Math.round(Math.atan2(sy,sx)*4/Math.PI)+8)%8;
+  $('status').textContent=!total?'Open direction':pull<.01?'Balanced forces':'Towards '+names[index];
+  $('load').textContent='MEAN '+(total/8).toFixed(1)+'%   ·   OPPOSITION '+(total?Math.round(100*(1-pull/total))+'%':'—');
+}
+function point(e){
+  const p=new DOMPoint(e.clientX,e.clientY).matrixTransform(svg.getScreenCTM().inverse());
+  move(p.x/radius,p.y/radius);
+}
+svg.onpointerdown=e=>{if(e.isPrimary){svg.setPointerCapture(e.pointerId);point(e)}};
+svg.onpointermove=e=>{if(svg.hasPointerCapture(e.pointerId))point(e)};
+svg.onkeydown=e=>{
+  const step=e.shiftKey ? .01 : .05;
+  const delta={ArrowLeft:[-step,0],ArrowRight:[step,0],ArrowUp:[0,-step],ArrowDown:[0,step]}[e.key];
+  if(delta){e.preventDefault();move(px+delta[0],py+delta[1])}
+  if(e.key==='Home'){e.preventDefault();move(0,0)}
+};
+$('centre').onclick=()=>move(0,0);
+$('balance').onclick=()=>{base=[90,0,0,0,90,0,0,0];move(0,0)};
+$('clear').onclick=()=>{base.fill(0);move(0,0)};
+move(.36,-.62);
+</script>
+</html>

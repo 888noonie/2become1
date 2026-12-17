@@ -613,3 +613,39 @@
   .daw__clip[data-lens] { overflow: clip; }
   .daw__lens-grip { position: sticky; left: 14px; top: auto; margin: 14px 0 0 14px; }
 }
+
+/* Emotional Compass shares the Studio palette in the rail, dialog and popup. */
+.desk-rail__tabs.ec-tabs { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.ec-tabs .desk-rail__tab { padding: 0; font-size: var(--text-sm); }
+
+dialog.ec-dialog { max-width: 94vw; width: min(94vw, 960px); max-height: 90vh; padding: 0; color: var(--color-text); background: var(--color-surface); border: 1px solid var(--color-border); }
+.ec-dialog::backdrop { background: var(--console-shadow-deep); }
+.ec { padding: 12px; background: radial-gradient(ellipse at left, var(--console-enamel), var(--color-surface)); font-size: var(--text-sm); }
+.ec svg { display: block; width: 100%; touch-action: none; user-select: none; cursor: crosshair; }
+.ec svg text { fill: var(--color-text); font: 20px system-ui; }
+.ec-shape { stroke: var(--color-lead); stroke-width: 3; fill: color-mix(in srgb, var(--color-lead) 20%, transparent); }
+.ec-puck { fill: var(--color-anchor); stroke: var(--console-ivory); stroke-width: 2; }
+.ec strong, .ec output { color: var(--color-lead); }
+.ec p { color: var(--color-muted); }
+.ec-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-block: 8px; }
+.ec summary { cursor: pointer; padding-block: 12px; }
+.ec label { display: grid; grid-template-columns: 6em minmax(0,1fr) 4ch; gap: 6px; min-height: 40px; align-items: center; }
+.ec input { accent-color: var(--color-action); width: 100%; min-width: 0; }
+.ec button, .ec-home button { white-space: normal; max-width: 100%; }
+.ec-wide { padding: 3%; }
+.ec-wide .ec-layout { display: grid; grid-template-columns: 1.5fr 1fr; gap: 4%; align-items: center; }
+.ec-journey { display: flex; align-items: center; overflow-x: auto; flex: none; gap: 8px; padding: 8px; }
+.ec-journey button { flex: none; }
+@media (max-width: 720px) { .ec-wide .ec-layout { display: block; } }
+.ec-home { min-width: 0; container-type: inline-size; }
+.ec-indicator { white-space: normal; width: 100%; }
+.ec .ec-short { display: none; }
+@container (max-width: 340px) {
+  .ec-home .ec-long { display: none; }
+  .ec-home .ec-short { display: block; font-size: 31px; paint-order: stroke; stroke: var(--console-enamel); stroke-width: 5px; }
+}
+.ec-modes button[aria-pressed="true"] { color: var(--color-lead); border-color: currentColor; }
+.ec-hub { fill: none; stroke: var(--color-action); stroke-width: 9; cursor: grab; }
+.ec-handle { fill: var(--color-lead); stroke: var(--console-enamel); stroke-width: 3; cursor: grab; }
+.ec-puck { cursor: grab; }
+.ec svg:active { cursor: grabbing; }

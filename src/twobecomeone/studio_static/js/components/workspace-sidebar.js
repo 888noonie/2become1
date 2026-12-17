@@ -17,6 +17,8 @@
 
 import { createElement } from '../dom.js';
 
+import { createCompass } from './emotional-compass.js';
+
 const COLLAPSED_KEY = 'twobecomeone.sidebar.collapsed';
 
 export function mountWorkspaceSidebar({
@@ -193,7 +195,9 @@ export function mountWorkspaceSidebar({
     syncContext();
   }) || null;
 
+  const compass = createCompass(doc);
   const host = {
+    compass,
     arrangementProducer: createElement('div', { class: 'daw__producer' }),
     aside,
     attach(nextRail, api) {
@@ -229,6 +233,7 @@ export function mountWorkspaceSidebar({
     isCollapsed: () => collapsed,
     dispose() {
       closeSheet();
+      compass.dispose();
       unsubscribeRoute?.();
       win.removeEventListener('twobecomeone:studio-surface', onSurface);
       pendingObserver?.disconnect();

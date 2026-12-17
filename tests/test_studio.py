@@ -145,7 +145,16 @@ async def test_web_vertical_slice(tmp_path, studio_tracks):
     transport = httpx.ASGITransport(app=app)
     try:
         async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
-            assert (await client.get("/")).status_code == 200
+            index = await client.get("/")
+            assert index.status_code == 200
+            assert index.headers["cache-control"] == "no-cache"
+            module = "/assets/js/arrangement/develop.js?v=2"
+            script = await client.get(module)
+            assert "export class TimingConflict" in script.text
+            assert script.headers["cache-control"] == "no-cache"
+            cached = await client.get(module, headers={"If-None-Match": script.headers["etag"]})
+            assert cached.status_code == 304
+            assert cached.headers["cache-control"] == "no-cache"
             health = (await client.get("/api/health")).json()
             assert health["status"] == "ready"
 

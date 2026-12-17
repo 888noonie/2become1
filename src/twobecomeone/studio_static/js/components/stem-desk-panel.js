@@ -440,6 +440,14 @@ export function mountStemDeskPanel({
     type: 'button', role: 'tab', id: `${railId}-tab-crate`, class: 'desk-rail__tab',
     'aria-selected': 'false', 'aria-controls': `${railId}-crate`, tabindex: '-1', dataset: { tab: 'crate' },
   }, [createElement('span', { text: 'Crate' })]);
+  const compass = railHost?.compass;
+  const ecTab = createElement('button', {
+    type: 'button', role: 'tab', id: railId + '-tab-compass', class: 'desk-rail__tab',
+    'aria-selected': 'false', 'aria-controls': railId + '-compass', tabindex: '-1',
+    hidden: true, text: 'Compass', dataset: { tab: 'compass' },
+  });
+  const ecPanel = createElement('div', { id: railId + '-compass', role: 'tabpanel',
+    'aria-labelledby': ecTab.id, hidden: true }, compass ? [compass.root] : []);
   const railTabs = createElement('div', {
     class: 'desk-rail__tabs', role: 'tablist', 'aria-label': 'Producer and Crate',
   }, [producerTab, crateTab]);
@@ -463,6 +471,11 @@ export function mountStemDeskPanel({
     'aria-labelledby': crateTab.id, hidden: 'true',
   }, [ideaStrip, crateHost]);
   const rail = createElement('div', { class: 'desk-rail', dataset: { tab: 'producer' } }, [railTabs, producer, cratePanel]);
+  if (compass) {
+    railTabs.append(ecTab);
+    rail.append(ecPanel);
+    ecTab.addEventListener('click', () => selectTab('compass'));
+  }
   // With a shell host the rail lives in the sidebar; narrow screens put it
   // back here, under the desk, while the desk is on screen.
   const railSlot = createElement('div', { class: 'desk-rail-slot' });
@@ -1998,30 +2011,31 @@ export function mountStemDeskPanel({
   }
 
   function selectTab(name, { focus = false } = {}) {
-    const showCrate = name === 'crate';
-    rail.dataset.tab = showCrate ? 'crate' : 'producer';
-    producerTab.setAttribute('aria-selected', String(!showCrate));
-    crateTab.setAttribute('aria-selected', String(showCrate));
-    producerTab.tabIndex = showCrate ? -1 : 0;
-    crateTab.tabIndex = showCrate ? 0 : -1;
-    producer.hidden = showCrate;
-    cratePanel.hidden = !showCrate;
+    const tabs = ecTab.hidden ? [producerTab, crateTab] : [producerTab, crateTab, ecTab];
+    const active = tabs.find(t => t.dataset.tab === name) || producerTab;
+    rail.dataset.tab = active.dataset.tab;
+    for (const tab of [producerTab, crateTab, ecTab]) {
+      tab.setAttribute('aria-selected', String(active === tab));
+      tab.tabIndex = active === tab ? 0 : -1;
+    }
+    producer.hidden = active !== producerTab;
+    cratePanel.hidden = active !== crateTab;
+    ecPanel.hidden = active !== ecTab;
     setExpanded(false);
-    if (showCrate) crate.activate();
-    if (focus) (showCrate ? crateTab : producerTab).focus();
+    if (active === crateTab) crate.activate();
+    if (focus) active.focus();
   }
 
   producerTab.addEventListener('click', () => selectTab('producer'));
   crateTab.addEventListener('click', () => selectTab('crate'));
   railTabs.addEventListener('keydown', (event) => {
-    const keys = { ArrowLeft: 'producer', ArrowRight: 'crate', Home: 'producer', End: 'crate' };
-    if (!(event.key in keys)) return;
+    const names = ecTab.hidden ? ['producer', 'crate'] : ['producer', 'crate', 'compass'];
+    const i = names.indexOf(rail.dataset.tab);
+    const next = { Home: 0, End: names.length - 1, ArrowLeft: (i + names.length - 1) % names.length,
+      ArrowRight: (i + 1) % names.length }[event.key];
+    if (!Number.isInteger(next)) return;
     event.preventDefault();
-    const onCrate = rail.dataset.tab === 'crate';
-    const next = event.key === 'ArrowLeft' || event.key === 'ArrowRight'
-      ? (onCrate ? 'producer' : 'crate')
-      : keys[event.key];
-    selectTab(next, { focus: true });
+    selectTab(names[next], { focus: true });
   });
   ideaStripButton.addEventListener('click', () => selectTab('producer', { focus: true }));
   producerExpand.addEventListener('click', () => setExpanded(producerExpand.getAttribute('aria-expanded') !== 'true'));
@@ -2090,6 +2104,10 @@ export function mountStemDeskPanel({
     tab: () => rail.dataset.tab,
     /** Both Producers stay mounted. Show only the active surface. */
     setProducerAway(away) {
+      ecTab.hidden = !away || !compass;
+      railTabs.classList.toggle('ec-tabs', !ecTab.hidden);
+      railTabs.setAttribute('aria-label', ecTab.hidden ? 'Producer and Crate' : 'Producer, Crate and Compass');
+      if (ecTab.hidden && rail.dataset.tab === 'compass') selectTab('producer');
       producer.dataset.away = away ? 'true' : 'false';
       producerAway.hidden = !away;
       if (!away && rail.dataset.tab === 'producer') setExpanded(false);

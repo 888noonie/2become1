@@ -58,6 +58,13 @@ export function producerTeam(run) {
   }
   return {
     root, suggest,
+    addDirection(text) {
+      const next = [brief.value.trim(), text].filter(Boolean).join('\n');
+      if (next.length > brief.maxLength) return false;
+      brief.value = next;
+      root.open = true;
+      return true;
+    },
     busy(value) {
       for (const control of root.querySelectorAll('button, select, textarea')) control.disabled = value;
     },

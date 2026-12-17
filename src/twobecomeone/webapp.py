@@ -32,6 +32,15 @@ from .chorus_fit import rank_fit
 from .studio import RenderOptions, StudioService
 
 
+class StudioAssets(StaticFiles):
+    """Revalidate stable module URLs so imports stay in sync across updates."""
+
+    async def get_response(self, path: str, scope: dict[str, Any]) -> Response:
+        response = await super().get_response(path, scope)
+        response.headers["Cache-Control"] = "no-cache"
+        return response
+
+
 def _optional_display_name(value: str | None) -> str | None:
     """Blank import text means 'use the source default', not an empty label."""
     if value is None:
@@ -1179,11 +1188,11 @@ def create_app(data_dir: str | Path | None = None, *, bind_host: str | None = No
         )
 
     static_dir = Path(__file__).with_name("studio_static")
-    app.mount("/assets", StaticFiles(directory=static_dir), name="assets")
+    app.mount("/assets", StudioAssets(directory=static_dir), name="assets")
 
     @app.get("/", include_in_schema=False)
     def studio_index():
-        return FileResponse(static_dir / "index.html")
+        return FileResponse(static_dir / "index.html", headers={"Cache-Control": "no-cache"})
 
     return app
 

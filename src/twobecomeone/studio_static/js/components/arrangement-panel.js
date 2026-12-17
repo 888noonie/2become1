@@ -2574,6 +2574,7 @@ export function mountArrangementPanel(opts) {
       subscribeSession: (fn) => { scoreListeners.add(fn); return () => scoreListeners.delete(fn); },
     }),
   });
+  session.compass = opts.compass;
   session.livingScore = livingScore;
   listeners.push(onStemCard(() => { for (const fn of [...scoreListeners]) fn('label'); }));
 

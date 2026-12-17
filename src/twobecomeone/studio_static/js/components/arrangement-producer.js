@@ -1,5 +1,5 @@
 import { producerTeam } from './producer-team.js';
-import { TimingConflict, developRequest, readMoment, development, variationCommands } from '../arrangement/develop.js';
+import { TimingConflict, developRequest, readMoment, development, variationCommands } from '../arrangement/develop.js?v=2';
 import { youtubeFallback, importCandidate } from './producer-youtube.js';
 import { lyricControls, wordsFor } from "./lyric-source.js";
 import { producerScoreFor, scoreUsedLine } from '../arrangement/score-reasons.js';
@@ -638,6 +638,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     if (conv.engine !== session.edit) { followArrangement(); return; }
     if (!session.pendingTransitions) void converse(text, target);
   });
+  session.compass?.bind(currentRegion, team);
   const modelLine = h('p', { class: 'daw__hint daw__talk-model', text: 'Checking the Producer’s model…' });
   const heardBox = h('details', { class: 'daw__heard' }, [h('summary', { text: 'What I heard in the songs' })]);
   // OPERATION FIRST ENCORE: both measured takes, side by side for the ear.
@@ -883,7 +884,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
   function followArrangement() {
     if (conv.engine === session.edit) return;
     // New or Open: a different project, a new conversation (history is per project).
-    if (conv.engine) { chat.clear(); team.reset(); }
+    if (conv.engine) { chat.clear(); team.reset(); session.compass?.reset(); }
     conv.engine = session.edit;
     conv.sources = null; // handles belong to one conversation
     conv.sourceHandleHighWater = 0;

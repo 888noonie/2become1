@@ -79,6 +79,7 @@ export function mountScoreColumns({
   const hlNote = h('p', { class: 'score__highlight-note', role: 'status', hidden: true });
   const root = h('div', { class: 'score__content' }, [tools, body]);
 
+  const removeJourney = session.compass?.journey(root, body);
   let model = { basis: 'arrangement', bpb: 4, cellsPerBar: 16, bars: 0, cols: [], notes: [], label: LABEL, grid: 'project-bars', dataKey: '' };
   let structKey = '';
   let disposed = false;
@@ -751,6 +752,7 @@ export function mountScoreColumns({
       ensureLoop();
     },
     dispose() {
+      removeJourney?.();
       disposed = true;
       unschedule();
       stopLoop();

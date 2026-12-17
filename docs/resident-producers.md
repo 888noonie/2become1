@@ -88,3 +88,53 @@ within a recording or half-time relationships. Entered BPM is used as supplied.
 Voice-only material has no rhythm reference. For listening acceptance use
 processed stems, compare with a same-source reference and audition the full
 overlap. Synthetic fixtures remain useful for regression tests.
+
+## Emotional Compass
+
+In Arrangement, open Compass beside Producer and Crate. On a narrow screen use
+Producer & Crate first. The Creative Brief's Edit Compass button opens the
+same editor. Expand and Pop out move its one node. Dock brings it back.
+
+Elastic opens with eight equal 12% strengths. The 1% minimum expresses a
+creative preference. Classic retains the original zero floor and fixed base.
+Both modes share one direction during this session. Switching carries the
+eight percentages and recalled beat range. Switching straight back restores
+the exact puck and ring positions. Classic zeros appear as 1% in Elastic
+and return to zero on an unchanged round trip. Editing in either mode
+makes the displayed values the new shared direction.
+
+In Elastic, drag the lavender ring (Alt + arrows) to shift the foundation
+by up to three quarters of the radius. The peach puck steers from that
+foundation. Centre puck retains the foundation. Home centres both controls.
+Reset shape restores the equal 12% starting point.
+
+The mint points span 1–100% from an inner ring to the rim. Pull a point
+along its axis. For a ten-point increase, its immediate neighbours gain
+four points, the next pair gain about one, the next pair lose one and the
+opposite loses about two. The respective weights are 1, .40, .12, −.10
+and −.24. Each drag uses the starting values and rounds and limits each
+result. A stretch or fader change recentres both controls. Each fader
+changes just one coordinate, so setting all eight in sequence reaches
+any whole-percentage combination within the mode's bounds.
+
+Drag the puck or use arrows (Shift for small steps).
+Each fader establishes a new baseline at the centre. Along an axis, positive
+projection blends the baseline towards 100 and negative projection towards
+the mode’s minimum. Mean is the arithmetic mean of eight rounded percentages. Opposition
+is one minus the magnitude of their vector sum divided by their total, and
+is undefined at zero total. Neither reading measures audio or listener emotion.
+
+Apply to selection marks a ruler interval across the arrangement. Repeating
+the same interval replaces its marker. Recall from the chronological strip
+in the Living Score or from Compass. Recall restores the mode, fader baseline,
+ring and puck. It leaves the loop, transport and project alone. These
+markers are session directions, with no interpolation or audio automation.
+
+Add to brief appends eight percentages and a scope to the editable text.
+A recalled marker supplies its interval until the next adjustment. Otherwise
+the current ruler range applies, or the whole arrangement without a range.
+Beat numbers start at one and exclude the end. A full brief refuses the
+addition without truncation. Only a subsequent advice or model Develop
+request shares that text. Editing the Compass does not revise earlier text.
+New, Open and refresh clear markers, direction and brief. No learning or
+preference history runs.
