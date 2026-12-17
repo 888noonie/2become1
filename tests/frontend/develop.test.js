@@ -1,4 +1,4 @@
-import { development, readMoment, variationCommands } from '../../src/twobecomeone/studio_static/js/arrangement/develop.js';
+import { checkDevelopmentTiming, development, readMoment, variationCommands } from '../../src/twobecomeone/studio_static/js/arrangement/develop.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mounted, wait } from './helpers/abracadabra.js';
@@ -108,4 +108,36 @@ test('first ordinary chat after Open waits for saved timings and keeps timing-on
     assert.equal(body.score.phrases.length, 1);
     assert.ok(!JSON.stringify(body).includes('confidential'));
   } finally { m?.api.dispose(); teardownDom(dom); }
+});
+
+test('tempo checks use effective rates, audible overlaps and the final vocal placement', () => {
+  const state = {
+    tracks: [{}, {}], transport: { masterBpm: 120 },
+    assets: { a: { nativeBpm: 120, source: { role: 'drums' } },
+      b: { nativeBpm: 90, source: { role: 'bass' } } },
+    clips: ['a', 'b'].map((assetId, trackIndex) => ({ assetId, trackIndex,
+      timelineStartBeat: 0, durationBeats: 16, stretchMode: 'manual', customStretchRatio: 1 })),
+  };
+  const part = state.clips[1];
+  part.timelineStartBeat = 16;
+  checkDevelopmentTiming(state);
+  part.timelineStartBeat = 15.5;
+  checkDevelopmentTiming(state);
+  part.timelineStartBeat = 15;
+  assert.throws(() => checkDevelopmentTiming(state), /0.25 beats/);
+  part.timelineStartBeat = 0.5;
+  part.customStretchRatio = 120 / 90;
+  checkDevelopmentTiming(state);
+  part.stretchMode = 'beat_sync';
+  checkDevelopmentTiming(state);
+  part.stretchMode = 'manual';
+  part.customStretchRatio = 1;
+  state.tracks[1].mute = true;
+  checkDevelopmentTiming(state);
+  state.tracks[1].mute = false;
+  state.assets.b.source.role = 'vocals';
+  checkDevelopmentTiming(state);
+  assert.throws(() => checkDevelopmentTiming(state, true), /drift/);
+  state.assets.b.nativeBpm = null;
+  assert.throws(() => checkDevelopmentTiming(state, true), /tempo information/);
 });

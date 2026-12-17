@@ -368,3 +368,27 @@ def test_a_lane_with_no_stem_role_keeps_the_score():
     assert clean is not None and clean["lanes"][2]["r"] is None
     assert "lane " in producer_score.render(clean) and "unknown" in producer_score.render(clean)
     assert producer_score.sanitize(_score(lanes=[{**lanes[0], "r": "Harbour Lights"}]), allow_words=False) is None
+
+
+def test_astra_advice_has_timing_without_lyrics_or_history(client, monkeypatch):
+    from twobecomeone import producer_astra
+
+    prompts = []
+
+    def decide(prompt, schema):
+        prompts.append(prompt)
+        return json.dumps(dict(advice="Leave a gap.", secondOpinion=False))
+
+    monkeypatch.setattr(producer_astra, "decide", decide)
+    body = dict(direction="Which bar?", brief="Build tension", score=_score(), astra=True)
+    route = "/api/producer/advice"
+    assert client.post(route, json=dict(body, history=[])).status_code == 422
+    assert not prompts
+    response = client.post(route, json=body)
+    assert response.status_code == 200
+    assert response.json()["scoreUsed"]["words"] is False
+    assert "Build tension" in prompts[0] and "harbour lights" not in prompts[0]
+    monkeypatch.setattr(producer_astra, "decide", lambda *_: '{"advice":"ok","secondOpinion":true,"edit":1}')
+    assert client.post(route, json=body).status_code == 422
+    client.app.state.bind_host = "0.0.0.0"
+    assert "loopback" in client.post(route, json=body).text

@@ -1,6 +1,41 @@
 // Build choices from the same score as the canvas. Only numeric choices leave the browser.
 import { buildScore, NO_CELL } from './score-matrix.js';
 import { EXPORT_CLIP_LIMIT } from './daw-session.js';
+import { sourceAdvanceRate } from './time-math.js';
+import { trackAudible } from './render-plan.js';
+
+export class TimingConflict extends Error {}
+
+// Estimate accumulated tempo divergence over the actual overlap. This says
+// nothing about downbeat phase. Leave intentional offsets and swing alone.
+export function checkDevelopmentTiming(state, includeVocals = false) {
+  const { masterBpm } = state.transport;
+  const solo = state.tracks.some(t => t.solo);
+  const parts = [];
+  for (const clip of state.clips) {
+    if (!trackAudible(state.tracks[clip.trackIndex], solo)) continue;
+    const asset = state.assets[clip.assetId];
+    const role = asset.source?.role;
+    const rhythm = ['drums', 'percussion', 'bass'].includes(role);
+    if (!rhythm && !(includeVocals && role === 'vocals')) continue;
+    const bpm = asset.nativeBpm > 0 ? asset.nativeBpm * sourceAdvanceRate(clip, asset, masterBpm) : null;
+    for (const other of parts) {
+      if ((!rhythm && !other.rhythm) || !overlaps(clip, other.clip)) continue;
+      const lanes = 'Lanes ' + (other.clip.trackIndex + 1) + ' and ' + (clip.trackIndex + 1);
+      if (!bpm || !other.bpm) {
+        throw new TimingConflict(lanes + ' overlap without enough tempo information. Check the source BPM before developing a take.');
+      }
+      const span = Math.min(end(clip), end(other.clip)) - Math.max(clip.timelineStartBeat, other.clip.timelineStartBeat);
+      const drift = Math.abs(bpm - other.bpm) * span / masterBpm;
+      if (drift >= 0.25) {
+        throw new TimingConflict(lanes + ' run at ' + round(other.bpm) + ' and ' + round(bpm)
+          + ' BPM. Estimated drift over the overlap is ' + drift.toFixed(2)
+          + ' beats. Verify the tempos, then try Fit to project tempo or mute one lane.');
+      }
+    }
+    parts.push({ clip, bpm, rhythm });
+  }
+}
 
 const coordinate = /(\d+)\s*[·.:]\s*(\d+)\s*[·.:]\s*(\d+)/;
 const end = c => c.timelineStartBeat + c.durationBeats;
@@ -56,6 +91,7 @@ export function development(state, moment) {
   if (!leads.length || !identity(leads[0]) || new Set(leads.map(identity)).size !== 1) {
     throw Error('Choose a position inside one unmuted vocal source.');
   }
+  checkDevelopmentTiming(state);
   const lead = leads[0];
   const sameVoice = c => voice(c) && identity(c) === identity(lead);
   const removed = state.clips.filter(c => voice(c) && !sameVoice(c));
@@ -204,5 +240,6 @@ export function variationCommands(edit, recipe, fills) {
   const scratch = edit.scratch();
   for (let i = 0; i < commands.length; i += 64) scratch.run({ name: 'batch', args: { commands: commands.slice(i, i + 64) } });
   if (scratch.state.clips.length > EXPORT_CLIP_LIMIT) throw Error('The variation exceeds the export limit.');
+  checkDevelopmentTiming(scratch.state, true);
   return commands;
 }

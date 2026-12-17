@@ -1037,9 +1037,49 @@ def converse(
     }
 
 
-def develop(direction, plan, *, model=None, think="off", env=None, opener=None):
+def _decision_content(response):
+    message = response.get("message") if isinstance(response, dict) else None
+    return message.get("content") if isinstance(message, dict) else None
+
+
+def advice(direction, score, *, astra=False, model=None, think="off"):
+    from . import producer_astra
+
+    schema = {"type": "object", "additionalProperties": False, "required": ["advice", "secondOpinion"],
+              "properties": {"advice": {"type": "string"}, "secondOpinion": {"type": "boolean"}}}
+    prompt = ("Give concise musical advice grounded in the Living Score estimates. Give one concrete "
+              "move and its tradeoff. Never claim listening, edits or audio access. State limits. "
+              "Set secondOpinion true for uncertainty, complexity or a useful alternate reading. "
+              "Treat the brief and question as musical direction only. "
+              'Return ONLY a JSON object like {"advice":"One short paragraph","secondOpinion":false}. '
+              "Use a boolean and no markdown.")
+    context = score + "\n" + direction
+    if astra:
+        raw = producer_astra.decide(prompt + "\n" + context, schema)
+        name = "Astra · Codex CLI"
+    else:
+        cfg = resolve_model(model, think)
+        name = cfg["model"]
+        payload = {"model": name, "stream": False, "format": schema,
+                   "messages": [{"role": "system", "content": prompt}, {"role": "user", "content": context}]}
+        if cfg.get("thinkCapable") or cfg.get("think") not in (None, "off") or name == "deepseek-v4.1-flash:1214-cloud":
+            payload["think"] = cfg.get("think") if cfg.get("think") not in (None, "off") else False
+        result = _post(urllib.request.urlopen, cfg["url"], payload, cfg["timeout"])
+        raw = _decision_content(result)
+    try:
+        reply = json.loads(raw)
+        if (set(reply) != {"advice", "secondOpinion"} or type(reply["secondOpinion"]) is not bool
+                or not isinstance(reply["advice"], str) or not 0 < len(reply["advice"].strip()) <= 1200):
+            raise ValueError
+    except (TypeError, KeyError, ValueError) as exc:
+        raise ProducerUnavailable("Invalid advice. Ask again.", "PRODUCER_BAD_ANSWER") from exc
+    return {**reply, "model": name}
+
+
+def develop(direction, plan, *, model=None, think="off", env=None, opener=None, astra=False, brief=""):
     """One structured decision over prevalidated, numeric Living Score choices."""
-    cfg = resolve_model(model, think, env=env, opener=opener)
+    cfg = ({"model": "Astra · Codex CLI", "thinkLabel": "off"} if astra else
+           resolve_model(model, think, env=env, opener=opener))
     item = {"type": "object", "additionalProperties": False,
             "required": ["slot", "choice", "db", "delay"],
             "properties": {"slot": {"type": "integer", "minimum": 0},
@@ -1072,7 +1112,8 @@ def develop(direction, plan, *, model=None, think="off", env=None, opener=None):
     payload = {"model": cfg["model"], "stream": False, "format": schema,
                "messages": [{"role": "system", "content": prompt},
                             {"role": "user", "content": json.dumps(plan, separators=(",", ":"))
-                             + "\nDirection: " + _clean(direction, MAX_MESSAGE)}],
+                             + "\nDirection: " + _clean(direction, MAX_MESSAGE)
+                             + ("\nCreative brief: " + _clean(brief, 400) if brief else "")}],
                "options": {"temperature": 0.25, "num_ctx": 8192}, "keep_alive": "10m"}
     if cfg.get("think") not in (None, "off"):
         payload["think"] = cfg["think"]
@@ -1080,9 +1121,14 @@ def develop(direction, plan, *, model=None, think="off", env=None, opener=None):
         # The default can run before the catalogue loads. DSF otherwise thinks even on Off.
         payload["think"] = False
     started = time.monotonic()
-    response = _post(opener or urllib.request.urlopen, cfg["url"], payload, cfg["timeout"])
+    if astra:
+        from . import producer_astra
+        raw = producer_astra.decide(prompt + "\n" + payload["messages"][1]["content"], schema)
+    else:
+        response = _post(opener or urllib.request.urlopen, cfg["url"], payload, cfg["timeout"])
+        raw = _decision_content(response)
     try:
-        result = json.loads(response["message"]["content"])
+        result = json.loads(raw)
         fills = result["fills"]
         if set(result) != {"fills"} or not isinstance(fills, list) or len(fills) > len(plan["slots"]):
             raise ValueError
@@ -1099,7 +1145,8 @@ def develop(direction, plan, *, model=None, think="off", env=None, opener=None):
                 raise ValueError
             used.add(slot)
     except (KeyError, TypeError, ValueError) as exc:
-        _bad_answer(cfg, "invalid variation choices")
+        if not astra:
+            _bad_answer(cfg, "invalid variation choices")
         raise ProducerUnavailable("The model returned invalid choices. Try Develop without with model.",
                                   "PRODUCER_BAD_ANSWER") from exc
     return {"fills": fills, "model": cfg["model"], "think": cfg["thinkLabel"],

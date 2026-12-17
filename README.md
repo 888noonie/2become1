@@ -40,7 +40,7 @@ one at a time, replacing the position with one from your timeline.
   timed word counts and entrances in the next beat. This runs locally.
 - `Develop 40 · 4 · 480` proposes a separate variation locally.
 - `Develop 40 · 4 · 480 with model Recut two responses. Delay one by half a beat.`
-  asks the selected model to choose from the available edits in one call.
+  asks each selected Producer to choose from the available edits in one call.
 
 Bars and beats start at one. A beat has 960 ticks. At an overlapping duet,
 the most recently entered voice leads the new solo version. On a single
@@ -49,8 +49,11 @@ or leave space. Check the proposed changes, then choose **Save separate
 version**. Open the copy under **Saved arrangements** to listen. The
 original stays open until you switch.
 
-Develop sends the model numeric choices and your direction. Keep private
-text out of the direction. The score uses saved word timings locally when
+Expand [Creative Brief](docs/resident-producers.md) for advice from Junior,
+a one-off Astra consultation, or independent proposals from both. Astra
+uses a signed-in Codex CLI on a loopback Studio. **Collaborate** shares
+your brief with both Producers. **Develop … with model** sends numeric
+choices, your direction and the brief. Keep private text out of these fields. The score uses saved word timings locally when
 available. The [Living Score guide](docs/living-score.md) covers timing
 and limits. For a new arrangement with library stems, see
 [full track production and optional YouTube search](docs/abracadabra-0-contract.md#full-track-production-15-december-2026).

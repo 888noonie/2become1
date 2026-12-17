@@ -1,4 +1,5 @@
-import { developRequest, readMoment, development, variationCommands } from '../arrangement/develop.js';
+import { producerTeam } from './producer-team.js';
+import { TimingConflict, developRequest, readMoment, development, variationCommands } from '../arrangement/develop.js';
 import { youtubeFallback, importCandidate } from './producer-youtube.js';
 import { lyricControls, wordsFor } from "./lyric-source.js";
 import { producerScoreFor, scoreUsedLine } from '../arrangement/score-reasons.js';
@@ -632,6 +633,11 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     onSubmit: (text) => submitText(text), onUrgent: (kind) => onUrgent(kind),
   });
   const { input, send, form: talk, log } = chat;
+  const team = producerTeam((text, target) => {
+    // Open can replace the engine between panel refreshes. Never send the old question.
+    if (conv.engine !== session.edit) { followArrangement(); return; }
+    if (!session.pendingTransitions) void converse(text, target);
+  });
   const modelLine = h('p', { class: 'daw__hint daw__talk-model', text: 'Checking the Producer’s model…' });
   const heardBox = h('details', { class: 'daw__heard' }, [h('summary', { text: 'What I heard in the songs' })]);
   // OPERATION FIRST ENCORE: both measured takes, side by side for the ear.
@@ -718,6 +724,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     h('label', { class: 'daw__ins-sub' }, [automatic, ' Apply new Producer compositions and edit ideas automatically. Hear mine reverses them.']),
     h('label', { class: 'daw__ins-sub' }, [unlimited, ' Remove the total Arrangement memory limit this session. High memory use can crash this tab. Save first.']),
     modelLine,
+    team.root,
     chat.root,
     h('details', { class: 'daw__ins-sub' }, [
       h('summary', { text: 'Develop a vocal from the Living Score' }),
@@ -876,7 +883,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
   function followArrangement() {
     if (conv.engine === session.edit) return;
     // New or Open: a different project, a new conversation (history is per project).
-    if (conv.engine) chat.clear();
+    if (conv.engine) { chat.clear(); team.reset(); }
     conv.engine = session.edit;
     conv.sources = null; // handles belong to one conversation
     conv.sourceHandleHighWater = 0;
@@ -929,6 +936,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
       button.classList.toggle('is-on', on);
       button.setAttribute('aria-pressed', on ? 'true' : 'false');
     }
+    team.busy(conv.busy);
     chat.setBusy(conv.busy, { model: conv.thinkingModel ?? '' });
     // The model list is fetched the first time the panel is on screen.
     if (container.isConnected && !container.closest('[hidden]')) void chat.ensureModels();
@@ -3122,6 +3130,9 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     plan.reads = banksRead(plan.steps, project);
     plan.reply = String(answer?.reply || '').trim() || (plan.actions.length ? '' : 'I looked, and have nothing to change.');
     const show = showFor(plan);
+    if (!plan.actions.length && plan.refused.length && !compose?.query && guard.still()) {
+      team.suggest(message, 'Studio refused the proposed action. Astra can suggest alternatives under the same limits.');
+    }
     if (!plan.actions.length && compose?.query) {
       show(plan.reply, 'is-agent');
       const current = () => compose.status() === 'ok' && session.owns(compose.laneToken)
@@ -4417,9 +4428,9 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     return choice.label + ' Press Hear it to try it, then Keep it or Hear mine.';
   }
 
-  async function converse(text) {
+  async function converse(text, adviceTarget = null) {
     followArrangement();
-    const urgent = chorusUtterance(text);
+    const urgent = adviceTarget ? null : chorusUtterance(text);
     if (['take-back', 'take-over', 'you-play'].includes(urgent?.kind)) {
       eclipse.retireChoice();
       retireStaleInterpretation();
@@ -4474,10 +4485,13 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
     conv.scoreMeta = null;
     conv.scoreSent = null;
     conv.asking = true;
-    conv.thinkingModel = chat.selection().model || conv.model?.model || '';
+    const teamTurn = team.start(adviceTarget);
+    const pickAtSend = chat.selection();
+    const recipients = adviceTarget || developRequest(message)?.model ? teamTurn.recipients : ['junior'];
+    conv.thinkingModel = recipients.map(r => r === 'astra' ? 'Astra' : pickAtSend.model || conv.model?.model || 'Junior').join(' + ');
     conv.busy = true;
     sync();
-    line('you', message);
+    if (!adviceTarget) line('you', message);
     try {
       // The session as it is now: songs, the musician's moves and the summary
       // the model reads. Read again for the Converse fallback.
@@ -4495,6 +4509,40 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
           return false;
         });
       };
+      async function decisions(path, data) {
+        return Promise.all(teamTurn.recipients.map(async recipient => {
+          const astra = recipient === 'astra';
+          const label = astra ? 'Astra' : 'Junior';
+          try {
+            const body = { ...data, ...(astra ? { astra } : pickAtSend) };
+            if (teamTurn.brief) body.brief = teamTurn.brief;
+            const result = await json('/api/producer/' + path, {
+              method: 'POST', headers: { 'content-type': 'application/json' },
+              body: JSON.stringify(body), signal: compose.signal,
+            });
+            return { label, result };
+          } catch (error) { return { label, error }; }
+        }));
+      }
+      if (adviceTarget) {
+        const waiting = prepareScore();
+        if (waiting && !await waiting) return;
+        if (!current()) return;
+        const score = producerScoreFor(session, { peaksFor, wordsFor, ...scoreDeps, includeWords: false });
+        const replies = await decisions('advice', { direction: message, score });
+        if (!current()) { if (sameProject()) team.show('The arrangement changed. Ask again.'); return; }
+        for (const { label, result, error } of replies) {
+          const author = label === 'Junior' ? 'Junior · ' + (result?.model || pickAtSend.model || 'Ollama') : 'Astra · Codex CLI';
+          team.show(author + ' · ' + (error ? error.message :
+            (result.scoreUsed ? 'Living Score estimates' : 'No score') + ' — ' + result.advice), label);
+          if (replies.length === 1 && (error || result.secondOpinion)) {
+            team.suggest(message, error ? label + ' could not answer.' : label + ' suggests a second opinion.',
+              label === 'Junior' ? 'astra' : 'junior');
+          }
+        }
+        say('Producer advice is in Creative Brief. No edits made.');
+        return;
+      }
       const request = developRequest(message);
       if (request) {
         conv.asking = false;
@@ -4504,53 +4552,58 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
         if (request.inspect) { answer(moment.summary + ' Local reading.'); return; }
         if (conv.mode !== 'jam') { answer('Choose Jam together to develop a separate version.'); return; }
         const recipe = development(session.state, moment);
-        let fills = recipe.local;
-        let via = 'Local arrangement.';
-        if (request.model && recipe.slots.length) {
-          const pick = chat.selection();
-          try {
-            const result = await json('/api/producer/develop', {
-              method: 'POST', headers: { 'content-type': 'application/json' },
-              body: JSON.stringify({ direction: request.direction, plan: recipe.plan, ...pick }),
-              signal: conv.turnAbort.signal,
-            });
-            if (!current()) { if (sameProject()) answer('The arrangement changed. Ask again.'); return; }
-            fills = result.fills;
-            conv.turnMeta = result;
-            via = 'One model call using numeric score choices and your direction. No transcript or audio sent.';
-          } catch (err) {
-            if (!current()) return;
-            if (err.status !== 404) throw err;
-            via = 'Local arrangement. Restart Studio to enable the model variation route.';
+        const useModel = request.model && recipe.slots.length;
+        const replies = useModel
+          ? await decisions('develop', { direction: request.direction, plan: recipe.plan })
+          : [{ result: { fills: recipe.local } }];
+        if (!current()) { if (sameProject()) answer('The arrangement changed. Ask again.'); return; }
+        const legacy = replies.length === 1 && replies[0].label === 'Junior' && replies[0].error?.status === 404;
+        if (legacy) replies[0] = { result: { fills: recipe.local } };
+        for (const { label, result, error } of replies) {
+          if (error) {
+            answer(label + ' · ' + error.message, 'is-error');
+            if (replies.length === 1) team.suggest(request.direction, label + ' could not develop this variation.',
+              label === 'Junior' ? 'astra' : 'junior');
+            continue;
           }
-        }
-        const commands = variationCommands(session.edit, recipe, fills);
-        const name = (recipe.title + (recipe.plan.solo ? ' · Dub ' : ' · Solo ') + moment.position).slice(0, 120);
-        const text = moment.summary + ' ' + via + ' Keep “' + recipe.title + '” and the backing. '
-          + (recipe.plan.solo ? 'Recut ' + fills.length + ' vocal responses in a separate copy. Everything else stays.'
-            : 'Omit ' + recipe.removed.length + ' other vocal clips and add ' + fills.length + ' returns in a separate copy.')
-          + fills.map(f => {
-            const row = recipe.plan.slots[f.slot];
-            const bar = 1 + Math.floor((row.start + (f.delay || 0)) / recipe.plan.bpb);
-            const choice = row.choices[f.choice];
-            const cut = recipe.plan.solo ? (choice.start > row.start ? 'ending' : 'opening') + ', '
-              + choice.beats + ' beats, ' + choice.pitch + ' semitones, ' : '';
-            return ' Bar ' + bar + ' (' + cut + (f.delay || 0) + ' beat delay, '
-              + Math.max(-24, row.choices[f.choice].gain + f.db) + ' dB clip gain).';
-          }).join('');
-        const card = line('producer', text, 'is-local');
-        const note = h('span', { role: 'status' });
-        const save = h('button', { type: 'button', class: 'button', text: 'Save separate version' });
-        save.addEventListener('click', async () => {
-          save.disabled = true;
-          if (!current()) { note.textContent = 'This proposal expired. Ask again.'; return; }
+          const fills = result?.fills;
+          if (useModel && !legacy && replies.length === 1) conv.turnMeta = result;
+          const via = legacy ? 'Local arrangement. Restart Studio to enable the model variation route.'
+            : useModel ? (label === 'Junior' ? 'Junior · ' : '') + result.model + ' used numeric score choices and your direction.'
+            : 'Local arrangement.';
+          const suffix = replies.length > 1 ? ' · ' + label : '';
           try {
-            const saved = await session.save(name, { newId: true, variation: commands, alive: current });
-            note.textContent = 'Saved “' + saved.name + '”. Open it from Saved arrangements.';
-          } catch (err) { note.textContent = err.message; save.disabled = !current(); }
-        });
-        card.append(save, note);
-        say(text);
+            const commands = variationCommands(session.edit, recipe, fills);
+            const name = (recipe.title + (recipe.plan.solo ? ' · Dub ' : ' · Solo ') + moment.position).slice(0, 120 - suffix.length) + suffix;
+            const count = (n, noun) => n + ' ' + noun + (n === 1 ? '' : 's');
+            const text = moment.summary + ' ' + via + ' Keep “' + recipe.title + '” and the backing. '
+              + (recipe.plan.solo ? 'Recut ' + count(fills.length, 'vocal response') + ' in a separate copy. Everything else stays.'
+                : 'Omit ' + count(recipe.removed.length, 'other vocal clip') + ' and add ' + count(fills.length, 'return') + ' in a separate copy.')
+              + fills.map(f => {
+                const row = recipe.plan.slots[f.slot];
+                const bar = 1 + Math.floor((row.start + (f.delay || 0)) / recipe.plan.bpb);
+                const choice = row.choices[f.choice];
+                const cut = recipe.plan.solo ? (choice.start > row.start ? 'ending' : 'opening') + ', '
+                  + choice.beats + ' beats, ' + choice.pitch + ' semitones, ' : '';
+                return ' Bar ' + bar + ' (' + cut + (f.delay || 0) + ' beat delay, '
+                  + Math.max(-24, row.choices[f.choice].gain + f.db) + ' dB clip gain).';
+              }).join('');
+            const card = line('producer', text, 'is-local');
+            const note = h('span', { role: 'status' });
+            const save = h('button', { type: 'button', class: 'button', text: 'Save separate version' });
+            if (suffix) save.setAttribute('aria-label', 'Save separate version' + suffix);
+            save.addEventListener('click', async () => {
+              save.disabled = true;
+              if (!current()) { note.textContent = 'This proposal expired. Ask again.'; return; }
+              try {
+                const saved = await session.save(name, { newId: true, variation: commands, alive: current });
+                note.textContent = 'Saved “' + saved.name + '”. Open it from Saved arrangements.';
+              } catch (err) { note.textContent = err.message; save.disabled = !current(); }
+            });
+            card.append(save, note);
+            say(text);
+          } catch (err) { answer((label || 'Local') + ' · ' + err.message, 'is-error'); }
+        }
         return;
       }
       const selection = /^offer (spacious|driving)[.!]?$/i.exec(message);
@@ -4710,13 +4763,21 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
       const { intent, resolved, model } = modelAnswer;
       const outcome = applyIntent(spec, intent, { ...intentCtx(), analyses: conv.analyses, resolved });
       await settle(outcome, { action: intent.action, reply: intent.reply, model });
+      if (sameProject() && intent.action === 'unsupported') {
+        team.suggest(message, 'This edit is unavailable. Astra can suggest alternatives under the same limits.');
+      }
     } catch (err) {
+      if (err instanceof TimingConflict) {
+        answer('Timing check paused Develop. ' + err.message, 'is-error');
+        return;
+      }
       const text = err.status === 503
         ? `The Producer's model isn't answering (${err.message}). Every edit still works by hand.`
         : err.code === 'PRODUCER_MODEL_REFUSED' || err.code === 'PRODUCER_THINK_REFUSED'
           ? `That setting was refused, so I did nothing: ${String(err.message).replace(/[.\s]+$/, '')}. Choose another in the model list.`
           : `Something went wrong: ${err.message}`;
       answer(text, 'is-error');
+      if (sameProject() && err.status === 503 && !adviceTarget) team.suggest(message, 'Junior could not answer.');
     } finally {
       if (live()) {
         conv.busy = false;

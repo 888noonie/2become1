@@ -341,11 +341,20 @@ class VariationPlan(VariationNumbers):
     slots: list[VariationSlot] = Field(min_length=1, max_length=32)
 
 
-class VariationBody(VariationNumbers):
+class DirectionBody(VariationNumbers):
+    astra: bool = False
+    brief: str = Field(default="", max_length=400)
     direction: str = Field(min_length=1, max_length=400)
-    plan: VariationPlan
     model: str | None = Field(default=None, max_length=200)
     think: Literal["off", "on", "low", "medium", "high"] = "off"
+
+
+class VariationBody(DirectionBody):
+    plan: VariationPlan
+
+
+class AdviceBody(DirectionBody):
+    score: dict[str, Any] | None = None
 
 
 class ProducerPrivacyBody(BaseModel):
@@ -952,13 +961,35 @@ def create_app(data_dir: str | Path | None = None, *, bind_host: str | None = No
             )
             raise err from exc
 
+    def check_astra(body):
+        if body.astra and not _is_loopback_host(app.state.bind_host):
+            raise UserError("Astra requires a loopback Studio.")
+
+    @app.post("/api/producer/advice")
+    def producer_advice(body: AdviceBody):
+        check_astra(body)
+        producer_score.enforce_size(body.score)
+        score = producer_score.sanitize(body.score, allow_words=False)
+        context = producer_score.render(score) if score else "No score available."
+        direction = body.direction + ("\nCreative brief: " + body.brief if body.brief else "")
+        try:
+            return {**producer_brain.advice(direction, context, astra=body.astra,
+                                            model=body.model, think=body.think),
+                    "scoreUsed": producer_score.used(score)}
+        except producer_brain.ProducerUnavailable as exc:
+            err = UserError(str(exc), code=exc.code)
+            err.status = 503 if exc.code == "PRODUCER_MODEL_UNAVAILABLE" else 422
+            raise err from exc
+
     @app.post("/api/producer/develop")
     def develop_variation(body: VariationBody):
+        check_astra(body)
         plan = body.plan.model_dump()
         if sum(len(slot["choices"]) for slot in plan["slots"]) > 128:
             raise UserError("Too many variation choices.")
         try:
-            return producer_brain.develop(body.direction, plan, model=body.model, think=body.think)
+            return producer_brain.develop(body.direction, plan, model=body.model, think=body.think,
+                                          astra=body.astra, brief=body.brief)
         except producer_brain.ProducerUnavailable as exc:
             err = UserError(str(exc), code=exc.code)
             err.status = 503 if exc.code == "PRODUCER_MODEL_UNAVAILABLE" else 422

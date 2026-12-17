@@ -50,3 +50,21 @@ def test_single_model_decision_and_validation(monkeypatch):
     fill["choice"] = 9
     with pytest.raises(producer_brain.ProducerUnavailable):
         producer_brain.develop("sparse", plan, env={})
+
+
+def test_astra_must_use_the_same_numeric_choices(monkeypatch):
+    from twobecomeone import producer_astra
+
+    plan = dict(anchor=0, bpm=120, bpb=4, slots=[
+        dict(start=8, beats=4, choices=[dict(start=0, beats=4, phrases=1, pitch=0, gain=0)])])
+    fill = dict(slot=0, choice=0, delay=0, db=-3)
+
+    def decide(prompt, schema):
+        assert "tension" in prompt
+        return json.dumps({"fills": [fill]})
+
+    monkeypatch.setattr(producer_astra, "decide", decide)
+    assert producer_brain.develop("go", plan, astra=True, brief="tension")["fills"] == [fill]
+    fill["delay"] = 1
+    with pytest.raises(producer_brain.ProducerUnavailable):
+        producer_brain.develop("go", plan, astra=True, brief="tension")
