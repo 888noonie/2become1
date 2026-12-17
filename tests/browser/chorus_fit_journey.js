@@ -483,6 +483,7 @@ try {
 
   await page.setViewportSize({ width: 390, height: 844 });
   await page.reload({ waitUntil: 'domcontentloaded' });
+  await page.locator('#sidebar-open').click();
   await page.getByRole('button', { name: 'Take the decks' }).waitFor();
   const layout = await page.evaluate(() => {
     const root = document.querySelector('.daw');
