@@ -125,6 +125,7 @@ export class DawSession {
     this.tempoRevision = 0;
     this._tempoDigest = '';
     this.edit = new EditEngine();
+    this.tempoEntered = false;
     this.#watch(this.edit);
     this.buffers = {}; // ONE object for the whole session: the engine reads it live
     // Counts project changes (Open, New) from the moment they BEGIN, before
@@ -337,6 +338,7 @@ export class DawSession {
   apply(command, gestureKey = null) {
     try {
       const result = gestureKey ? this.edit.runGesture(command, gestureKey) : this.edit.run(command).result;
+      if (command.name === 'setMasterBpm') this.tempoEntered = true;
       this.#afterEdit();
       return { ok: true, result };
     } catch (err) {
@@ -629,7 +631,7 @@ export class DawSession {
     const empty = this.edit.state.clips.length === 0;
     const bpm = Number.isFinite(source.bpm) && source.bpm > 0 ? source.bpm : null;
     const commands = [];
-    if (empty && bpm && Math.abs(bpm - this.bpm) > 1e-6) {
+    if (empty && !this.tempoEntered && bpm && Math.abs(bpm - this.bpm) > 1e-6) {
       // A fresh arrangement takes the first track's measured tempo, so the
       // bar ruler lines up with what is heard. Said in the message below.
       commands.push({ name: 'setMasterBpm', args: { masterBpm: Math.round(bpm * 100) / 100 } });
@@ -1165,6 +1167,7 @@ export class DawSession {
     }
     this.edit.onStateChange = null;
     this.edit = restored;
+    this.tempoEntered = true;
     this.#watch(restored);
     this.bankRevision.A += 1; // a claim taken while this Open was loading owns nothing now
     this.bankRevision.B += 1;
@@ -1195,6 +1198,7 @@ export class DawSession {
     if (!this.current(token)) return;
     this.edit.onStateChange = null;
     this.edit = new EditEngine();
+    this.tempoEntered = false;
     this.#watch(this.edit);
     this.bankRevision.A += 1;
     this.bankRevision.B += 1;

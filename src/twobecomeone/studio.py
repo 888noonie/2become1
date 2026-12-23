@@ -1984,6 +1984,13 @@ class StudioService:
     def restore_track(self, track_id: str) -> dict:
         """Restore a trashed track by clearing ``deleted_at``."""
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            for row in conn.execute(
+                "SELECT * FROM stem_sets WHERE track_sha256 IN "
+                "(SELECT content_sha256 FROM tracks WHERE id = ? AND deleted_at IS NOT NULL)",
+                (track_id,),
+            ).fetchall():
+                self._restore_roles(conn, row)
             cur = conn.execute(
                 "UPDATE tracks SET deleted_at = NULL WHERE id = ? AND deleted_at IS NOT NULL",
                 (track_id,),
@@ -3205,14 +3212,19 @@ class StudioService:
         self, track_sha256: str, method: str, model_name: str
     ) -> dict | None:
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
                 "SELECT * FROM stem_sets WHERE track_sha256 = ? AND method = ?"
                 " AND model_name = ? AND status = 'complete' ORDER BY created_at DESC LIMIT 1",
                 (track_sha256, method, model_name),
             ).fetchone()
-        if row is None:
-            return None
-        return self._stem_set_dict(row)
+            if row is None:
+                return None
+            # An explicit re-import or separation recovers the cached files.
+            if row["removed_json"] != "{}":
+                self._restore_roles(conn, row)
+                row = conn.execute("SELECT * FROM stem_sets WHERE id = ?", (row["id"],)).fetchone()
+            return self._stem_set_dict(row)
 
     @staticmethod
     def _stem_set_dict(row: sqlite3.Row) -> dict:
@@ -3486,6 +3498,44 @@ class StudioService:
             return {}
         return paths if isinstance(paths, dict) else {}
 
+    def remove_library_stem(self, track_id: str, stem_set_id: str, role: str) -> dict:
+        """Detach one Library entry. Retain its bytes for saved arrangements."""
+        digest = self._track_content_hash(track_id)
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            rows = conn.execute(
+                "SELECT * FROM stem_sets WHERE track_sha256 = ? AND status = 'complete'",
+                (digest,),
+            ).fetchall()
+            target = next((r for r in rows if r["id"] == stem_set_id), None)
+            if target is None or role == "full" or role not in self._read_stem_paths(target):
+                raise UserError("Unknown stem for this recording")
+            paths = self._read_stem_paths(target)
+            removed = json.loads(target["removed_json"])
+            removed[role] = paths.pop(role)
+            conn.execute(
+                "UPDATE stem_sets SET paths_json = ?, removed_json = ? WHERE id = ?",
+                (json.dumps(paths), json.dumps(removed), stem_set_id),
+            )
+            last = not any(
+                self._validated_stem_path(rel, name) is not None
+                for row in rows
+                for name, rel in (paths if row["id"] == stem_set_id else self._read_stem_paths(row)).items()
+            )
+            if last:
+                conn.execute("UPDATE tracks SET deleted_at = ? WHERE id = ?", (time.time(), track_id))
+        return {"trashed": last}
+
+    @staticmethod
+    def _restore_roles(conn, row):
+        removed = json.loads(row["removed_json"])
+        if removed:
+            paths = {**removed, **json.loads(row["paths_json"])}
+            conn.execute(
+                "UPDATE stem_sets SET paths_json = ?, removed_json = '{}' WHERE id = ?",
+                (json.dumps(paths), row["id"]),
+            )
+
     def list_stems(self, track_id: str) -> dict:
         """List truthful available stems for a track.
 
@@ -3623,6 +3673,18 @@ class StudioService:
                 "stem_set_id": row["id"], "method": "imported", "device": "user",
                 "audio_url": f"/api/stems/{row['id']}/audio?name={name}",
             })
+        # Keep the desk's preferred bank separate from alternate sets.
+        visible = {(v["stem_set_id"], v["name"]) for v in variants + result.get("individual", [])}
+        for row in rows:
+            for role, rel in self._read_stem_paths(row).items():
+                if (row["id"], role) in visible or self._validated_stem_path(rel, role) is None:
+                    continue
+                names = self._stem_display_names(row)
+                result.setdefault("alternates", []).append({
+                    "name": role, "display_name": names.get(role) or role, "custom_name": role in names,
+                    "stem_set_id": row["id"], "method": row["method"], "device": row["device"],
+                    "audio_url": f"/api/stems/{row['id']}/audio?name={role}",
+                })
         return result
 
     @staticmethod
@@ -3780,7 +3842,8 @@ class StudioService:
         if row is None:
             raise UserError(f"unknown stem set: {stem_set_id}")
         paths = self._read_stem_paths(row)
-        rel = paths.get(name)
+        # Existing projects address the original identity even after removal.
+        rel = paths.get(name) or json.loads(row["removed_json"]).get(name)
         if rel is None:
             raise UserError(f"stem '{name}' not found in stem set {stem_set_id}")
         resolved = self._validated_stem_path(rel, name)

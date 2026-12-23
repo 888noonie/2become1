@@ -568,6 +568,8 @@ Contract, evidence and limits: `docs/living-score.md`.
 
 ## Arrangement skills
 
+For dance arrangements with expressive vocals, read `skills/phrase-to-floor/SKILL.md`.
+
 Reusable notes for the eight-lane DAW, Clockwork, chorus ranking, the Producer, stem audio and identity, audio checks, and release promotion live in `skills/`. Read the matching skill before changing that surface. When a skill and this file disagree, trust the code and this file.
 
 ## Commits

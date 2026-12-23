@@ -275,3 +275,23 @@ test('transport borders the timeline and each button moves exactly one step', as
   assert.ok(redo.disabled);
   api.dispose();
 });
+
+test('typed decimal tempo survives the first measured bank and panel redraw', async () => {
+  const { s } = session();
+  const container = document.getElementById('main');
+  const panel = mountArrangementPanel({ container, session: s, listTracks: async () => ({ items: [] }) });
+  const input = container.querySelector('.daw__bpm');
+  input.value = '127,25';
+  input.dispatchEvent(new window.Event('change'));
+  assert.equal(s.bpm, 127.25);
+  const result = await s.importGroup('A', {
+    trackId: 't1', title: 'Midnight Circuit', bpm: 96.8, section: { startSec: 0, seconds: 30 },
+    stems: ['vocals', 'drums', 'bass', 'other'].map(role => ({
+      role, url: `/api/stems/a/audio?name=${role}&start=0&duration=30`,
+    })),
+  });
+  assert.equal(result.ok, true);
+  panel.render();
+  assert.equal(input.value, '127.25');
+  assert.equal(s.bpm, 127.25);
+});

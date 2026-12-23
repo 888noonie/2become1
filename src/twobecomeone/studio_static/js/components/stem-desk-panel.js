@@ -354,7 +354,7 @@ export function mountStemDeskPanel({
   // flips to Hear mine to compare. Approve keeps it; Reject returns to the
   // mix as it was. Preview stays display-only.
   const hearButton = createElement('button', {
-    class: 'button button--sm', type: 'button', text: 'Hear it', disabled: 'true',
+    'data-prompt': 'Performance', class: 'button button--sm', type: 'button', text: 'Hear it', disabled: 'true',
   });
   const approveButton = createElement('button', {
     class: 'button button--primary', type: 'button', text: 'Approve', disabled: 'true',

@@ -1507,3 +1507,97 @@
     grid-template-columns: 1fr 1fr;
   }
 }
+
+/* Studio signal — aqua for work, copper for a decision. */
+.studio-signal {
+  --beam: var(--signal-aqua);
+  display: flex;
+  align-items: center;
+  flex: 1 1 0;
+  min-width: 0;
+  max-width: 38rem;
+  background: linear-gradient(110deg, var(--signal-start), var(--signal-end));
+  border: 1px solid var(--signal-edge);
+  border-radius: 18px;
+  padding-inline: 12px;
+  color: var(--beam);
+}
+.studio-signal.is-request { --beam: var(--signal-copper); border-color: var(--signal-warm-edge); }
+.studio-signal::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  background: currentColor;
+  border-radius: 50%;
+  box-shadow: 0 0 9px currentColor;
+  margin-right: 9px;
+}
+.studio-signal button {
+  background: transparent;
+  color: inherit;
+  border: none;
+  font: 600 12px/1.5 system-ui;
+  letter-spacing: .035em;
+  min-height: 32px;
+  padding: 0;
+  cursor: pointer;
+}
+.signal-link { flex: 1; min-width: 0; text-align: left; overflow: hidden; }
+.signal-link span { display: block; width: max-content; white-space: pre; }
+.signal-pause { width: 28px; display: none; }
+.signal-target { position: relative; outline: 1px solid var(--signal-halo); outline-offset: 1px; }
+@media (prefers-reduced-motion: no-preference) {
+  .is-long .signal-link span { animation: signal-scroll 18s ease-in-out infinite alternate; }
+  .is-long .signal-pause { display: block; }
+  .studio-signal:is(:hover, .is-paused) span { animation-play-state: paused; }
+  .signal-target::after {
+    content: "";
+    position: absolute;
+    inset: 0 auto auto 0;
+    width: 17px;
+    height: 2px;
+    background: linear-gradient(90deg, transparent, var(--signal-light));
+    box-shadow: 0 0 8px var(--signal-glow);
+    offset-path: inset(1px round 8px);
+    animation: signal-orbit 3.6s linear 2 forwards;
+    pointer-events: none;
+  }
+  @keyframes signal-orbit {
+    0% { opacity: 0; }
+    10%, 90% { opacity: 1; }
+    100% { offset-distance: 100%; opacity: 0; }
+  }
+  @keyframes signal-scroll {
+    0%, 12% { transform: translateX(0); }
+    88%, 100% { transform: translateX(calc(var(--window) - 100%)); }
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .signal-link span { white-space: normal; width: auto; overflow-wrap: anywhere; }
+}
+@media (max-width: 960px) {
+  .topbar { flex-wrap: wrap; }
+  .studio-signal { order: 4; flex-basis: 100%; max-width: none; margin-bottom: 5px; }
+}
+.stem-bin { color: var(--color-danger); min-width: 34px; }
+.stem-bin span {
+  position: relative;
+  display: inline-block;
+  width: 12px;
+  height: 13px;
+  border: 2px solid currentColor;
+  border-top: 0;
+  border-radius: 0 0 3px 3px;
+  margin-top: 4px;
+}
+.stem-bin span::before {
+  content: "";
+  position: absolute;
+  inset: -4px -4px auto;
+  height: 2px;
+  background: currentColor;
+  box-shadow: 0 -2px 0 -0.5px currentColor;
+}
+@media (max-width: 820px) {
+  .studio-signal button, .button.stem-bin { min-height: 44px; min-width: 44px; }
+}

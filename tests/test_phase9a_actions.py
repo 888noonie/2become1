@@ -420,8 +420,8 @@ class TestMigrationIntegrity:
         finally:
             revived.close()
 
-    def test_latest_version_is_14(self):
-        assert latest_version() == 14
+    def test_latest_version_is_15(self):
+        assert latest_version() == 15
 
 
 class TestActionStateShape:

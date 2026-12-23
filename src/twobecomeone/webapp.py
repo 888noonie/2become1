@@ -660,6 +660,10 @@ def create_app(data_dir: str | Path | None = None, *, bind_host: str | None = No
     def list_stems(track_id: str):
         return service.list_stems(track_id)
 
+    @app.delete("/api/tracks/{track_id}/stems/{stem_set_id}/{role}")
+    def remove_library_stem(track_id: str, stem_set_id: str, role: str):
+        return service.remove_library_stem(track_id, stem_set_id, role)
+
     @app.get("/api/stem-sets/{stem_set_id}")
     def get_stem_set(stem_set_id: str):
         """One stem set's identity card: track, roles and owner labels."""

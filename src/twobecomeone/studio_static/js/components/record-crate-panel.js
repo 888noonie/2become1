@@ -578,6 +578,13 @@ export function mountRecordCrate({
   const unsubscribe = bridge.subscribe(onSession);
 
   // A rename changes what a search finds: search again at once if there is a query.
+  function stemsChanged({ detail: id }) {
+    if (!activated || disposed) return;
+    const entry = sleeves.get(id);
+    if (entry && rowFor(id)) void loadSleeve(rowFor(id), entry);
+    void runSearch();
+  }
+  window.addEventListener('twobecomeone:stems-changed', stemsChanged);
   const unsubscribeRenamed = onStemRenamed(() => {
     if (activated && !disposed && query) void runSearch();
   });
@@ -603,6 +610,7 @@ export function mountRecordCrate({
     },
     dispose() {
       if (disposed) return;
+      window.removeEventListener('twobecomeone:stems-changed', stemsChanged);
       disposed = true;
       clearTimeout(searchTimer);
       searchController?.abort();

@@ -13,7 +13,7 @@ import { openSourcePicker } from '../components/source-picker.js';
 import { showToast } from '../components/toast.js';
 import { formatBpm, formatKey, formatTime, sourceLabel } from '../format.js';
 import {
-  listTracks, renameTrack, trashTrack, restoreTrack, listStems, patch, get,
+  del, listTracks, renameTrack, trashTrack, restoreTrack, listStems, patch, get,
 } from '../api.js';
 import {
   createStemList, onStemRenamed, offerStem, roleLabel, stemMatch, stemsFromVariants,
@@ -60,6 +60,7 @@ export function mountLibrary({ store, container, stemApi = null, navigate = null
       entry = {
         list: createStemList({
           label: extra.label, api: stems, onUse: useStem, onFocus: focusStem, showReasons: extra.showReasons,
+          onRemove: track.deleted_at ? null : (stem) => removeStem(track, stem),
           announce: () => {},
         }),
         ...extra.state,
@@ -73,9 +74,16 @@ export function mountLibrary({ store, container, stemApi = null, navigate = null
     entry.list.setLoading(true);
     try {
       const response = await stems.listStems(track.id);
-      if (!sleeves.has(track.id)) return;
-      entry.list.setStems(stemsFromVariants(response, { trackId: track.id, trackName: track.name }));
+      if (sleeves.get(track.id) !== entry) return;
+      const all = { ...response, individual: [...(response.individual || []), ...(response.alternates || [])] };
+      entry.list.setStems(stemsFromVariants(all, { trackId: track.id, trackName: track.name }));
       entry.loaded = 'yes';
+      if (!track.deleted_at && response.variants?.length === 1 && !all.individual.length) {
+        entry.list.el.append(createElement('button', {
+          type: 'button', class: 'button button--danger', text: 'Remove recording',
+          onclick: () => trash(track),
+        }));
+      }
     } catch (err) {
       entry.loaded = null;
       entry.list.setError(`Could not read the stems: ${err.message}`);
@@ -260,10 +268,8 @@ export function mountLibrary({ store, container, stemApi = null, navigate = null
       class: 'button button--ghost', type: 'button', text: 'Rename',
       'data-action': 'rename',
     });
-    const trashBtn = createElement('button', {
-      class: `button button--ghost${track.deleted_at ? '' : ' button--danger'}`, type: 'button',
-      text: track.deleted_at ? 'Restore' : 'Trash',
-      'data-action': track.deleted_at ? 'restore' : 'trash',
+    const restoreBtn = createElement('button', {
+      class: 'button button--ghost', type: 'button', text: 'Restore', 'data-action': 'restore',
     });
 
     const sleeve = sleeves.get(track.id);
@@ -277,7 +283,7 @@ export function mountLibrary({ store, container, stemApi = null, navigate = null
     });
 
     const actions = createElement('div', { class: 'track-card__actions' }, [
-      assignAnchor, assignLead, renameBtn, stemsBtn, trashBtn,
+      assignAnchor, assignLead, renameBtn, stemsBtn, ...(track.deleted_at ? [restoreBtn] : []),
     ]);
 
     // Stems that matched the search, beneath their recording (one result).
@@ -373,6 +379,33 @@ export function mountLibrary({ store, container, stemApi = null, navigate = null
     }
   };
 
+  function forgetSleeve(id) {
+    for (const map of [sleeves, matchLists]) {
+      map.get(id)?.list.dispose();
+      map.delete(id);
+    }
+  }
+
+  async function removeStem(track, stem) {
+    const ok = await confirmDialog({
+      title: 'Remove this stem?',
+      description: `Remove “${stem.displayName}” (${stem.role}, set ${stem.stemSetId.slice(0, 8)}) from “${track.name}”? Removing the last stem moves the recording to Trash. Restore brings back all its stems. Saved arrangements keep their audio.`,
+      confirmLabel: 'Remove stem', danger: true,
+    });
+    if (!ok) return;
+    try {
+      const result = await del(`/api/tracks/${track.id}/stems/${stem.stemSetId}/${stem.role}`);
+      window.dispatchEvent(new CustomEvent('twobecomeone:stems-changed', { detail: track.id }));
+      showToast(result.trashed ? 'Last stem removed. Recording moved to Trash.' : 'Stem removed.');
+      const entry = sleeves.get(track.id);
+      if (result.trashed) forgetSleeve(track.id);
+      else if (entry?.open) await openSleeve(track, entry);
+      await load({ silent: true });
+    } catch (err) {
+      showToast(err.message, 'danger');
+    }
+  }
+
   const trash = async (track) => {
     const ok = await confirmDialog({
       title: 'Move to trash?',
@@ -394,6 +427,8 @@ export function mountLibrary({ store, container, stemApi = null, navigate = null
   const restore = async (track) => {
     try {
       const updated = await restoreTrack(track.id);
+      forgetSleeve(track.id);
+      window.dispatchEvent(new CustomEvent('twobecomeone:stems-changed', { detail: track.id }));
       store.dispatch({ type: 'library/upsert-track', track: updated });
       load();
     } catch (err) {
@@ -488,7 +523,6 @@ export function mountLibrary({ store, container, stemApi = null, navigate = null
     if (action === 'playback') togglePlay(track);
     else if (action === 'anchor' || action === 'lead') assignSlot(action, track);
     else if (action === 'rename') rename(track);
-    else if (action === 'trash') trash(track);
     else if (action === 'restore') restore(track);
     else if (action === 'stems') toggleStems(track, button);
   };

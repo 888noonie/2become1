@@ -6,6 +6,8 @@ The Producer ranks and plans from measurements. It does not hear the music. The 
 
 | Skill | Use it for |
 | --- | --- |
+| [phrase-to-floor](phrase-to-floor/SKILL.md) | Arrange vocals, score emotion through weather, build short openings and verify unchanged audio |
+| [spotlight-on-the-stem](spotlight-on-the-stem/SKILL.md) | Explore musical handovers with the Studio MCP and compare them with listening notes |
 | [black-tie-daw](black-tie-daw/SKILL.md) | Eight-lane editing, source slip, trim, fades, pitch, stretch, EQ |
 | [2become1-lyric-lens](2become1-lyric-lens/SKILL.md) | Timed vocals, three-bar preview, quoted lyric search and reversible vocal arrangements |
 | [clockwork-audio](clockwork-audio/SKILL.md) | Transport, Stop, Draw Levels, live playback against WAV export |

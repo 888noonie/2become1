@@ -1,3 +1,4 @@
+import { mountSignal } from './studio-signal.js';
 // js/app.js — boot, routing, capability load, and global wiring.
 //
 // Phase 4.2/4.4: loads as a native ES module. Wires the StateStore, Router,
@@ -34,6 +35,7 @@ const views = {
 
 const router = new Router({ store, container, views, keepAlive: ['studio'] });
 jobCoordinator.start();
+const disposeSignal = mountSignal(store, listJobs, workspaceSidebar);
 
 // ---- Active-job badge ----
 const badge = document.getElementById('active-badge');
@@ -185,6 +187,7 @@ router.start();
 boot();
 
 function teardown() {
+  disposeSignal();
   router.stop();
   workspaceSidebar.dispose();
   jobCoordinator.dispose();

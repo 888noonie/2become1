@@ -310,6 +310,11 @@ MIGRATIONS: list[tuple[int, str, MigrationAction]] = [
             "ALTER TABLE stem_sets ADD COLUMN names_json TEXT",
         ],
     ),
+    (
+        15,
+        "Recoverable Library stem removals",
+        ["ALTER TABLE stem_sets ADD COLUMN removed_json TEXT NOT NULL DEFAULT '{}'"],
+    ),
 ]
 
 

@@ -255,7 +255,7 @@ let listSeq = 0;
  * @param {(stem, trigger: HTMLElement) => void} [o.onFocus] open Stem-Focus
  *   (the Focus button, Enter on it, or a double-click on the row)
  */
-export function createStemList({ label, api, onUse, onFocus = null, announce = () => {}, showReasons = false, emptyText = 'No separated stems for this recording yet.' }) {
+export function createStemList({ label, api, onUse, onRemove = null, onFocus = null, announce = () => {}, showReasons = false, emptyText = 'No separated stems for this recording yet.' }) {
   listSeq += 1;
   const prefix = `stem-list-${listSeq}`;
   let stems = [];
@@ -337,6 +337,13 @@ export function createStemList({ label, api, onUse, onFocus = null, announce = (
         disabled: stem.available ? undefined : 'true',
       }));
     }
+    if (onRemove && !isEditing) {
+      actions.push(createElement('button', {
+        type: 'button', class: 'button stem-bin', title: 'Remove stem',
+        'aria-label': 'Remove ' + stem.displayName + ' (' + stem.role + ') from ' + stem.trackName,
+        dataset: { stemAction: 'remove' }, disabled: busy ? 'true' : undefined,
+      }, [createElement('span', { 'aria-hidden': 'true' })]));
+    }
     let form = null;
     if (isEditing) {
       const input = createElement('input', {
@@ -413,6 +420,7 @@ export function createStemList({ label, api, onUse, onFocus = null, announce = (
     if (action === 'rename') { editing = stem.key; render({ focusKey: `name:${stem.key}` }); keyed(`name:${stem.key}`)?.select?.(); }
     else if (action === 'cancel') { editing = null; render({ focusKey: `rename:${stem.key}` }); }
     else if (action === 'clear') void commitName(stem, null);
+    else if (action === 'remove') onRemove?.(stem);
     else if (action === 'use') onUse?.(stem);
     else if (action === 'focus') onFocus?.(stem, button);
   });

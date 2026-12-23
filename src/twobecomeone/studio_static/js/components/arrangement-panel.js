@@ -275,7 +275,7 @@ export function mountArrangementPanel(opts) {
   const phaseText = h('span', { class: 'daw__phase', 'data-field': 'phase', text: 'audio off' });
   const readout = h('div', { class: 'daw__readout', role: 'status', 'aria-live': 'off' }, [posMain, posSec, phaseText]);
   const bpmInput = h('input', {
-    type: 'number', min: '30', max: '300', step: '0.01', class: 'daw__bpm', 'aria-label': 'Project tempo (BPM)',
+    type: 'text', inputmode: 'decimal', title: 'Type a tempo and press Enter', class: 'daw__bpm', 'aria-label': 'Project tempo (BPM)',
   });
   const snapSelect = h('select', { 'aria-label': 'Snap' }, SNAP_CHOICES.map(([v, t]) => h('option', { value: v, text: t })));
   snapSelect.value = ui.snap;
@@ -1179,13 +1179,11 @@ export function mountArrangementPanel(opts) {
     });
     fit.addEventListener('click', () => session.apply({ name: 'stretchClipKeepingSource', args: { clipId: clip.id, ratioOrAuto: 'auto' } }));
     const tempoEntry = h('input', {
-      type: 'number', min: '20', max: '400', step: '0.01', value: tempoKnown ? String(asset.nativeBpm) : '',
+      type: 'text', inputmode: 'decimal', value: tempoKnown ? String(asset.nativeBpm) : '',
       placeholder: 'BPM', 'aria-label': 'Source tempo (BPM)',
     });
-    tempoEntry.addEventListener('change', () => {
-      const v = Number(tempoEntry.value);
-      if (Number.isFinite(v) && v > 0) session.apply({ name: 'setAssetTempo', args: { assetId: clip.assetId, nativeBpm: v } });
-    });
+    bindTempo(tempoEntry, 20, 400, () => tempoKnown ? asset.nativeBpm : '', (nativeBpm) =>
+      session.apply({ name: 'setAssetTempo', args: { assetId: clip.assetId, nativeBpm } }));
     // Slip (source in-point): which part of the stem fills this clip.
     const lim = asset ? slipLimitsSec(clip, asset, session.bpm) : { min: 0, max: 0 };
     const inPoint = h('input', {
@@ -1963,11 +1961,28 @@ export function mountArrangementPanel(opts) {
   snapSelect.addEventListener('change', () => { ui.snap = snapSelect.value; });
   zoomIn.addEventListener('click', () => setZoom(ui.zoomIndex + 1));
   zoomOut.addEventListener('click', () => setZoom(ui.zoomIndex - 1));
-  bpmInput.addEventListener('change', () => {
-    const v = Number(bpmInput.value);
-    if (Number.isFinite(v) && v > 0) session.apply({ name: 'setMasterBpm', args: { masterBpm: v } });
-    else render();
-  });
+  function bindTempo(input, min, max, current, commit) {
+    input.addEventListener('focus', () => input.select());
+    input.addEventListener('keydown', (event) => {
+      if (event.key !== 'Enter' && event.key !== 'Escape') return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.key === 'Escape') input.value = String(current());
+      input.blur();
+    });
+    input.addEventListener('change', () => {
+      const value = Number(input.value.trim().replace(',', '.'));
+      if (!Number.isFinite(value) || value < min || value > max) {
+        hintLine.textContent = `Enter a tempo between ${min} and ${max} BPM.`;
+        onAnnounce(hintLine.textContent);
+        input.value = String(current());
+      } else {
+        input.value = String(commit(value).ok ? value : current());
+      }
+    });
+  }
+  bindTempo(bpmInput, 30, 300, () => session.bpm, (masterBpm) =>
+    session.apply({ name: 'setMasterBpm', args: { masterBpm } }));
   loopBtn.addEventListener('click', () => toggleLoop());
   function setDrawLevels(on) {
     ui.drawLevels = Boolean(on);

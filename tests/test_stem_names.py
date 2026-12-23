@@ -505,3 +505,43 @@ class TestHttpNames:
                 stem["name"]: stem["display_name"]
                 for stem in read_back.json()["stems"]
             } == {role: role for role in ROLES}
+
+
+def test_remove_one_role_then_restore_last(imported):
+    service, track, result = imported
+    sid = result["stem_set_id"]
+    tid = track["id"]
+    original = service.stem_audio_path(sid, "bass")
+    with pytest.raises(UserError):
+        service.remove_library_stem(tid, sid, "full")
+    for i, role in enumerate(ROLES):
+        assert service.remove_library_stem(tid, sid, role)["trashed"] == (i == 3)
+        assert role not in service.list_stems(tid)["stems"]
+    assert service.get_track(tid)["deleted_at"]
+    assert service.stem_audio_path(sid, "bass") == original
+    service.restore_track(tid)
+    assert set(service.list_stems(tid)["stems"]) == {"full", *ROLES}
+
+
+def test_last_stem_counts_duplicate_roles_across_sets(imported, tmp_path):
+    service, track, result = imported
+    tid = track["id"]
+    path = _wav(tmp_path / "single.wav", freq=160.0)
+    with path.open("rb") as handle:
+        key = service.stage_upload(handle, path.name)
+    single = service.import_single_stem(tid, {
+        "role": "bass", "staging_key": key, "original_name": path.name,
+    })
+    for role in ROLES:
+        assert not service.remove_library_stem(tid, result["stem_set_id"], role)["trashed"]
+    assert service.list_stems(tid)["stems"] == ["bass", "full"]
+    assert service.remove_library_stem(tid, single["stem_set_id"], "bass")["trashed"]
+
+
+def test_reimport_of_removed_role_recovers_cached_quad(imported, tmp_path):
+    service, track, result = imported
+    tid = track["id"]
+    service.remove_library_stem(tid, result["stem_set_id"], "bass")
+    again = service.import_stem_set(tid, _stage_all(service, _quad(tmp_path / "again")))
+    assert again["stem_set_id"] == result["stem_set_id"]
+    assert "bass" in service.list_stems(tid)["stems"]

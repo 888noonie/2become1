@@ -88,6 +88,7 @@ report.
 | 2026-12-17 | Studio startup | 2,333,612 (132 files) | +4 B to version the Develop import. Largest files in bytes are arrangement-producer.js (268,342), arrangement-panel.js (135,271), SignalsmithStretch.mjs (113,867), stem-desk-panel.js (89,164), realtime-engine.js (69,356). |
 | 2026-12-17 | Elastic Compass | 2,337,837 (132 files) | +4,225 B for the movable base, linked points, mode comparison and marker recall. Largest files in bytes are arrangement-producer.js (268,342), arrangement-panel.js (135,271), SignalsmithStretch.mjs (113,867), stem-desk-panel.js (89,164), realtime-engine.js (69,356). |
 | 2026-12-17 | Compass mode toggle | 2,338,248 (132 files) | +411 B to carry strengths and beat scope and restore gestures on return. Largest files in bytes are arrangement-producer.js (268,342), arrangement-panel.js (135,271), SignalsmithStretch.mjs (113,867), stem-desk-panel.js (89,164), realtime-engine.js (69,356). |
+| 2026-12-23 | Studio signal and Library controls | 2,350,570 (133 files) | +12,322 B for the job ticker, attention light, recoverable removal and decimal BPM entry. Largest files in bytes are arrangement-producer.js (268,372), arrangement-panel.js (135,986), SignalsmithStretch.mjs (113,867), stem-desk-panel.js (89,194), realtime-engine.js (69,356). |
 
 The Stem Desk is eligible for reconsideration under this policy: its growth is
 measured, explained, and covered by the desktop and mobile journeys. On the

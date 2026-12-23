@@ -55,6 +55,15 @@
   /* OPERATION STUDIO SURGEON: one patchbay identity per stem role (Library,
    * Crate, Arrangement clips, Stem-Focus). Always paired with a glyph and the
    * written role, never colour alone. Center/sides and unknown are neutral. */
+  --signal-aqua: #77ecd5;
+  --signal-copper: #ffbc83;
+  --signal-edge: #365451;
+  --signal-warm-edge: #966544;
+  --signal-start: #112927;
+  --signal-end: #081516;
+  --signal-halo: #76e6cd80;
+  --signal-light: #aeffef;
+  --signal-glow: #71f8e4;
   --color-role-drums: #e5984b;
   --color-role-bass: #5c7cfa;
   --color-role-vocals: #eb5e7c;

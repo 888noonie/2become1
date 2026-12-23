@@ -613,7 +613,7 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
   const makePage = h('button', { type: 'button', class: 'button', text: 'HTML preview',
     title: 'Download an offline listening page. Say “Pin this mix for Eclipse” before an edit to compare versions.' });
   const askClip = h('button', { type: 'button', class: 'button', text: 'Ask for a clip idea' });
-  const hear = h('button', { type: 'button', class: 'button', text: 'Hear it' });
+  const hear = h('button', { 'data-prompt': 'Arrangement', type: 'button', class: 'button', text: 'Hear it' });
   const keep = h('button', { type: 'button', class: 'button button--primary', text: 'Keep it' });
   const reject = h('button', { type: 'button', class: 'button', text: 'Reject' });
   const details = h('ul', { class: 'daw__producer-list' });
