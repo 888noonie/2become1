@@ -25,7 +25,7 @@ def _opener(payload):
 
 
 def test_classify_creative_keeps_a_known_move():
-    out = classify_creative("punch it up", opener=_opener({"move": "energy", "bars": 4}))
+    out = classify_creative("punch it up", env={}, opener=_opener({"move": "energy", "bars": 4}))
     assert out == {"move": "energy", "model": "qwen2.5:3b-instruct", "local": True}
 
 
@@ -42,12 +42,12 @@ def test_classify_creative_refuses_a_cloud_model():
 
 
 def test_classify_creative_drops_an_unknown_move():
-    out = classify_creative("do a cartwheel", opener=_opener({"move": "fly"}))
+    out = classify_creative("do a cartwheel", env={}, opener=_opener({"move": "fly"}))
     assert out["move"] == "none"
 
 
 def test_classify_creative_drops_a_non_string_move():
-    out = classify_creative("punch it up", opener=_opener({"move": []}))
+    out = classify_creative("punch it up", env={}, opener=_opener({"move": []}))
     assert out["move"] == "none"
 
 
@@ -58,7 +58,7 @@ def test_the_creative_prompt_describes_every_move():
         seen["system"] = json.loads(req.data.decode())["messages"][0]["content"]
         return _Response(json.dumps({"message": {"content": json.dumps({"move": "gentle"})}}).encode())
 
-    assert classify_creative("let it breathe", opener=opener)["move"] == "gentle"
+    assert classify_creative("let it breathe", env={}, opener=opener)["move"] == "gentle"
     for move in ("energy", "gentle", "different", "previous-vocal", "take-over", "surprise", "none"):
         assert f"- {move}:" in seen["system"], move
 
