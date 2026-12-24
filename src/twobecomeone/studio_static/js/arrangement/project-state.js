@@ -140,6 +140,7 @@ export function makeClip({
   pitchSemitones = 0,
   preserveFormants = false,
   clipGainDb = 0,
+  muted = false,
   fadeInBeats,
   fadeOutBeats,
 }) {
@@ -156,6 +157,7 @@ export function makeClip({
     pitchSemitones,
     preserveFormants,
     clipGainDb,
+    ...(muted ? { muted } : {}),
     fadeInBeats: fadeInBeats ?? fades.fadeInBeats,
     fadeOutBeats: fadeOutBeats ?? fades.fadeOutBeats,
   };
@@ -394,6 +396,9 @@ export function validateProject(state) {
       }
       if (typeof clip.preserveFormants !== 'boolean') {
         pushError(errors, `${p}.preserveFormants`, 'INVALID', 'preserveFormants must be boolean');
+      }
+      if (clip.muted !== undefined && typeof clip.muted !== 'boolean') {
+        pushError(errors, `${p}.muted`, 'INVALID_TYPE', 'muted must be boolean');
       }
       if (!inRange(clip.clipGainDb, MIN_CLIP_GAIN_DB, MAX_CLIP_GAIN_DB)) {
         pushError(errors, `${p}.clipGainDb`, 'OUT_OF_RANGE', `clipGainDb must be ${MIN_CLIP_GAIN_DB}..${MAX_CLIP_GAIN_DB}`);

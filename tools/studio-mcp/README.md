@@ -92,3 +92,15 @@ tempo distance and use activity as a small preference. One result per
 stem. This is a linear scan with live waveform reads, suited to a small
 local collection. It does not infer emotion, chords, exact rhythm or
 beat alignment. Run `python -m unittest test_recall test_spotlight` here.
+
+## Private Soundcheck bounces
+
+Use the current Studio backend and reconnect stdio after updating. The renderer requires the repository's Node dependencies including playwright-core and a local Chromium executable at /usr/bin/chromium or STUDIO_CHROMIUM. It launches a fresh muted headless browser against the configured loopback Studio and closes it after the offline render. The same 32-clip cap, media availability and decode limits apply.
+
+1. Call `auditions()` for existing takes, keeper IDs and explicit role offsets.
+2. Call `try_take` with commands and one starting ID, either song_id, audition_id or the connection's draft_id.
+3. Call `render_audition(draft_id, name)` to put a private bounce into Soundcheck. Optional `use_memory=true` applies the role offsets once to the rendered copy. The connection's working project stays unchanged.
+4. Call `review_audition(audition_id)` with the returned id for project data, measurements and flagged edges. These are signal measurements. Ask the musician to listen.
+5. To build from the rendered version, pass its audition_id to the next `try_take`. The musician can promote the preferred result from its card.
+
+The audio stays in Studio. Project metadata, keeper IDs and gain choices are readable by connected clients. Each private render consumes disk space. Use `uv run tools/studio-mcp/smoke.py PORT SONG_ID` on a disposable Studio with a short saved song to exercise rendering, review and revision.

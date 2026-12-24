@@ -151,6 +151,7 @@ export function openStemFocus(opts) {
   const tools = h('details', { class: 'stem-focus__tools', 'data-testid': 'focus-tools' }, [h('summary', { text: 'Details and tools' })]);
   const toolsBody = h('div', { class: 'stem-focus__tools-body' });
   tools.append(toolsBody);
+  if (opts.expandTools) tools.open = true;
 
   const dialog = h('dialog', {
     class: 'stem-focus', 'aria-labelledby': titleId, 'data-mode': mode, 'data-testid': 'stem-focus',
@@ -622,7 +623,26 @@ export function openStemFocus(opts) {
     };
     const span = adapter.sourceSpan();
     const fadeMax = adapter.fadeMax();
+    const gain = h('input', { class: 'input stem-focus__num', type: 'number', min: String(lim.gainMin), max: String(lim.gainMax), step: '0.5',
+      value: String(c.clipGainDb), 'aria-label': 'Selection gain in dB' });
+    const edit = change => {
+      const result = adapter.editSelection(st.inSec, st.outSec, change);
+      if (result?.ok) close();
+      else report(result);
+    };
     return [
+      h('section', { class: 'stem-focus__tool' }, [
+        h('h3', { text: 'Edit selection only' }),
+        h('div', { class: 'stem-focus__row' }, [
+          h('label', { class: 'stem-focus__field' }, ['Gain (dB) ', gain]),
+          btn('Apply gain', () => {
+            if (!gain.value.trim() || !Number.isFinite(Number(gain.value))) return say('Enter a gain in dB.');
+            edit({ gainDb: Number(gain.value) });
+          }),
+          btn(c.muted ? 'Unmute selection' : 'Mute selection', () => edit({ muted: !c.muted })),
+        ]),
+        h('p', { class: 'stem-focus__hint', text: 'Isolates the highlighted part as a clip. Undo restores the original in one step.' }),
+      ]),
       h('section', { class: 'stem-focus__tool' }, [h('h3', { text: 'Edit this clip' }),
         h('div', { class: 'stem-focus__row' }, [
           btn('Trim clip to selection', () => report(adapter.trimToSource(st.inSec, st.outSec), `Trimmed: the clip now plays ${fmtTime(st.inSec)}–${fmtTime(st.outSec)} of its source. Undo restores it.`), { 'data-focus-action': 'trim' }),
@@ -740,6 +760,7 @@ export function openStemFocus(opts) {
   if (mode === 'clip') {
     const span = adapter.sourceSpan();
     if (span) setDuration(span.durationSec);
+    if (opts.selection) setWindow(...opts.selection);
     st.cursor = st.inSec;
   }
   renderTime();

@@ -1,3 +1,4 @@
+import { soundcheckControls } from './soundcheck.js';
 import { snapshotControls } from './arrangement-snapshots.js';
 // js/components/arrangement-panel.js — the Studio arrangement editor.
 //
@@ -317,6 +318,26 @@ export function mountArrangementPanel(opts) {
   // Project row
   const nameInput = h('input', { type: 'text', class: 'daw__name', maxlength: '120', 'aria-label': 'Arrangement name' });
   const saveBtn = h('button', { type: 'button', class: 'button', text: 'Save' });
+  const saveAsBtn = h('button', { type: 'button', class: 'button daw__disk', title: 'Save as…',
+    'aria-label': 'Save as', 'aria-haspopup': 'dialog' });
+  const disk = doc.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  disk.setAttribute('viewBox', '0 0 24 24');
+  disk.setAttribute('aria-hidden', 'true');
+  const outline = doc.createElementNS(disk.namespaceURI, 'path');
+  outline.setAttribute('d', 'M3 3H17L21 7V21H3Z M7 3V10H16V3 M13 6V7 M7 21V14H17V21');
+  disk.append(outline);
+  saveAsBtn.append(disk);
+  const versionName = h('input', { type: 'text', class: 'daw__name', maxlength: '120', required: '',
+    autocomplete: 'off', 'aria-label': 'Version name' });
+  const saveCopy = h('button', { type: 'submit', class: 'button button--primary', text: 'Save version' });
+  const cancelCopy = h('button', { type: 'button', class: 'button', text: 'Cancel' });
+  const versionError = h('span', { role: 'alert' });
+  const versionForm = h('form', {}, [
+    h('strong', { text: 'Save as' }), h('label', {}, ['Version name', versionName]),
+    h('span', { text: 'The original stays unchanged. Future saves go to the new version.' }),
+    versionError, h('div', {}, [cancelCopy, saveCopy]),
+  ]);
+  const versionDialog = h('dialog', { class: 'daw__version', 'aria-label': 'Save as' }, [versionForm]);
   const openSelect = h('select', { 'aria-label': 'Saved arrangements' }, [h('option', { value: '', text: 'Open saved…' })]);
   const openBtn = h('button', { type: 'button', class: 'button', text: 'Open' });
   const newBtn = h('button', { type: 'button', class: 'button', text: 'New' });
@@ -324,8 +345,9 @@ export function mountArrangementPanel(opts) {
   const libraryBtn = h('button', { type: 'button', class: 'button', text: 'Add to Library', title: 'Save, then render this arrangement into a Library song with four stems' });
   const saveState = h('span', { class: 'daw__save-state', 'data-field': 'save-state' });
   const snapshots = snapshotControls(session, currentRegion);
+  const checks = soundcheckControls(session, () => nameInput.value.trim() || session.projectName);
   const projectRow = h('div', { class: 'daw__project', role: 'group', 'aria-label': 'Project' }, [
-    nameInput, saveBtn, openSelect, openBtn, newBtn, exportBtn, libraryBtn, saveState, snapshots.root, levels,
+    nameInput, h('div', { class: 'daw__save-pair' }, [saveBtn, saveAsBtn]), openSelect, openBtn, newBtn, checks.toggle, exportBtn, libraryBtn, saveState, snapshots.root, levels,
   ]);
 
   // Import ("Bring in stems")
@@ -416,7 +438,7 @@ export function mountArrangementPanel(opts) {
   const menuEl = h('div', { class: 'daw__menu', role: 'menu', 'aria-label': 'Edit', hidden: 'true' });
 
   root.append(
-    projectRow,
+    projectRow, versionDialog, checks.panel,
     importBox,
     placeBox,
     h('div', { class: 'daw__top' }, [transport]),
@@ -539,7 +561,7 @@ export function mountArrangementPanel(opts) {
     const srcStart = clip.sourceOffsetSec * SAMPLE_RATE;
     const srcSpan = clip.durationBeats * spb * rate * SAMPLE_RATE;
     const mid = hgt / 2;
-    const lin = 10 ** (clip.clipGainDb / 20);
+    const lin = clip.muted ? 0 : 10 ** (clip.clipGainDb / 20);
     const dur = clip.durationBeats;
     // The drawn height is what will sound: clip gain times the linear fade
     // envelope the engine and the bounce both apply.
@@ -596,6 +618,7 @@ export function mountArrangementPanel(opts) {
     const badges = [
       stretched ? (clip.stretchMode === 'beat_sync' ? 'tempo' : `×${clip.customStretchRatio}`) : null,
       clip.pitchSemitones ? `${clip.pitchSemitones > 0 ? '+' : ''}${clip.pitchSemitones} st` : null,
+      clip.muted ? 'Muted' : null,
       clip.clipGainDb && !(selected && width >= 96) ? fmtDb(clip.clipGainDb) : null, // the gain grip shows it when selected
     ].filter(Boolean).join(' · ');
     const role = asset?.source?.role ?? null;
@@ -1600,12 +1623,43 @@ export function mountArrangementPanel(opts) {
     return Math.max(0, Math.min(7, Math.floor((clientY - r.top) / laneHeight())));
   };
 
+  let focusDrag = null;
+  function finishFocusDrag(ev, cancelled = false) {
+    const d = focusDrag;
+    if (!d || (ev && d.pointer !== ev.pointerId)) return;
+    focusDrag = null;
+    d.overlay.remove();
+    if (cancelled || !d.el.isConnected || root.closest('[hidden]') || clipById(d.id) !== d.clip) return;
+    const a = d.fraction(d.x);
+    const b = d.fraction(ev.clientX);
+    const span = focusAdapter(d.id).sourceSpan();
+    const at = f => span.startSec + f * (span.endSec - span.startSec);
+    const selection = Math.abs(ev.clientX - d.x) < 3 ? null : [at(Math.min(a,b)), at(Math.max(a,b))];
+    openClipFocus(d.id, d.el, selection);
+  }
+  on(win, 'blur', () => finishFocusDrag(null, true));
   on(lanes, 'pointerdown', (ev) => {
     if (ev.button !== 0) return;
     // Clip grips win. A point hit does not stop the event when the pointer is
     // on a grip, and it does not fall through to the empty-lane seek.
     const onGrip = !ui.drawLevels && ev.target.closest?.('[data-grip]');
-    const onClip = !ui.drawLevels && ev.target.closest?.('.daw__clip');
+    let onClip = !ui.drawLevels && ev.target.closest?.('.daw__clip');
+    // A raised point is a level control, but Ctrl still targets the clip underneath.
+    if (!ui.drawLevels && ev.ctrlKey && ev.target.closest?.('[data-env-point]')) {
+      onClip = doc.elementsFromPoint?.(ev.clientX, ev.clientY)
+        .find(node => node.matches('.daw__clip') && lanes.contains(node));
+    }
+    if (ev.ctrlKey && onClip && !focusDrag) {
+      ev.preventDefault();
+      const id = onClip.dataset.clipId;
+      const rect = onClip.getBoundingClientRect();
+      if (!rect.width) return;
+      const fraction = x => Math.min(1, Math.max(0, (x - rect.left) / rect.width));
+      const overlay = h('span', { class: 'daw__focus-selection', 'aria-hidden': 'true' });
+      onClip.appendChild(overlay);
+      focusDrag = { id, clip: clipById(id), pointer: ev.pointerId, el: onClip, overlay, fraction, x: ev.clientX };
+      return;
+    }
     if (!onGrip && !onClip) {
       const hit = envelopeHit(ev);
       if (hit && hit.kind === 'add' && ev.pointerType === 'touch') {
@@ -1692,6 +1746,14 @@ export function mountArrangementPanel(opts) {
   }
 
   on(win, 'pointermove', (ev) => {
+    if (focusDrag && ev.pointerId === focusDrag.pointer) {
+      const { overlay, fraction, x } = focusDrag;
+      const a = fraction(x);
+      const b = fraction(ev.clientX);
+      overlay.style.left = Math.min(a, b) * 100 + '%';
+      overlay.style.width = Math.abs(a - b) * 100 + '%';
+      return;
+    }
     const tap = ui.pendingTap;
     if (tap && ev.pointerId === tap.pointerId && Math.hypot(ev.clientX - tap.x, ev.clientY - tap.y) > 8) ui.pendingTap = null;
     const env = ui.envDrag;
@@ -1817,8 +1879,10 @@ export function mountArrangementPanel(opts) {
     }
     if (!outcome || !outcome.ok) render(); // a refused edit snaps the preview back
   };
+  on(win, 'pointerup', (ev) => finishFocusDrag(ev));
   on(win, 'pointerup', endDrag);
   on(win, 'pointercancel', (ev) => {
+    finishFocusDrag(ev, true);
     if (ui.pendingTap && ev.pointerId === ui.pendingTap.pointerId) ui.pendingTap = null;
     if (ui.envDrag && ev.pointerId === ui.envDrag.pointerId) cancelEnvelopeDrag();
     if (ui.drag) { ui.drag = null; render(); }
@@ -1829,7 +1893,7 @@ export function mountArrangementPanel(opts) {
   const HINTS = {
     idle: 'Click the ruler to put the play cue where Play should start. Select a clip to move, trim, slip, fade or change its gain.',
     ruler: 'Play cue: click to choose where Play starts (no clip moves). Drag to set a loop.',
-    move: 'Move: drag to put this clip somewhere else. Shift-drag slips the audio inside it instead.',
+    move: 'Ctrl-drag to focus a section. Drag to move. Shift-drag slips the audio inside it instead.',
     start: 'Trim: drag the edge to change where the clip starts. The audio keeps its place on the timeline.',
     end: 'Trim: drag the edge to change where the clip ends.',
     fadeIn: 'Fade in: drag to set how long the sound takes to come in.',
@@ -2023,12 +2087,49 @@ export function mountArrangementPanel(opts) {
   }
 
   nameInput.addEventListener('change', () => { session.projectName = nameInput.value.trim() || session.projectName; renderProject(); });
+  saveAsBtn.onclick = () => {
+    const label = nameInput.value.trim() || session.projectName || 'Untitled';
+    const previous = / · v(\d{1,6})$/i.exec(label);
+    const suffix = ' · v' + (previous ? Number(previous[1]) + 1 : 2);
+    versionName.value = label.slice(0, previous?.index).slice(0, 120 - suffix.length).trimEnd() + suffix;
+    versionError.textContent = '';
+    const generation = session.transitions;
+    const current = () => session.transitions === generation && !session.pendingTransitions;
+    versionForm.onsubmit = async event => {
+      event.preventDefault();
+      if (saveCopy.disabled) return;
+      const name = versionName.value.trim();
+      if (!name || name === label) {
+        versionError.textContent = 'Choose a different name for this version.';
+        versionName.select();
+        return;
+      }
+      versionError.textContent = '';
+      saveCopy.disabled = cancelCopy.disabled = versionName.disabled = true;
+      try {
+        if (!current()) throw new Error('The arrangement changed. Close this dialog and try again.');
+        const saved = await session.save(name, { newId: true, alive: current });
+        renderProject();
+        versionDialog.close();
+        onAnnounce(`Saved a new version, ${saved.name}.`);
+        await refreshSaved();
+        if (session.projectId === saved.id) openSelect.value = saved.id;
+      } catch (err) { versionError.textContent = err.message; }
+      finally { saveCopy.disabled = cancelCopy.disabled = versionName.disabled = false; }
+    };
+    versionDialog.showModal();
+    versionName.select();
+  };
+  cancelCopy.onclick = () => versionDialog.close();
+  versionDialog.oncancel = event => { if (saveCopy.disabled) event.preventDefault(); };
   saveBtn.addEventListener('click', async () => {
+    saveBtn.disabled = saveAsBtn.disabled = true;
     try {
       await session.save(nameInput.value);
       await refreshSaved();
       onAnnounce(`Saved ${session.projectName}.`);
     } catch (err) { session.say('error', 'SAVE_FAILED', err.message); }
+    finally { saveBtn.disabled = saveAsBtn.disabled = false; }
   });
   openBtn.addEventListener('click', async () => {
     const id = openSelect.value;
@@ -2326,7 +2427,7 @@ export function mountArrangementPanel(opts) {
   // the same DawSession.apply commands as the inspector: every change is one
   // undoable step in the one history, and the stem file never changes.
 
-  function focusAdapter(clipId) {
+  function focusAdapter(clipId, onIsolated = select) {
     const clipNow = () => clipById(clipId);
     const assetNow = () => { const c = clipNow(); return c ? session.state.assets[c.assetId] ?? null : null; };
     const rateOf = (c, a) => { try { return sourceAdvanceRate(c, a, session.bpm); } catch { return 1; } };
@@ -2388,6 +2489,17 @@ export function mountArrangementPanel(opts) {
         const rel = beat - c.timelineStartBeat;
         return rel >= MIN_CLIP_DURATION_BEATS && rel <= c.durationBeats - MIN_CLIP_DURATION_BEATS ? beat : null;
       },
+      editSelection(from, to, change) {
+        const c = clipNow();
+        if (!c) return null;
+        const span = spanOf(c, assetNow());
+        const beat = sec => c.timelineStartBeat + (sec - span.startSec) / span.rate * session.bpm / 60;
+        const result = session.apply({ name: 'editClipSelection', args: {
+          clipId, startBeat: beat(from), endBeat: beat(to), ...change,
+        } });
+        if (result.ok && result.result?.clipId) onIsolated(result.result.clipId);
+        return result;
+      },
       trimToSource(inSec, outSec) {
         const c = clipNow();
         const a = assetNow();
@@ -2448,16 +2560,21 @@ export function mountArrangementPanel(opts) {
     };
   }
 
-  function openClipFocus(clipId, trigger) {
+  function openClipFocus(clipId, trigger, selection = undefined) {
     if (!clipById(clipId)) return null;
     if (ui.selectedClipId !== clipId) select(clipId);
+    let returnId = clipId;
+    const adapter = focusAdapter(clipId, id => {
+      returnId = id;
+      select(id);
+    });
     return openStemFocus({
-      mode: 'clip', clip: focusAdapter(clipId), win, announce: onAnnounce,
+      mode: 'clip', clip: adapter, selection, expandTools: selection !== undefined, win, announce: onAnnounce,
       // The clip element is rebuilt by every render: return focus to its
       // current element, else to the inspector's Focus button.
       trigger: null,
-      fallbackFocus: () => (clipById(clipId)
-        ? lanes.querySelector(`[data-clip-id="${esc(clipId)}"]`)
+      fallbackFocus: () => (clipById(returnId)
+        ? lanes.querySelector(`[data-clip-id="${esc(returnId)}"]`)
         : null) ?? inspector.querySelector('[data-action="focus-clip"]') ?? (trigger?.isConnected ? trigger : null),
     });
   }

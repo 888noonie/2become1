@@ -123,7 +123,7 @@ export function compileRenderPlan(state, options = {}) {
         pitchFactor: semitoneFactor(clip.pitchSemitones),
         preserveFormants: clip.preserveFormants,
         clipGainDb: clip.clipGainDb,
-        clipGainLinear: dbToLinear(clip.clipGainDb),
+        clipGainLinear: clip.muted ? 0 : dbToLinear(clip.clipGainDb),
         fadeInFrames: Math.round(fadeInSec * sampleRate),
         fadeOutFrames: Math.round(fadeOutSec * sampleRate),
       });

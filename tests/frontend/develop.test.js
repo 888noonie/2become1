@@ -35,16 +35,29 @@ test('Inspect and Develop use local score timing and save a separate vocal cut',
     assert.throws(() => variationCommands(m.s.edit, recipe, [{...fill, delay:0.25}]));
     assert.match(await m.tell('Inspect 40 · 4 · 480'), /lead vocals/);
     assert.match(await m.tell('Develop 40 · 4 · 480'), /Keep “lead”/);
+    const auditions = [];
+    m.s.createAudition = async (name, options) => {
+      const engine = m.s.edit.scratch();
+      engine.batch(options.commands);
+      auditions.push(engine.snapshot());
+    };
+    m.btn('Audition variation').click();
+    await wait(20);
+    assert.equal(auditions.length, 1);
+    assert.equal(original, m.s.edit.serialize());
+    assert.ok(!m.calls.some(c => c.method === 'PUT'));
     m.btn('Save separate version').click();
     await wait(20);
     const saved = m.calls.find(c => c.method === 'PUT' && c.url.startsWith('/api/arrangements/'));
+    assert.deepEqual(saved.body.project.clips, auditions[0].clips);
     assert.equal(saved.body.project.clips.length, 2);
     assert.equal(Object.keys(saved.body.project.assets).length, 1);
     assert.equal(original, m.s.edit.serialize());
     assert.equal(m.agent().length, 0);
     await m.tell('Develop 40.4.480');
     m.s.apply({ name: 'setMasterBpm', args: {masterBpm: 125} });
-    m.lines().at(-1).querySelector('button').click();
+    for (const action of m.lines().at(-1).querySelectorAll('button')) action.click();
+    assert.equal(auditions.length, 1);
     assert.match(m.lastLine(), /expired/);
     m.api.dispose();
   } finally { teardownDom(dom); }

@@ -1229,9 +1229,61 @@ export class DawSession {
     // while the save is in flight is not bounced into a file named for it.
     const state = this.edit.snapshot();
     const saved = await this.save();
+    const { wav, report } = await this.#bounce(state, this.buffers);
+    Object.assign(report, { arrangementId: saved.id, name: saved.name, revision: saved.revision });
+    this.lastExport = report;
+    this.say('notice', 'EXPORTED', `Exported “${saved.name}”: ${report.durationSec.toFixed(2)} s, ${report.channels} channels, ${SAMPLE_RATE} Hz, 24-bit, peak ${report.peakDbfs.toFixed(2)} dBFS.`);
+    this.#emit('exported');
+    return { wav, report, fileName: `${slug(saved.name)}.wav` };
+  }
+
+  // A candidate is detached before the first await. No Save, transport or history mutation.
+  async renderAudition(project = this.edit.snapshot(), buffers = this.buffers) {
+    const state = EditEngine.deserialize(JSON.stringify(project)).snapshot();
+    if (!state.clips.length || state.clips.length > EXPORT_CLIP_LIMIT) {
+      throw new Error(`An audition needs 1 to ${EXPORT_CLIP_LIMIT} clips.`);
+    }
+    const sources = { ...buffers };
+    for (const clip of state.clips) {
+      if (!sources[state.assets[clip.assetId].bufferReference]) throw new Error('Missing audition audio.');
+    }
+    const { wav, report } = await this.#bounce(state, sources);
+    if (report.nonFiniteSamples) throw new Error('Invalid samples in audition.');
+    return { project: state, wav, report };
+  }
+
+  // A future Producer or MCP caller can supply a different base and ordinary edit
+  // commands. Keep any extra decoded sources private until the render completes.
+  async createAudition(name, { project = this.edit.snapshot(), commands = [], alive: current = () => true } = {}) {
+    const scratch = EditEngine.deserialize(JSON.stringify(project));
+    if (commands.length) scratch.batch(commands);
+    const state = scratch.snapshot();
+    if (!state.clips.length || state.clips.length > EXPORT_CLIP_LIMIT) {
+      throw new Error(`An audition needs 1 to ${EXPORT_CLIP_LIMIT} clips.`);
+    }
+    const generation = this.generation;
+    const alive = () => current() && !this._disposed && generation === this.generation && !this.pendingTransitions;
+    if (!alive()) throw new Error('Wait for the arrangement to finish opening.');
+    const sources = { ...this.buffers };
+    if (state.clips.some(c => !sources[state.assets[c.assetId].bufferReference])) {
+      const { staged } = await this.prepareSnapshot(state, alive);
+      for (const [url, record] of staged) sources[url] = record;
+    }
+    const draft = await this.renderAudition(state, sources);
+    if (!alive()) throw new Error('The project changed during the audition.');
+    const form = new FormData();
+    form.append('name', name || 'Untitled audition');
+    form.append('project', JSON.stringify(draft.project));
+    form.append('audio', new Blob([draft.wav], { type: 'audio/wav' }), 'audition.wav');
+    const response = await this.deps.fetchImpl('/api/auditions', { method: 'POST', body: form });
+    if (!response.ok) throw new Error((await response.json()).error?.message || 'Could not store audition.');
+    return response.json();
+  }
+
+  async #bounce(state, buffers) {
     const tailFrames = Math.round(EXPORT_TAIL_SEC * SAMPLE_RATE);
     const plan = compileRenderPlan(state, { tailFrames });
-    const { audioBuffer, limiterStats } = await this.deps.renderOffline(plan, this.buffers, {
+    const { audioBuffer, limiterStats } = await this.deps.renderOffline(plan, buffers, {
       ...this.deps.modules,
       StretchFactory: this.deps.StretchFactory,
     });
@@ -1247,9 +1299,6 @@ export class DawSession {
     }
     const wav = encodeWav24(channels, SAMPLE_RATE);
     const report = {
-      arrangementId: saved.id,
-      name: saved.name,
-      revision: saved.revision,
       sampleRate: SAMPLE_RATE,
       channels: channels.length,
       frames: channels[0].length,
@@ -1262,10 +1311,7 @@ export class DawSession {
       clips: plan.clips.length,
       bytes: wav.byteLength,
     };
-    this.lastExport = report;
-    this.say('notice', 'EXPORTED', `Exported “${saved.name}”: ${report.durationSec.toFixed(2)} s, ${report.channels} channels, ${SAMPLE_RATE} Hz, 24-bit, peak ${report.peakDbfs.toFixed(2)} dBFS.`);
-    this.#emit('exported');
-    return { wav, report, fileName: `${slug(saved.name)}.wav` };
+    return { wav, report };
   }
 
   /**

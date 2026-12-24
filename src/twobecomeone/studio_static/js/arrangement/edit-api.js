@@ -323,6 +323,7 @@ const COMMANDS = {
       pitchSemitones: clip.pitchSemitones,
       preserveFormants: clip.preserveFormants,
       clipGainDb: clip.clipGainDb,
+      muted: clip.muted,
     });
     // Click-safe inner edges get the default micro-fade; outer edges keep the
     // parent's fades, each clamped to its own half.
@@ -386,6 +387,34 @@ const COMMANDS = {
     requireSourceBounds(draft, clip, asset, offset, clip.durationBeats);
     clip.sourceOffsetSec = offset;
     return { clipId, sourceOffsetSec: offset, timelineStartBeat: clip.timelineStartBeat, durationBeats: clip.durationBeats };
+  },
+
+  editClipSelection(draft, args, h) {
+    const { clipId, startBeat, endBeat, gainDb, muted } = args;
+    const original = requireClip(draft, clipId);
+    const start = original.timelineStartBeat;
+    const end = start + original.durationBeats;
+    if (!Number.isFinite(startBeat) || !Number.isFinite(endBeat)
+      || startBeat < start - EPSILON || endBeat > end + EPSILON
+      || endBeat - startBeat < MIN_CLIP_DURATION_BEATS - EPSILON) {
+      throw new InvalidEditError('Select at least 1/64 beat inside this clip.', 'INVALID_ARGUMENT');
+    }
+    if ((gainDb === undefined) === (muted === undefined)
+      || (muted !== undefined && typeof muted !== 'boolean')) {
+      throw new InvalidEditError('Choose either gain or mute.', 'INVALID_ARGUMENT');
+    }
+    if (gainDb === original.clipGainDb || (typeof muted === 'boolean' && muted === !!original.muted)) {
+      return { clipId };
+    }
+    // Isolate only this clip. Another performance may overlap on the same lane.
+    if (end - endBeat > EPSILON) COMMANDS.splitClipAtBeat(draft, { clipId, splitBeat: endBeat }, h);
+    const id = startBeat - start > EPSILON
+      ? COMMANDS.splitClipAtBeat(draft, { clipId, splitBeat: startBeat }, h).rightId : clipId;
+    const part = requireClip(draft, id);
+    if (gainDb !== undefined) COMMANDS.setClipGain(draft, { clipId: id, gainDb });
+    else if (muted) part.muted = true;
+    else delete part.muted;
+    return { clipId: id };
   },
 
   setClipGain(draft, args) {
@@ -696,7 +725,7 @@ export const CLIPBOARD_KIND = 'arrangement-clipboard/v1';
 const MAX_CLIPBOARD_PIECES = 64;
 const CLIP_FIELDS = [
   'trackIndex', 'timelineStartBeat', 'durationBeats', 'sourceOffsetSec', 'stretchMode', 'customStretchRatio',
-  'pitchSemitones', 'preserveFormants', 'clipGainDb', 'fadeInBeats', 'fadeOutBeats',
+  'pitchSemitones', 'preserveFormants', 'clipGainDb', 'muted', 'fadeInBeats', 'fadeOutBeats',
 ];
 
 function readRegion(args) {

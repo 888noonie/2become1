@@ -10,7 +10,7 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 
-async def check(port):
+async def check(port, song_id=None):
     if port == 8765:
         raise ValueError("Use a disposable Studio")
     server = StdioServerParameters(
@@ -25,8 +25,26 @@ async def check(port):
             assert not reply.isError, reply.content
             return reply.structuredContent
 
-        assert not (await call("arrangements"))["items"]
         edit = {"name": "setTrackVolume", "args": {"trackIndex": 0, "volumeDb": -4}}
+        if song_id:
+            original = await call("inspect_song", song_id=song_id)
+            saves = await call("arrangements")
+            draft = await call("try_take", song_id=song_id, commands=[edit])
+            result = await call("render_audition", draft_id=draft["draft_id"], name="Rehearsal")
+            assert result["measures"]["durationSec"] > 0
+            assert result["id"] in {row["id"] for row in (await call("auditions"))["items"]}
+            review = await call("review_audition", audition_id=result["id"])
+            assert review["project"] == draft["project"]
+            assert "items" in review["transitions"]
+            edit["args"]["volumeDb"] = -2
+            revised = await call("try_take", audition_id=result["id"], commands=[edit])
+            assert revised["project"]["tracks"][0]["volumeDb"] == -2
+            assert await call("arrangements") == saves
+            assert await call("inspect_song", song_id=song_id) == original
+            print("Private audition and revision passed")
+            return
+
+        assert not (await call("arrangements"))["items"]
         draft = await call("try_take", commands=[edit])
         assert draft["project"]["tracks"][0]["volumeDb"] == -4
         bad = await client.call_tool("try_take", {"commands": [edit, {"name": "invalid"}]})
@@ -38,4 +56,4 @@ async def check(port):
 
 
 if __name__ == "__main__":
-    asyncio.run(check(int(sys.argv[1])))
+    asyncio.run(check(int(sys.argv[1]), *sys.argv[2:]))

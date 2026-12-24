@@ -146,7 +146,7 @@ class LaneContext {
     this.startBeat = clip.timelineStartBeat;
     this.endBeat = clip.timelineStartBeat + clip.durationBeats;
     this.duration = clip.durationBeats;
-    this.gainLinear = dbToLinear(clip.clipGainDb);
+    this.gainLinear = clip.muted ? 0 : dbToLinear(clip.clipGainDb);
     this.fadeInBeats = clip.fadeInBeats;
     this.fadeOutBeats = clip.fadeOutBeats;
     const section = asset?.source?.section;

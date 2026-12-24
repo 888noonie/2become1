@@ -295,3 +295,119 @@ test('typed decimal tempo survives the first measured bank and panel redraw', as
   assert.equal(input.value, '127.25');
   assert.equal(s.bpm, 127.25);
 });
+
+test('Ctrl-drag backwards opens Focus and mutes only the selection in one undo', async () => {
+  const { api, s, container } = await mounted();
+  const before = s.edit.snapshot();
+  const el = container.querySelector('.daw__clip');
+  el.getBoundingClientRect = () => ({ left: 100, width: 400 });
+  const pointer = (target, type, clientX) => target.dispatchEvent(new window.MouseEvent(type,
+    { bubbles: true, ctrlKey: true, button: 0, clientX }));
+  pointer(el, 'pointerdown', 400);
+  pointer(window, 'pointermove', 200);
+  assert.equal(el.querySelector('.daw__focus-selection').style.width, '50%');
+  pointer(window, 'pointerup', 200);
+  assert.deepEqual(s.edit.snapshot(), before);
+  click([...document.querySelectorAll('dialog button')].find(b => b.textContent === 'Mute selection'));
+  const part = s.state.clips.find(c => c.muted);
+  assert.ok(part);
+  assert.ok(Math.abs(part.sourceOffsetSec - 2.5) < 1e-5);
+  assert.equal(s.state.clips.length, before.clips.length + 2);
+  s.undo();
+  assert.deepEqual(s.edit.snapshot(), before);
+  api.dispose();
+});
+
+test('a complete private audition renders a detached snapshot without Save or playback', async () => {
+  const { api, s, made } = await mounted();
+  const before = s.edit.snapshot();
+  const revision = s.edit.revision;
+  s.deps.fetchImpl = async () => assert.fail('no network during bounce');
+  s.deps.renderOffline = async plan => {
+    assert.equal(plan.clips.length, before.clips.length);
+    return { audioBuffer: { getChannelData: () => new Float32Array([0.5, 0]) }, limiterStats: [] };
+  };
+  const draft = await s.renderAudition();
+  assert.deepEqual(draft.project, before);
+  assert.equal(draft.wav.byteLength, 56);
+  assert.ok(Math.abs(draft.report.peakDbfs + 6.02) < .01);
+  assert.equal(s.edit.revision, revision);
+  assert.equal(made.contexts, 0);
+  await assert.rejects(s.renderAudition(before, {}), /Missing audition/);
+  api.dispose();
+});
+
+test('Soundcheck applies a candidate only in scratch and refuses a stale render', async () => {
+  const { api, s } = await mounted();
+  const before = s.edit.snapshot();
+  const clipId = before.clips[0].id;
+  const commands = [{ name: 'setClipGain', args: { clipId, gainDb: -7 } }];
+  let posted;
+  s.deps.fetchImpl = async (url, init) => {
+    assert.equal(url, '/api/auditions');
+    posted = JSON.parse(init.body.get('project'));
+    return { ok: true, json: async () => ({ id: 'private' }) };
+  };
+  const bounce = async () => ({ audioBuffer: { getChannelData: () => new Float32Array(5) }, limiterStats: [] });
+  s.deps.renderOffline = bounce;
+  await s.createAudition('Draft', { commands });
+  assert.equal(posted.clips[0].clipGainDb, -7);
+  assert.deepEqual(s.edit.snapshot(), before);
+  posted = null;
+  s.deps.renderOffline = async () => { await s.newProject(); return bounce(); };
+  await assert.rejects(s.createAudition('Stale'), /project changed/);
+  assert.equal(posted, null);
+  api.dispose();
+});
+
+test('selection gain respects manual speed and leaves overlapping clips alone', async () => {
+  const { api, s } = await mounted();
+  const clipId = s.state.clips[0].id;
+  assert.ok(s.apply({ name: 'setClipStretch', args: { clipId, ratioOrAuto: 0.5 } }).ok);
+  assert.ok(s.apply({ name: 'moveClip', args: {
+    clipId: s.state.clips[1].id, newTrackIndex: s.state.clips[0].trackIndex, newStartBeat: 0,
+  } }).ok);
+  const before = s.edit.snapshot();
+  const { timelineStartBeat: start, sourceOffsetSec } = before.clips[0];
+  const edit = s.apply({ name: 'editClipSelection', args: {
+    clipId, startBeat: start + 1, endBeat: start + 3, gainDb: -4.5,
+  } });
+  assert.ok(edit.ok);
+  const piece = s.state.clips.find(c => c.id === edit.result.clipId);
+  assert.equal(piece.clipGainDb, -4.5);
+  assert.ok(Math.abs(piece.sourceOffsetSec - sourceOffsetSec - 30 / s.bpm) < 1e-5);
+  assert.deepEqual(s.state.clips.slice(1, before.clips.length), before.clips.slice(1));
+  s.undo();
+  assert.deepEqual(s.edit.snapshot(), before);
+  api.dispose();
+});
+
+test('Save as leaves the original alone and redirects subsequent Save to the new version', async () => {
+  const { api, s, container } = await mounted();
+  const writes = [];
+  s.deps.fetchImpl = async (url, options) => {
+    if (options?.method === 'PUT') writes.push([url, JSON.parse(options.body).name]);
+    return { ok: true, json: async () => ({ items: [] }) };
+  };
+  s.projectId = 'original';
+  s.projectName = 'Piano';
+  api.render();
+  const disk = container.querySelector('[aria-label="Save as"]');
+  disk.click();
+  const dialog = container.querySelector('dialog.daw__version');
+  const field = dialog.querySelector('input');
+  assert.equal(field.value, 'Piano · v2');
+  dialog.querySelector('[type=button]').click();
+  assert.equal(s.projectId, 'original');
+  assert.equal(writes.length, 0);
+  disk.click();
+  field.value = 'Night mix';
+  dialog.querySelector('[type=submit]').click();
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(dialog.open, false);
+  assert.notEqual(s.projectId, 'original');
+  api.elements.saveBtn.click();
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.deepEqual(writes, Array(2).fill(['/api/arrangements/' + s.projectId, 'Night mix']));
+  api.dispose();
+});

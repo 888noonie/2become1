@@ -6,6 +6,7 @@ import { mountSignal } from './studio-signal.js';
 
 import { Router } from './router.js';
 import { audioController } from './audio.js';
+import { useAuditionAudio } from './components/soundcheck.js';
 import { useFocusAudio } from './stem-focus.js';
 import { closeAllMonitors, getHealth, listJobs, listTracks } from './api.js';
 import { jobCoordinator, store, projectManager, ghostController, liveMixer } from './app-context.js';
@@ -110,6 +111,7 @@ audioController.on((type, payload) => {
 
 // Stem-Focus auditions through the same one preview element.
 useFocusAudio(audioController);
+useAuditionAudio(audioController);
 
 // ---- One audible source at a time ----
 // The Studio keeps playing while you browse. A Library or Activity preview

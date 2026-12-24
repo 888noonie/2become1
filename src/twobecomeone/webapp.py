@@ -27,6 +27,8 @@ from .common import NotFoundError, UserError
 from .contracts import TERMINAL_JOB_STATES
 from .http_safety import RequestSafetyMiddleware
 from .arrangements import ArrangementStore
+from .soundcheck import Soundcheck
+from .transitions import transition_report
 from . import listening, producer_agent, producer_brain, producer_privacy, producer_score, stem_lyrics
 from .chorus_fit import rank_fit
 from .studio import RenderOptions, StudioService
@@ -821,7 +823,55 @@ def create_app(data_dir: str | Path | None = None, *, bind_host: str | None = No
     # ------------------------------------------------------------------
     # Saved Studio arrangements (OPERATION FULL HOUSE)
     # ------------------------------------------------------------------
+    auditions = Soundcheck(service.data_dir)
+
+    @app.post("/api/auditions", status_code=201)
+    def create_audition(project: str = Form(...), name: str = Form(...), audio: UploadFile = File(...)):
+        try:
+            document = json.loads(project)
+        except (ValueError, RecursionError) as exc:
+            raise UserError("Invalid audition project") from exc
+        return auditions.create(name, document, audio.file)
+
+    @app.get("/api/auditions")
+    def list_auditions():
+        return auditions.drafts.list()
+
+    @app.get("/api/auditions/memory")
+    def musical_memory():
+        return auditions.memory()
+
+    @app.put("/api/auditions/memory")
+    def set_musical_memory(body: dict):
+        return auditions.memory(body.get("key", ""), body.get("value"))
+
+    @app.get("/api/auditions/{draft_id}/waveform")
+    def audition_waveform(draft_id: str):
+        return auditions.waveform(draft_id)
+
+    @app.get("/api/auditions/{draft_id}")
+    def get_audition(draft_id: str):
+        return auditions.get(draft_id)
+
+    @app.get("/api/auditions/{draft_id}/transitions")
+    def audition_transitions(draft_id: str):
+        draft = auditions.get(draft_id)
+        return transition_report(draft["project"], auditions.audio(draft_id))
+
+    @app.get("/api/auditions/{draft_id}/audio")
+    def audition_audio(draft_id: str):
+        return FileResponse(auditions.audio(draft_id), media_type="audio/wav",
+                            headers={"X-Content-Type-Options": "nosniff"})
+
     arrangements = ArrangementStore(service.data_dir)
+
+    @app.post("/api/auditions/{draft_id}/promote", status_code=201)
+    def promote_audition(draft_id: str):
+        from uuid import uuid4
+
+        item = auditions.drafts.get(draft_id)
+        name = item["name"][:105] + " · " + draft_id[:6]
+        return arrangements.save("take-" + uuid4().hex, name, item["project"])
 
     @app.get("/api/arrangements")
     def list_arrangements():

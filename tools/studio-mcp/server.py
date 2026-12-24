@@ -109,15 +109,18 @@ def inspect_song(song_id: str) -> dict[str, object]:
 
 
 @mcp.tool()
-def try_take(commands: list[dict], song_id: str = "", draft_id: str = "") -> dict[str, object]:
-    """Preview a batch on a saved song, previous draft, or blank song if neither.
+def try_take(commands: list[dict], song_id: str = "", draft_id: str = "",
+             audition_id: str = "") -> dict[str, object]:
+    """Preview a batch on a saved song, previous draft, private audition or blank song if neither.
     Commands use EditEngine syntax, e.g. [{"name":"setTrackVolume","args":{"trackIndex":0,"volumeDb":-3}}].
     Supports clip edits, fades, tempo, EQ, automation and loadStemToTrack.
     Successful preview replaces the previous private draft. No playback or save.
     """
-    if song_id and draft_id:
+    if sum(map(bool, (song_id, draft_id, audition_id))) > 1:
         raise ValueError("Choose one starting point")
     project = drafts[draft_id] if draft_id else inspect_song(song_id)["project"] if song_id else None
+    if audition_id:
+        project = read(f"auditions/{identifier(audition_id)}")["project"]
     result = subprocess.run(
         ["node", Path(__file__).with_name("edit.mjs")],
         input=json.dumps(dict(project=project, commands=commands)),
@@ -130,6 +133,40 @@ def try_take(commands: list[dict], song_id: str = "", draft_id: str = "") -> dic
     drafts.clear()
     drafts[token] = take
     return {"draft_id": token, "project": take}
+
+
+@mcp.tool()
+def auditions() -> dict[str, object]:
+    """List private bounces, keeper IDs and explicit role preferences in dB."""
+    return {**read("auditions"), **read("auditions/memory")}
+
+
+@mcp.tool()
+def review_audition(audition_id: str) -> dict[str, object]:
+    """Measure handoffs and read the project for refinement. No playback."""
+    path = f"auditions/{identifier(audition_id)}"
+    return {**read(path), "transitions": api.get(path + "/transitions", timeout=60).raise_for_status().json()}
+
+
+@mcp.tool()
+def render_audition(draft_id: str, name: str, use_memory: bool = False) -> dict[str, object]:
+    """Bounce a try_take draft privately in Soundcheck. No playback or Open saved write.
+    Set use_memory to apply the musician's explicit role gain choices once.
+    """
+    project = drafts[draft_id]
+    for asset in project["assets"].values():
+        if not re.fullmatch(r"/api/(?:stems/[A-Za-z0-9_-]{1,80}/audio\?name=[a-z]+(?:&[a-z]+=[0-9.]+)*|tracks/[A-Za-z0-9_-]{1,80}/audio)",
+                            asset["bufferReference"]):
+            raise ValueError("Expected local Studio audio")
+    memory = read("auditions/memory")["levels"] if use_memory else {}
+    result = subprocess.run(
+        ["node", Path(__file__).with_name("render.mjs")],
+        input=json.dumps(dict(project=project, name=name, port=port, memory=memory)),
+        capture_output=True, text=True, timeout=600,
+    )
+    if result.returncode:
+        raise ValueError(result.stderr[:1500])
+    return json.loads(result.stdout)
 
 
 @mcp.tool()

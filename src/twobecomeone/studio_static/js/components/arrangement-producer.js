@@ -1,3 +1,4 @@
+import { memoryCommands } from '../arrangement/musical-memory.js';
 import { producerTeam } from './producer-team.js';
 import { TimingConflict, developRequest, readMoment, development, variationCommands } from '../arrangement/develop.js?v=2';
 import { youtubeFallback, importCandidate } from './producer-youtube.js';
@@ -4500,6 +4501,24 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
       let { groups, spec, project } = describe();
       const revision = session.edit.revision;
       const current = () => compose.alive() && sameProject() && session.edit.revision === revision;
+      const audition = /^(?:make |render )?(?:a )?(?:private )?audition( with my sound)?[.!]?$/i.exec(message);
+      if (!adviceTarget && audition) {
+        conv.asking = false;
+        const base = session.edit.snapshot();
+        let commands = [];
+        if (audition[1]) {
+          const response = await fetcher('/api/auditions/memory');
+          if (!response.ok) throw new Error('Could not read Musical memory.');
+          commands = memoryCommands(base, (await response.json()).levels);
+          if (!commands.length) return answer('No matching changes. Choose levels in Soundcheck → Musical memory.');
+        }
+        if (!current()) return;
+        say('Rendering a private audition…');
+        const name = (session.projectName || 'Arrangement').slice(0, 95) + (commands.length ? ' · My sound' : ' · Producer');
+        const draft = await session.createAudition(name, { project: base, commands, alive: current });
+        answer('Rendered “' + draft.name + '” in Soundcheck. ' + commands.length + ' clip levels changed in the draft only.');
+        return;
+      }
       const prepareScore = () => {
         const waiting = lyrics.readyForScore(compose.signal);
         if (!waiting) return;
@@ -4601,7 +4620,18 @@ export function mountArrangementProducer({ container, session, onAnnounce = () =
                 note.textContent = 'Saved “' + saved.name + '”. Open it from Saved arrangements.';
               } catch (err) { note.textContent = err.message; save.disabled = !current(); }
             });
-            card.append(save, note);
+            const auditionBtn = h('button', { type: 'button', class: 'button', text: 'Audition variation' });
+            auditionBtn.onclick = async () => {
+              if (!current()) { note.textContent = 'This proposal expired. Ask again.'; return; }
+              auditionBtn.disabled = true;
+              note.textContent = 'Rendering privately…';
+              try {
+                await session.createAudition(name, { commands, alive: current });
+                note.textContent = 'Ready in Soundcheck · ' + name;
+              } catch (err) { note.textContent = err.message; }
+              finally { auditionBtn.disabled = false; }
+            };
+            card.append(auditionBtn, save, note);
             say(text);
           } catch (err) { answer((label || 'Local') + ' · ' + err.message, 'is-error'); }
         }

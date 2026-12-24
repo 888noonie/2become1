@@ -41,7 +41,7 @@ class RequestSafetyMiddleware:
         # Bulk upload routes stream bytes; everything else keeps the 1 MiB
         # JSON guard. Staged owner-supplied stems are as large as a track upload
         # and use the same bounded staging path.
-        if scope.get('path') not in {'/api/tracks', '/api/imports/upload', '/api/stems/stage'}:
+        if scope.get('path') not in {'/api/tracks', '/api/imports/upload', '/api/stems/stage', '/api/auditions'}:
             limit = min(limit, 1024 * 1024)
         content_length = headers.get('content-length')
         if content_length is not None:
